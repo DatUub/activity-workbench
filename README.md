@@ -4,11 +4,11 @@ Benchmark Studio is a Windows desktop app for compiling builds, running bench ki
 
 ## Launch
 
-Double-click **Benchmark Studio.exe** in the `dist` folder. The executable includes Python, the original actiVIty kit, and the custom benchmark collector. Game and build prerequisites are still handled by each kit.
+Download the Windows x64 executable from the [latest release](https://github.com/ScikuVRC/luna-benchmark-studio/releases/latest) and open it. It includes Python, the original actiVIty kit, and the custom benchmark collector. Game and build prerequisites are still handled by each kit.
 
 For a source checkout, double-click **Launch Benchmark Studio.cmd** with Python 3.10 or newer on your PATH. Run **Install Collector Support.cmd** once to enable custom benchmarks from the source checkout.
 
-To rebuild the executable, install the collector dependencies and PyInstaller into a Windows Python environment, then run `python -m PyInstaller --noconfirm "Benchmark Studio.spec"` from the project folder.
+To rebuild the executable, install the collector dependencies and PyInstaller into a Windows Python environment, then run `python -m PyInstaller --noconfirm "Benchmark Studio.spec"` from the project folder. The build writes `dist/Benchmark Studio.exe`.
 
 ## Run the bundled kit
 
