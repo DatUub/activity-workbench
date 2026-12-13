@@ -42,6 +42,7 @@ POWERSHELL = str(Path(os.environ.get("SystemRoot", r"C:\Windows")) /
                  r"System32\WindowsPowerShell\v1.0\powershell.exe")
 ACTIVITY_REVIEW_URL = "https://activity.wtf/review"
 ACTIVITY_REVIEW_API = "https://activity.wtf/api/review"
+ACTIVITY_BUILDS_API = "https://activity.wtf/api/builds"
 SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 GITHUB_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 HASH_CHUNK_BYTES = 65536
@@ -50,6 +51,10 @@ MAX_REVIEW_REPOS = 500
 MAX_SLUG_ATTEMPTS = 64
 MAX_DEFENDER_TARGETS = 64
 MAX_SCAN_ITEMS = 512
+MAX_README_BYTES = 8192
+MAX_GPU_PROBE_REPOS = 50
+MAX_BATCH_BUILDS = 50
+GPU_VENDORS = ("NVIDIA", "AMD", "Intel")
 SHA_STATUSES = frozenset({"verified", "mismatch", "modified", "unpinned", "missing"})
 DEFENDER_STATUSES = frozenset({"clean", "threat", "unavailable", "error"})
 METRICS = {
@@ -201,6 +206,19 @@ def queue(root):
             if row.strip() and not row.lstrip().startswith("#") and len(row.split("|")) >= 6]
 
 
+def batch_catalog_rows(root, slugs):
+    """Catalog rows for the given slugs, in slug order, de-duplicated and batch-bounded."""
+    wanted = []
+    for slug in (slugs or [])[:MAX_BATCH_BUILDS]:
+        text = str(slug or "").strip()
+        if text and text not in wanted:
+            wanted.append(text)
+    by_slug = {row[0]: row for row in catalog(root)[:MAX_REVIEW_REPOS]}
+    rows = [by_slug[slug] for slug in wanted if slug in by_slug]
+    assert len(rows) <= MAX_BATCH_BUILDS
+    return rows
+
+
 def validate_paths(project, game_required=True, check_game=True):
     work = Path(project["build_dir"])
     if not work.is_absolute():
@@ -218,6 +236,16 @@ def validate_paths(project, game_required=True, check_game=True):
 
 def native_environment(overrides=None):
     env = dict(os.environ)
+    if WINDOWS:
+        # A PSModulePath inherited from PowerShell 7 makes powershell.exe (5.1) fail to
+        # autoload inbox cmdlets such as Get-FileHash; put the 5.1 module dir first.
+        # (dict(os.environ) keys keep their original case, e.g. PSMODULEPATH, so match any case.)
+        inbox = str(Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "WindowsPowerShell" / "v1.0" / "Modules")
+        entries = []
+        for key in [k for k in env if k.upper() == "PSMODULEPATH"]:
+            entries.extend(p for p in env.pop(key).split(os.pathsep)
+                           if p and p.rstrip("\\").lower() != inbox.rstrip("\\").lower())
+        env["PSModulePath"] = os.pathsep.join([inbox, *entries])
     if PLATFORM == "linux" and getattr(sys, "frozen", False):
         previous = env.pop("LD_LIBRARY_PATH_ORIG", None)
         env.pop("LD_LIBRARY_PATH", None)
@@ -317,45 +345,230 @@ def is_activity_review_url(value):
             and parsed.path.rstrip("/") == "/review")
 
 
-def fetch_activity_review(timeout=10):
+_DISCRETE_GPU_RE = re.compile(
+    r"\b(geforce|rtx|gtx|quadro|rx\s*[56789]\d{2,3}|arc\s+[ab]\d{3})\b"
+    r"|\bradeon(?!\s*\(?tm\)?\s+graphics|\s+graphics)\b", re.I)
+_VIRTUAL_GPU_RE = re.compile(
+    r"\b(microsoft\s+basic|virtual|parsec|citrix|vnc|rdp|oculus|spacedesk|iddsample)\b", re.I)
+# CPU model tokens after a CPU name; never swallow a following GPU vendor word.
+_CPU_TAIL = r"(?:\s+(?!amd\b|nvidia\b|radeon\b|geforce\b|intel\b)[a-z0-9-]+){0,2}"
+# CPU names, cross-vendor upscalers, driver DLLs and legal boilerplate say nothing about GPU support.
+_GPU_NOISE_RES = tuple(re.compile(pattern, re.I) for pattern in (
+    r"\bamd\s+(ryzen|epyc|threadripper|athlon)" + _CPU_TAIL,
+    r"\bryzen\s+\d" + _CPU_TAIL,
+    r"\bintel\s+(core|xeon|celeron|pentium|ultra)" + _CPU_TAIL,
+    r"\bcore\s+(i[3579]|ultra)[ -]?[a-z0-9-]*",
+    r"\b(amd|intel|nvidia)\s+(cpu|processor|machine|chipset|platform)\b",
+    r"\b(amd64|x86\s?64)\b",
+    r"\bamd\s+(fsr|fidelityfx|anti-lag)(\s*[\d.]+)?",
+    r"\bnvidia\s+(dlss|reflex|streamline)(\s+(frame\s+gen\w*|super\s+resolution|ray\s+reconstruction|[\d.]+))?",
+    r"\bintel\s+(xess|xefg)(\s*[\d.]+)?",
+    r"\b(pnpm|pw)\s+intel\b|\bintel\.json\b|\bintelligence\b",
+    r"\brdna\s*[0-9]\s*(?:/\s*gfx\w*|instructions?|architecture)?",
+    r"[^.\n]*\btrademarks?\b[^.\n]*",
+    r"\b(not\s+affiliated\s+with|endorsed\s+by)[^\n.]*",
+))
+
+
+def strip_gpu_noise(text):
+    cleaned = re.sub(r"!?\[([^\]]*)\]\([^)]+\)", r"\1", text or "")
+    cleaned = re.sub(r"<[^>]+>|[*_`~]+", " ", cleaned)
+    cleaned = re.sub(r"[-_]+", " ", cleaned)
+    for pattern in _GPU_NOISE_RES:
+        cleaned = pattern.sub(" ", cleaned)
+    return cleaned
+
+
+def is_virtual_gpu_adapter(name):
+    """True for remote/virtual display adapters that say nothing about the real GPU."""
+    return bool(_VIRTUAL_GPU_RE.search(str(name or "")))
+
+
+def detect_gpu_vendors(graphics_text):
+    """Vendors of the PC's graphics adapters, discrete cards first, CPU graphics last."""
+    adapters = [part.strip() for part in (graphics_text or "").split(",") if part.strip()][:32]
+    real = [a for a in adapters if not is_virtual_gpu_adapter(a)] or adapters
+    ordered = sorted(real, key=lambda a: 0 if _DISCRETE_GPU_RE.search(a) else 1)
+    vendors = []
+    for adapter in ordered:
+        text = adapter.lower()
+        if re.search(r"\b(nvidia|geforce|rtx|gtx|quadro)\b", text):
+            vendor = "NVIDIA"
+        elif re.search(r"\b(amd|radeon|rdna|rx\s*\d{3,4})\b", text):
+            vendor = "AMD"
+        elif re.search(r"\b(intel|arc\s+[ab]\d{3})\b", text):
+            vendor = "Intel"
+        else:
+            continue
+        if vendor not in vendors:
+            vendors.append(vendor)
+    assert all(v in GPU_VENDORS for v in vendors)
+    return vendors
+
+
+def infer_gpu_support(text):
+    sample = strip_gpu_noise((text or "")[:MAX_README_BYTES]).lower()
+    if not sample.strip():
+        return "?"
+    if re.search(r"\bamd[- ]only\b|\btested\s+only\s+on\s+(an\s+)?amd\b", sample):
+        return "AMD"
+    if re.search(r"\bnvidia[- ]only\b|\btested\s+only\s+on\s+(an\s+)?nvidia\b", sample):
+        return "NVIDIA"
+    if re.search(r"\bintel[- ]only\b|\btested\s+only\s+on\s+(an\s+)?intel\b", sample):
+        return "Intel"
+    has_amd = bool(re.search(r"\b(amd|radeon|rx\s*\d{3,4})\b", sample))
+    has_nv = bool(re.search(r"\b(nvidia|geforce|quadro|rtx\s*\d{3,4}|gtx\s*\d{3,4}|cuda)\b", sample))
+    has_intel = bool(re.search(
+        r"\bintel\s+arc\b|\bintel\s+(?:uhd|iris|graphics)\b|\barc\s+[ab]\d{3}\b", sample))
+    vendors = [name for name, found in (("NVIDIA", has_nv), ("AMD", has_amd), ("Intel", has_intel)) if found]
+    return ", ".join(vendors) if vendors else "?"
+
+
+def gpu_matches_filter(gpu_field, vendor, include_unknown=False):
+    target = (vendor or "").strip().upper()
+    if not target or target == "ALL":
+        return True
+    raw = (gpu_field or "").strip()
+    if raw.lower() == "unavailable":
+        return False
+    if not raw or raw == "?":
+        return bool(include_unknown)
+    tokens = {part.strip().upper() for part in re.split(r"[,/]", raw) if part.strip()}
+    return target in tokens
+
+
+def fetch_activity_builds_vendors(timeout=10):
     if timeout <= 0:
         raise ValueError("Timeout must be positive.")
     request = urllib.request.Request(
-        ACTIVITY_REVIEW_API,
+        ACTIVITY_BUILDS_API,
+        headers={"User-Agent": "LUNA-Benchmark-Studio", "Accept": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            raw = response.read(MAX_REVIEW_BYTES + 1)
+        if len(raw) > MAX_REVIEW_BYTES:
+            return {}
+        payload = json.loads(raw.decode("utf-8"))
+    except (urllib.error.URLError, TimeoutError, OSError, UnicodeError, ValueError):
+        return {}
+    builds = payload.get("builds") if isinstance(payload, dict) else None
+    if not isinstance(builds, list):
+        return {}
+    vendors_map = {}
+    for entry in builds[:MAX_REVIEW_REPOS]:
+        if not isinstance(entry, dict):
+            continue
+        url = str(entry.get("repoUrl") or "").strip().rstrip("/").removesuffix(".git").casefold()
+        raw_vendors = entry.get("vendors") or []
+        names = [v.upper() if v.lower() == "amd" else "NVIDIA" if v.lower() == "nvidia" else v.title()
+                 for v in raw_vendors if isinstance(v, str) and v.strip()]
+        if url and names:
+            vendors_map[url] = ", ".join(dict.fromkeys(names))
+    return vendors_map
+
+
+def probe_github_readme_gpu(owner, repo, timeout=5):
+    if timeout <= 0:
+        raise ValueError("Timeout must be positive.")
+    owner_s, repo_s = (owner or "").strip(), (repo or "").strip()
+    if (not owner_s or not repo_s or owner_s in (".", "..") or repo_s in (".", "..")
+            or not GITHUB_SEGMENT_RE.fullmatch(owner_s) or not GITHUB_SEGMENT_RE.fullmatch(repo_s)):
+        raise ValueError("Invalid GitHub repository name.")
+    fallback = infer_gpu_support(f"{owner_s}/{repo_s}")
+    url = f"https://raw.githubusercontent.com/{owner_s}/{repo_s}/HEAD/README.md"
+    request = urllib.request.Request(url, headers={"User-Agent": "LUNA-Benchmark-Studio"})
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            readme = response.read(MAX_README_BYTES).decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as error:
+        return "Unavailable" if error.code == 404 else fallback
+    except (urllib.error.URLError, TimeoutError, OSError, UnicodeError):
+        return fallback
+    return infer_gpu_support(f"{owner_s}/{repo_s}\n{readme}")
+
+
+def _parse_review_repo(item, vendor_map):
+    if isinstance(item, str):
+        item = {"url": item}
+    if not isinstance(item, dict):
+        return None
+    owner = str(item.get("owner") or "").strip()
+    repo = str(item.get("repo") or "").strip()
+    if not (owner and repo):
+        link_text = str(item.get("url") or item.get("repoUrl") or item.get("html_url") or "").strip()
+        link = re.fullmatch(r"(?:https?://github\.com/)?([^/\s]+)/([^/\s]+?)(?:\.git)?/?", link_text)
+        owner, repo = link.groups() if link else ("", "")
+    if (not owner or not repo or owner in (".", "..") or repo in (".", "..")
+            or not GITHUB_SEGMENT_RE.fullmatch(owner) or not GITHUB_SEGMENT_RE.fullmatch(repo)):
+        return None
+    url = f"https://github.com/{owner}/{repo}"
+    gpu = vendor_map.get(url.casefold()) or infer_gpu_support(f"{owner}/{repo}")
+    return {
+        "name": f"{owner}/{repo}",
+        "owner": owner,
+        "repo": repo,
+        "url": url,
+        "gpu": gpu,
+        "position": item.get("position"),
+        "opened_at": str(item.get("openedAt") or item.get("firstSeenAt") or ""),
+    }
+
+
+def validate_review_api_url(api_url):
+    """Return a review API URL stripped, or raise ValueError if it is not a usable HTTPS URL.
+
+    A pasted activity.wtf/review page link is normalised to its JSON API URL;
+    no API is assumed when the user has not entered one.
+    """
+    text = (api_url or "").strip()
+    if is_activity_review_url(text):
+        return ACTIVITY_REVIEW_API
+    parsed = urlsplit(text)
+    if parsed.scheme != "https" or not parsed.hostname or parsed.username:
+        raise ValueError("Enter an HTTPS review API URL.")
+    return text
+
+
+def fetch_activity_review(timeout=10, api_url=None):
+    """Load a review list from an HTTPS JSON API the caller opted into: {"repos": [...]} or a bare array.
+
+    Entries may be {"owner", "repo"}, {"url"} / {"repoUrl"}, or "owner/repo" strings.
+    There is no default API: api_url is required, so nothing is fetched until the
+    user enters a link (the activity.wtf list is only one possible API).
+    """
+    if timeout <= 0:
+        raise ValueError("Timeout must be positive.")
+    api_url = validate_review_api_url(api_url)
+    request = urllib.request.Request(
+        api_url,
         headers={"User-Agent": "LUNA-Benchmark-Studio", "Accept": "application/json"},
     )
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
             raw = response.read(MAX_REVIEW_BYTES + 1)
     except (urllib.error.URLError, TimeoutError, OSError) as error:
-        raise RuntimeError(f"Could not load activity.wtf/review: {error}") from error
+        raise RuntimeError(f"Could not load the review list: {error}") from error
     if len(raw) > MAX_REVIEW_BYTES:
-        raise RuntimeError("Response from activity.wtf/review exceeded size limit.")
+        raise RuntimeError("The review list exceeded the size limit.")
     try:
         payload = json.loads(raw.decode("utf-8"))
     except (UnicodeError, ValueError) as error:
-        raise RuntimeError(f"Could not parse activity.wtf/review response: {error}") from error
-    if not isinstance(payload, dict) or not isinstance(payload.get("repos"), list):
-        raise RuntimeError("Unexpected response format from activity.wtf/review.")
+        raise RuntimeError(f"Could not parse the review list: {error}") from error
+    items = payload.get("repos") if isinstance(payload, dict) else payload
+    if not isinstance(items, list):
+        raise RuntimeError("Unexpected review list format; expected a repos array.")
+    # Vendor tags from activity.wtf's scored builds only apply to its own review list.
+    vendor_map = (fetch_activity_builds_vendors(timeout=min(timeout, 6))
+                  if api_url == ACTIVITY_REVIEW_API else {})
     repos = []
-    for item in payload["repos"][:MAX_REVIEW_REPOS]:
-        if not isinstance(item, dict):
-            continue
-        owner = str(item.get("owner") or "").strip()
-        repo = str(item.get("repo") or "").strip()
-        if (not owner or not repo or owner in (".", "..") or repo in (".", "..")
-                or not GITHUB_SEGMENT_RE.fullmatch(owner) or not GITHUB_SEGMENT_RE.fullmatch(repo)):
-            continue
-        repos.append({
-            "name": f"{owner}/{repo}",
-            "owner": owner,
-            "repo": repo,
-            "url": f"https://github.com/{owner}/{repo}",
-            "position": item.get("position"),
-            "opened_at": str(item.get("openedAt") or item.get("firstSeenAt") or ""),
-        })
+    for item in items[:MAX_REVIEW_REPOS]:
+        parsed = _parse_review_repo(item, vendor_map)
+        if parsed:
+            repos.append(parsed)
     assert isinstance(repos, list)
-    return {"synced_at": str(payload.get("syncedAt") or ""), "repos": repos}
+    synced = payload.get("syncedAt") if isinstance(payload, dict) else ""
+    return {"synced_at": str(synced or ""), "repos": repos}
 
 
 def normalize_sha256(value):
@@ -424,6 +637,43 @@ def activity_sha_manifest(root):
     return {"runtime_files": runtime_files, "archives": archives, "presentmon": presentmon}
 
 
+def update_catalog_gpu(root, slug, gpu):
+    clean = re.sub(r"[\r\n|]+", " ", (gpu or "")).strip()
+    if not clean or clean == "?":
+        return False
+    path = Path(root) / "builds" / "catalog.txt"
+    raw = read_text(path)
+    lines = raw.splitlines(keepends=True)
+    changed = False
+    for index, line in enumerate(lines[:MAX_SCAN_ITEMS]):
+        if line.lstrip().startswith("#"):
+            continue
+        row = line.rstrip("\r\n").split("|")
+        if len(row) == 6 and row[0].strip() == slug and row[4].strip() != clean:
+            row[4] = clean
+            ending = line[len(line.rstrip("\r\n")):]
+            lines[index] = "|".join(row) + ending
+            changed = True
+            break
+    if changed:
+        atomic_text(path, "".join(lines))
+    return changed
+
+
+def detect_local_source_gpu(work, slug):
+    src_dir = Path(work) / f"{slug}-src"
+    for filename in ("README.md", "readme.md"):
+        readme = src_dir / filename
+        if readme.is_file():
+            try:
+                with readme.open("rb") as stream:
+                    text = stream.read(MAX_README_BYTES).decode("utf-8", errors="replace")
+                return infer_gpu_support(f"{slug}\n{text}")
+            except OSError:
+                break
+    return infer_gpu_support(slug)
+
+
 def github_repository(source):
     url, _ = release_link(source)
     parsed = urlsplit(url)
@@ -470,13 +720,14 @@ def repository_visibility(source):
     return choices.get(value, "Check failed") if isinstance(value, str) else "Check failed"
 
 
-def add_catalog_source(project, source, ref="", display_name="", expected_sha=""):
+def add_catalog_source(project, source, ref="", display_name="", expected_sha="", gpu="?"):
     if not isinstance(project, dict) or not project.get("root"):
         raise ValueError("Invalid project configuration.")
     root = Path(project["root"])
     expected = normalize_sha256(expected_sha)
+    gpu_val = re.sub(r"[\r\n|]+", " ", (gpu or "?")).strip() or "?"
     if is_activity_review_url(source):
-        raise ValueError("Use the activity.wtf/review browser to pick repositories from the review queue.")
+        raise ValueError("Pick a repository from the review list instead.")
     source, ref = source_revision(source, ref)
     parsed = urlsplit(source)
     if (parsed.scheme != "https" or not parsed.hostname or not parsed.path.strip("/")
@@ -488,6 +739,8 @@ def add_catalog_source(project, source, ref="", display_name="", expected_sha=""
         if url.rstrip("/").removesuffix(".git") == source.removesuffix(".git") and version == ref:
             if expected:
                 project.setdefault("expected_sha256", {})[f"build:{name}"] = expected
+            if gpu_val != "?":
+                update_catalog_gpu(root, name, gpu_val)
             return name
     raw_label = re.sub(r"[\r\n|]+", " ", (display_name or "")).strip()
     label = raw_label or parsed.path.rsplit("/", 1)[-1].removesuffix(".git")
@@ -502,7 +755,7 @@ def add_catalog_source(project, source, ref="", display_name="", expected_sha=""
     if not name:
         raise RuntimeError("Could not allocate a unique build ID.")
     file = root / "builds" / "catalog.txt"
-    atomic_text(file, read_text(file).rstrip("\r\n") + f"\n{name}|{label}|{source}|{ref}|?|auto\n")
+    atomic_text(file, read_text(file).rstrip("\r\n") + f"\n{name}|{label}|{source}|{ref}|{gpu_val}|auto\n")
     if expected:
         project.setdefault("expected_sha256", {})[f"build:{name}"] = expected
     return name
@@ -736,12 +989,19 @@ function Invoke-ResilientDownload([string]$url, [string]$part) {
     $ua = 'LUNA-Benchmark-Studio/""" + APP_VERSION + r"""'
     if (Test-Path -LiteralPath $curl) {
         for ($try = 1; $try -le 2; $try++) {
-            $args = @('-fSL', '--retry', '5', '--retry-delay', '3', '--retry-max-time', '180',
+            $args = @('-fsSL', '--retry', '5', '--retry-delay', '3', '--retry-max-time', '180',
                       '--connect-timeout', '30', '-A', $ua)
             if ($try -eq 1 -and (Test-Path -LiteralPath $part)) { $args += @('--continue-at', '-') }
             elseif (Test-Path -LiteralPath $part) { Remove-Item -LiteralPath $part -Force -ErrorAction SilentlyContinue }
             $args += @('-o', $part, $url)
-            & $curl @args 2>$null
+            # PS 5.1 turns native-command stderr into a terminating error under Stop; curl errors must not abort the retry loop.
+            $prevEap = $ErrorActionPreference
+            try {
+                $ErrorActionPreference = 'Continue'
+                & $curl @args 2>$null
+            } finally {
+                $ErrorActionPreference = $prevEap
+            }
             if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $part)) { return }
         }
     }
@@ -916,6 +1176,10 @@ def install_activity_build(project, row, revision, log):
                 expected = (project.get("expected_sha256") or {}).get(f"build:{slug}", "")
                 sha = record_build_sha(work, slug, expected)
                 log.write(f"> Verified build executable SHA-256: {sha}\n".encode("utf-8"))
+                if len(row) > 4 and row[4].strip() == "?":
+                    detected_gpu = detect_local_source_gpu(work, slug)
+                    if detected_gpu != "?":
+                        update_catalog_gpu(root, slug, detected_gpu)
                 write_queue_entry(root, slug, entry)
 
             if updating:
