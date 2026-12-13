@@ -239,6 +239,81 @@ class StudioTests(unittest.TestCase):
         self.assertIn("Studio.confirm_run_integrity", desk_checked)
         self.assertGreaterEqual(len(desk_checked), 18)
 
+    def test_app_updater_semver_and_sha_parsing(self):
+        self.assertEqual(core.parse_semver("0.1.1"), (0, 1, 1, 0))
+        self.assertEqual(core.parse_semver("v0.1.2"), (0, 1, 2, 0))
+        self.assertLess(core.parse_semver("0.1.1"), core.parse_semver("v0.1.2"))
+        self.assertIsNone(core.parse_semver("not-a-version"))
+
+        sha = "a" * 64
+        parsed = core.parse_sha256sums(f"{sha}  Benchmark-Studio-0.1.2-win-x64.exe\n")
+        self.assertEqual(parsed["Benchmark-Studio-0.1.2-win-x64.exe"], sha)
+
+    def test_app_updater_check_download_and_verify(self):
+        payload = b"fake-binary-payload-for-test"
+        expected_sha = hashlib.sha256(payload).hexdigest()
+        asset = core._platform_release_asset("0.9.9")
+        sums_body = f"{expected_sha}  {asset}\n".encode("utf-8")
+
+        class FakeResp:
+            def __init__(self, url, data=b""):
+                self._url = url
+                self._data = data
+                self._pos = 0
+                self.headers = {"Content-Length": str(len(data))}
+
+            def geturl(self):
+                return self._url
+
+            def read(self, n=-1):
+                if n < 0:
+                    chunk, self._pos = self._data[self._pos:], len(self._data)
+                    return chunk
+                chunk = self._data[self._pos:self._pos + n]
+                self._pos += len(chunk)
+                return chunk
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        def fake_urlopen(req, timeout=12):
+            url = req.full_url if hasattr(req, "full_url") else str(req)
+            if url.endswith("/releases/latest"):
+                return FakeResp("https://github.com/ScikuVRC/luna-benchmark-studio/releases/tag/v0.9.9")
+            if url.endswith("/SHA256SUMS.txt"):
+                return FakeResp(url, sums_body)
+            return FakeResp(url, payload)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+                info = core.check_app_update(current_version="0.1.1")
+                self.assertIsNotNone(info)
+                self.assertEqual(info["version"], "0.9.9")
+                self.assertEqual(info["sha256"], expected_sha)
+                self.assertIsNone(core.check_app_update(current_version="0.9.9"))
+
+                downloaded = core.download_app_update(info, dest_dir=Path(tmp))
+                self.assertEqual(downloaded.read_bytes(), payload)
+
+                bad_info = {**info, "sha256": "0" * 64}
+                downloaded.unlink()
+                with self.assertRaises(RuntimeError):
+                    core.download_app_update(bad_info, dest_dir=Path(tmp))
+
+    def test_windows_updater_script_is_plain_cmd(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            script = core._write_windows_updater(Path(tmp) / "new.exe", Path(tmp) / "app.exe", 12345)
+            try:
+                content = script.read_text(encoding="ascii")
+                self.assertIn('set "PID=12345"', content)
+                self.assertNotIn("EncodedCommand", content)
+                self.assertNotIn("FromBase64String", content)
+            finally:
+                script.unlink(missing_ok=True)
+
 
 if __name__ == "__main__":
     unittest.main()

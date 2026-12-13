@@ -14,6 +14,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 import urllib.error
@@ -26,6 +27,7 @@ from pathlib import Path, PurePosixPath
 from urllib.parse import unquote, urlsplit
 
 APP_VERSION = "0.1.1"
+APP_REPO = "ScikuVRC/luna-benchmark-studio"
 APP = Path(__file__).resolve().parent
 BUNDLE = APP / "assets" / "activity-bench-kit.zip"
 WINDOWS = sys.platform == "win32"
@@ -1615,3 +1617,193 @@ def scan_malware_defender(target, timeout=180):
                       "detail": f"Defender scan failed: {error}", "output": ""}
     assert result["status"] in DEFENDER_STATUSES
     return result
+
+
+# ---------------------------------------------------------------------------
+# App auto-updater (GitHub releases redirect + SHA-256 verification)
+# ---------------------------------------------------------------------------
+
+def parse_semver(value):
+    match = re.fullmatch(r"v?(\d+(?:\.\d+){1,3})", str(value or "").strip())
+    if not match:
+        return None
+    parts = tuple(int(p) for p in match.group(1).split("."))
+    return parts + (0,) * (4 - len(parts))
+
+
+def parse_sha256sums(text):
+    hashes = {}
+    for line in (text or "").splitlines():
+        match = re.match(r"^\s*([0-9a-fA-F]{64})\s+\*?(.+?)\s*$", line)
+        if match:
+            hashes[match.group(2).strip()] = match.group(1).lower()
+    return hashes
+
+
+def _platform_release_asset(version):
+    if WINDOWS:
+        return f"Benchmark-Studio-{version}-win-x64.exe"
+    if PLATFORM == "linux":
+        return f"LUNA-Benchmark-Studio-{version}-linux-x86_64.tar.gz"
+    return ""
+
+
+def check_app_update(current_version=APP_VERSION, repo=APP_REPO, timeout=12):
+    latest_url = f"https://github.com/{repo}/releases/latest"
+    headers = {"User-Agent": f"LUNA-Benchmark-Studio/{current_version}"}
+    req = urllib.request.Request(latest_url, method="HEAD", headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            final_url = resp.geturl()
+    except urllib.error.HTTPError as err:
+        if err.code == 405:
+            req = urllib.request.Request(latest_url, headers=headers)
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                final_url = resp.geturl()
+        else:
+            raise
+    match = re.search(r"/releases/tag/([^/?#]+)$", urlsplit(final_url).path)
+    if not match:
+        return None
+    tag = unquote(match.group(1))
+    remote_ver = parse_semver(tag)
+    local_ver = parse_semver(current_version)
+    if not remote_ver or not local_ver or remote_ver <= local_ver:
+        return None
+    version = tag.lstrip("vV")
+    asset_name = _platform_release_asset(version)
+    base = f"https://github.com/{repo}/releases/download/{tag}"
+    expected_sha = ""
+    if asset_name:
+        try:
+            sums_req = urllib.request.Request(f"{base}/SHA256SUMS.txt", headers=headers)
+            with urllib.request.urlopen(sums_req, timeout=timeout) as resp:
+                sums_text = resp.read(65536).decode("utf-8", errors="replace")
+            expected_sha = parse_sha256sums(sums_text).get(asset_name, "")
+        except (OSError, urllib.error.URLError):
+            expected_sha = ""
+    return {
+        "version": version,
+        "tag": tag,
+        "release_url": f"https://github.com/{repo}/releases/tag/{tag}",
+        "asset_name": asset_name,
+        "asset_url": f"{base}/{asset_name}" if asset_name else "",
+        "sha256": expected_sha,
+    }
+
+
+def download_app_update(update_info, dest_dir=None, progress=None, timeout=60):
+    asset_url = update_info.get("asset_url") or ""
+    asset_name = update_info.get("asset_name") or ""
+    if not asset_url or not asset_name:
+        raise RuntimeError("No downloadable package is available for this platform.")
+    folder = Path(dest_dir) if dest_dir else (DATA / "updates")
+    folder.mkdir(parents=True, exist_ok=True)
+    target = folder / asset_name
+    expected = (update_info.get("sha256") or "").lower()
+    if target.is_file() and expected and file_sha256(target).lower() == expected:
+        return target
+    req = urllib.request.Request(asset_url, headers={"User-Agent": f"LUNA-Benchmark-Studio/{APP_VERSION}"})
+    hasher = hashlib.sha256()
+    with tempfile.NamedTemporaryFile(dir=folder, prefix=".update-", suffix=".part", delete=False) as stream:
+        part = Path(stream.name)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                total = int(resp.headers.get("Content-Length") or 0)
+                downloaded = 0
+                for _ in range(100000):
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    stream.write(chunk)
+                    hasher.update(chunk)
+                    downloaded += len(chunk)
+                    if progress:
+                        progress(downloaded, total)
+        except BaseException:
+            stream.close()
+            part.unlink(missing_ok=True)
+            raise
+    digest = hasher.hexdigest().lower()
+    if expected and digest != expected:
+        part.unlink(missing_ok=True)
+        raise RuntimeError("Downloaded update failed SHA-256 verification and was discarded.")
+    part.replace(target)
+    return target
+
+
+def _write_windows_updater(staged, target_exe, pid):
+    token = uuid.uuid4().hex[:8]
+    script = Path(tempfile.gettempdir()) / f"luna-update-{token}.cmd"
+    # Plain-text batch script: wait for current PID, replace EXE, relaunch, self-delete.
+    body = (
+        "@echo off\r\n"
+        "setlocal\r\n"
+        f"set \"PID={int(pid)}\"\r\n"
+        f"set \"SRC={staged}\"\r\n"
+        f"set \"DST={target_exe}\"\r\n"
+        "for /L %%i in (1,1,30) do (\r\n"
+        "  tasklist /FI \"PID eq %PID%\" 2>nul | find \"%PID%\" >nul\r\n"
+        "  if errorlevel 1 goto :apply\r\n"
+        "  ping -n 2 127.0.0.1 >nul\r\n"
+        ")\r\n"
+        ":apply\r\n"
+        "for /L %%i in (1,1,10) do (\r\n"
+        "  move /Y \"%SRC%\" \"%DST%\" >nul 2>&1\r\n"
+        "  if not errorlevel 1 goto :launch\r\n"
+        "  ping -n 2 127.0.0.1 >nul\r\n"
+        ")\r\n"
+        "exit /b 1\r\n"
+        ":launch\r\n"
+        "start \"\" \"%DST%\"\r\n"
+        "del \"%~f0\" >nul 2>&1\r\n"
+    )
+    atomic_text(script, body, "ascii")
+    return script
+
+
+def _apply_linux_update(archive_path, target_exe):
+    target_exe = Path(target_exe).resolve()
+    with tarfile.open(archive_path, "r:gz") as tar:
+        member = next((m for m in tar.getmembers()
+                       if m.isfile() and Path(m.name).name == "luna-benchmark-studio"), None)
+        if member is None:
+            raise RuntimeError("Update archive does not contain luna-benchmark-studio.")
+        extracted = tar.extractfile(member)
+        if extracted is None:
+            raise RuntimeError("Could not read binary from update archive.")
+        with tempfile.NamedTemporaryFile(dir=target_exe.parent, prefix=".luna-upd-", delete=False) as out:
+            staged = Path(out.name)
+            shutil.copyfileobj(extracted, out)
+    try:
+        os.chmod(staged, 0o755)
+        os.replace(staged, target_exe)
+    except BaseException:
+        staged.unlink(missing_ok=True)
+        raise
+    subprocess.Popen([str(target_exe)], env=native_environment(), start_new_session=True)
+    return "restarting"
+
+
+def apply_app_update(downloaded_path=None, *, target_exe=None, pid=None):
+    if getattr(sys, "frozen", False):
+        if not downloaded_path or not Path(downloaded_path).is_file():
+            raise RuntimeError("Downloaded update file is missing.")
+        exe = Path(target_exe or sys.executable).resolve()
+        if WINDOWS:
+            script = _write_windows_updater(Path(downloaded_path).resolve(), exe, pid or os.getpid())
+            subprocess.Popen(["cmd.exe", "/c", str(script)], creationflags=HIDDEN, close_fds=True)
+            return "restarting"
+        if PLATFORM == "linux":
+            return _apply_linux_update(Path(downloaded_path), exe)
+        raise RuntimeError("Self-update is supported on Windows and Linux builds.")
+    if (APP / ".git").exists() and shutil.which("git"):
+        status = subprocess.check_output(["git", "-C", str(APP), "status", "--porcelain"],
+                                         text=True, creationflags=HIDDEN, env=native_environment()).strip()
+        if status:
+            raise RuntimeError("Local Git changes detected; commit or stash them before auto-updating.")
+        subprocess.run(["git", "-C", str(APP), "pull", "--ff-only"], check=True,
+                       creationflags=HIDDEN, env=native_environment())
+        subprocess.Popen([sys.executable, str(APP / "benchdesk.py")], cwd=APP, env=native_environment())
+        return "restarting"
+    raise RuntimeError("Auto-update requires a standalone build or a Git checkout.")
