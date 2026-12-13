@@ -14,6 +14,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 import urllib.error
@@ -26,6 +27,7 @@ from pathlib import Path, PurePosixPath
 from urllib.parse import unquote, urlsplit
 
 APP_VERSION = "0.1.1"
+APP_REPO = "ScikuVRC/luna-benchmark-studio"
 APP = Path(__file__).resolve().parent
 BUNDLE = APP / "assets" / "activity-bench-kit.zip"
 WINDOWS = sys.platform == "win32"
@@ -291,10 +293,20 @@ def source_revision(source, ref):
 
 def release_link(source):
     parsed = urlsplit(source)
-    match = re.fullmatch(r"/([^/]+)/([^/]+)/releases/tag/(.+)", parsed.path)
-    if parsed.netloc.lower() == "github.com" and parsed.scheme == "https" and match:
-        owner, repo, tag = match.groups()
-        return f"https://github.com/{owner}/{repo}", unquote(tag)
+    if parsed.netloc.lower() == "github.com" and parsed.scheme == "https":
+        path = parsed.path.rstrip("/")
+        match = re.fullmatch(r"/([^/]+)/([^/]+)/releases/tag/(.+)", path)
+        if match:
+            owner, repo, tag = match.groups()
+            return f"https://github.com/{owner}/{repo}", unquote(tag)
+        match = re.fullmatch(r"/([^/]+)/([^/]+)/(?:tree|commit)/([^/]+)", path)
+        if match:
+            owner, repo, ref = match.groups()
+            return f"https://github.com/{owner}/{repo}", unquote(ref)
+        match = re.fullmatch(r"/([^/]+)/([^/]+)/(?:releases(?:/latest)?|tags|commits(?:/.*)?)", path)
+        if match:
+            owner, repo = match.groups()
+            return f"https://github.com/{owner}/{repo}", ""
     return source, ""
 
 
@@ -630,6 +642,52 @@ def detect_local_source_gpu(work, slug):
             except OSError:
                 break
     return infer_gpu_support(slug)
+
+
+def github_repository(source):
+    url, _ = release_link(source)
+    parsed = urlsplit(url)
+    if parsed.scheme != "https" or parsed.netloc.lower() != "github.com":
+        return None
+    path = parsed.path.rstrip("/").removesuffix(".git")
+    match = re.fullmatch(r"/([a-zA-Z0-9][a-zA-Z0-9-]*)/([a-zA-Z0-9_.-]+)", path)
+    if match and match[2] not in {".", ".."}:
+        return f"{match[1]}/{match[2]}".lower()
+    return None
+
+
+def repository_visibility(source):
+    repo = github_repository(source)
+    if not repo:
+        return "Unverified"
+    choices = {"public": "Public", "private": "Private", "internal": "Internal"}
+    gh = shutil.which("gh")
+    if gh:
+        env = native_environment({"GH_PROMPT_DISABLED": "1", "GH_DEBUG": ""})
+        try:
+            checked = subprocess.run([gh, "api", "--hostname", "github.com", f"repos/{repo}", "--jq", ".visibility"],
+                                     env=env, capture_output=True, text=True, timeout=6, creationflags=HIDDEN)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        else:
+            value = choices.get(checked.stdout.strip()) if checked.returncode == 0 else None
+            if value:
+                return value
+    request = urllib.request.Request(
+        f"https://api.github.com/repos/{repo}",
+        headers={"Accept": "application/vnd.github+json", "User-Agent": "LUNA-Benchmark-Studio"},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=6) as response:
+            value = json.loads(response.read(256 * 1024)).get("visibility")
+    except urllib.error.HTTPError as error:
+        if error.code == 429 or (error.code == 403 and error.headers
+                                 and error.headers.get("X-RateLimit-Remaining") == "0"):
+            return "Rate limited"
+        return "Not accessible" if error.code in (401, 403, 404, 451) else "Check failed"
+    except (OSError, ValueError, AttributeError):
+        return "Check failed"
+    return choices.get(value, "Check failed") if isinstance(value, str) else "Check failed"
 
 
 def add_catalog_source(project, source, ref="", display_name="", expected_sha="", gpu="?"):
@@ -1282,8 +1340,35 @@ def export_activity_zips(project):
     return copy_result_zips(archives, destination / session)
 
 
+def repair_activity_pass_launcher(root):
+    path = root / "scripts" / "bench.ps1"
+    if not path.is_file():
+        return
+    source = read_text(path)
+    unquoted = "Start-Process powershell -ArgumentList '-ExecutionPolicy', 'Bypass', '-File', $Play"
+    if unquoted not in source:
+        return
+    # Windows PowerShell joins ArgumentList into one string. Quote the nested
+    # launcher path too, since the kit lives under "Benchmark Studio" by default.
+    repaired = source.replace(unquoted, unquoted[:-len("$Play")] + r'"`"$Play`""', 1)
+    repaired = repaired.replace('Remove-Item "Env:$DataEnv"',
+                                '$null = $launcher.Handle\nRemove-Item "Env:$DataEnv"', 1)
+    wait = "    if (-not $p) { Start-Sleep -Milliseconds 500 }"
+    if wait in repaired:
+        repaired = repaired.replace(wait, r"""
+    if (-not $p -and $launcher.HasExited -and $launcher.ExitCode -ne 0) {
+        Write-Output "$Tag : launcher exited with code $($launcher.ExitCode)"
+        $launchError = Join-Path $Out "$Tag.stderr.log"
+        if (Test-Path -LiteralPath $launchError) { Get-Content -LiteralPath $launchError -Tail 6 }
+        break
+    }
+""".lstrip("\n") + wait, 1)
+    atomic_text(path, repaired, "utf-8-sig")
+
+
 def start_activity(root, code, only, elevated, fresh):
     # Launch via a plain-text script + JSON payload instead of -EncodedCommand to avoid AV false positives.
+    repair_activity_pass_launcher(root)
     (root / "STOP").unlink(missing_ok=True)
     scripts_dir = root / "scripts"
     scripts_dir.mkdir(parents=True, exist_ok=True)
@@ -1302,6 +1387,11 @@ try {
         }
     }
     & '.\Start-Bench.ps1' -Code $d.code -Only $d.only
+    if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) {
+        Write-Host "Benchmark exited with code $LASTEXITCODE." -ForegroundColor Red
+        Read-Host 'Press Enter to close'
+        exit $LASTEXITCODE
+    }
 } catch {
     Write-Host $_ -ForegroundColor Red
     Read-Host 'Press Enter to close'
@@ -1312,7 +1402,9 @@ try {
     args = ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(launcher_path)]
     if not elevated:
         return subprocess.Popen([POWERSHELL, *args], cwd=root, creationflags=CREATE_CONSOLE)
-    escaped = str(launcher_path).replace("'", "''")
+    # Windows PowerShell 5.1 Start-Process joins -ArgumentList without quoting spaces, so quote -File explicitly.
+    quoted_file = '"' + str(launcher_path).replace('"', '""') + '"'
+    escaped = quoted_file.replace("'", "''")
     broker = (
         "try { $p = Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') "
         f"-ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-File','{escaped}') "
@@ -1842,3 +1934,241 @@ def scan_malware_defender(target, timeout=180):
                       "detail": f"Defender scan failed: {error}", "output": ""}
     assert result["status"] in DEFENDER_STATUSES
     return result
+
+
+# ---------------------------------------------------------------------------
+# App auto-updater (GitHub releases redirect + SHA-256 verification)
+# ---------------------------------------------------------------------------
+
+def parse_semver(value):
+    match = re.fullmatch(r"v?(\d+(?:\.\d+){1,3})", str(value or "").strip())
+    if not match:
+        return None
+    parts = tuple(int(p) for p in match.group(1).split("."))
+    return parts + (0,) * (4 - len(parts))
+
+
+def parse_sha256sums(text):
+    hashes = {}
+    for line in (text or "").splitlines():
+        match = re.match(r"^\s*([0-9a-fA-F]{64})\s+\*?(.+?)\s*$", line)
+        if match:
+            hashes[match.group(2).strip()] = match.group(1).lower()
+    return hashes
+
+
+def _platform_release_asset(version):
+    if WINDOWS:
+        return f"Benchmark-Studio-{version}-win-x64.exe"
+    if PLATFORM == "linux":
+        return f"LUNA-Benchmark-Studio-{version}-linux-x86_64.tar.gz"
+    return ""
+
+
+def _installed_app_sha():
+    if getattr(sys, "frozen", False) and WINDOWS:
+        exe = Path(sys.executable)
+        if exe.is_file():
+            return file_sha256(exe).lower()
+    marker = DATA / "updates" / "installed-release-sha.txt"
+    if marker.is_file():
+        return normalize_sha256(read_text(marker)).lower()
+    return ""
+
+
+def _check_git_source_update(repo=APP_REPO, timeout=12):
+    if getattr(sys, "frozen", False) or not (APP / ".git").exists():
+        return None
+    git = shutil.which("git")
+    if not git:
+        return None
+    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GCM_INTERACTIVE": "never"}
+    local_head = subprocess.check_output([git, "-C", str(APP), "rev-parse", "HEAD"],
+                                         text=True, timeout=timeout, creationflags=HIDDEN, env=env).strip()
+    remote = subprocess.check_output([git, "-C", str(APP), "ls-remote", "origin", "HEAD"],
+                                     text=True, timeout=timeout, creationflags=HIDDEN, env=env).strip()
+    remote_head = remote.split()[0] if remote else ""
+    if remote_head and re.fullmatch(r"[0-9a-f]{40,64}", remote_head) and remote_head != local_head:
+        return {
+            "version": f"{APP_VERSION} ({remote_head[:7]})",
+            "tag": remote_head[:7],
+            "hotfix": True,
+            "release_url": f"https://github.com/{repo}/commit/{remote_head}",
+            "asset_name": "",
+            "asset_url": "",
+            "sha256": remote_head,
+        }
+    return None
+
+
+def check_app_update(current_version=APP_VERSION, repo=APP_REPO, timeout=12, local_sha=None):
+    latest_url = f"https://github.com/{repo}/releases/latest"
+    headers = {"User-Agent": f"LUNA-Benchmark-Studio/{current_version}"}
+    req = urllib.request.Request(latest_url, method="HEAD", headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            final_url = resp.geturl()
+    except urllib.error.HTTPError as err:
+        if err.code == 405:
+            req = urllib.request.Request(latest_url, headers=headers)
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                final_url = resp.geturl()
+        else:
+            raise
+    match = re.search(r"/releases/tag/([^/?#]+)$", urlsplit(final_url).path)
+    if not match:
+        return _check_git_source_update(repo=repo, timeout=timeout)
+    tag = unquote(match.group(1))
+    remote_ver = parse_semver(tag)
+    local_ver = parse_semver(current_version)
+    if not remote_ver or not local_ver or remote_ver < local_ver:
+        return None
+    version = tag.lstrip("vV")
+    asset_name = _platform_release_asset(version)
+    base = f"https://github.com/{repo}/releases/download/{tag}"
+    expected_sha = ""
+    if asset_name:
+        try:
+            sums_req = urllib.request.Request(f"{base}/SHA256SUMS.txt", headers=headers)
+            with urllib.request.urlopen(sums_req, timeout=timeout) as resp:
+                sums_text = resp.read(65536).decode("utf-8", errors="replace")
+            expected_sha = parse_sha256sums(sums_text).get(asset_name, "")
+        except (OSError, urllib.error.URLError):
+            expected_sha = ""
+    hotfix = False
+    if remote_ver == local_ver:
+        if not getattr(sys, "frozen", False) and local_sha is None:
+            return _check_git_source_update(repo=repo, timeout=timeout)
+        installed = (local_sha if local_sha is not None else _installed_app_sha()).lower()
+        if not expected_sha or not installed or expected_sha == installed:
+            return None
+        hotfix = True
+    return {
+        "version": f"{version} (new fix)" if hotfix else version,
+        "tag": tag,
+        "hotfix": hotfix,
+        "release_url": f"https://github.com/{repo}/releases/tag/{tag}",
+        "asset_name": asset_name,
+        "asset_url": f"{base}/{asset_name}" if asset_name else "",
+        "sha256": expected_sha,
+    }
+
+
+def download_app_update(update_info, dest_dir=None, progress=None, timeout=60):
+    asset_url = update_info.get("asset_url") or ""
+    asset_name = update_info.get("asset_name") or ""
+    if not asset_url or not asset_name:
+        raise RuntimeError("No downloadable package is available for this platform.")
+    folder = Path(dest_dir) if dest_dir else (DATA / "updates")
+    folder.mkdir(parents=True, exist_ok=True)
+    target = folder / asset_name
+    expected = (update_info.get("sha256") or "").lower()
+    if target.is_file() and expected and file_sha256(target).lower() == expected:
+        return target
+    req = urllib.request.Request(asset_url, headers={"User-Agent": f"LUNA-Benchmark-Studio/{APP_VERSION}"})
+    hasher = hashlib.sha256()
+    with tempfile.NamedTemporaryFile(dir=folder, prefix=".update-", suffix=".part", delete=False) as stream:
+        part = Path(stream.name)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                total = int(resp.headers.get("Content-Length") or 0)
+                downloaded = 0
+                for _ in range(100000):
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    stream.write(chunk)
+                    hasher.update(chunk)
+                    downloaded += len(chunk)
+                    if progress:
+                        progress(downloaded, total)
+        except BaseException:
+            stream.close()
+            part.unlink(missing_ok=True)
+            raise
+    digest = hasher.hexdigest().lower()
+    if expected and digest != expected:
+        part.unlink(missing_ok=True)
+        raise RuntimeError("Downloaded update failed SHA-256 verification and was discarded.")
+    part.replace(target)
+    return target
+
+
+def _write_windows_updater(staged, target_exe, pid):
+    token = uuid.uuid4().hex[:8]
+    script = Path(tempfile.gettempdir()) / f"luna-update-{token}.cmd"
+    # Plain-text batch script: wait for current PID, replace EXE, relaunch, self-delete.
+    body = (
+        "@echo off\r\n"
+        "setlocal\r\n"
+        f"set \"PID={int(pid)}\"\r\n"
+        f"set \"SRC={staged}\"\r\n"
+        f"set \"DST={target_exe}\"\r\n"
+        "for /L %%i in (1,1,30) do (\r\n"
+        "  tasklist /FI \"PID eq %PID%\" 2>nul | find \"%PID%\" >nul\r\n"
+        "  if errorlevel 1 goto :apply\r\n"
+        "  ping -n 2 127.0.0.1 >nul\r\n"
+        ")\r\n"
+        ":apply\r\n"
+        "for /L %%i in (1,1,10) do (\r\n"
+        "  move /Y \"%SRC%\" \"%DST%\" >nul 2>&1\r\n"
+        "  if not errorlevel 1 goto :launch\r\n"
+        "  ping -n 2 127.0.0.1 >nul\r\n"
+        ")\r\n"
+        "exit /b 1\r\n"
+        ":launch\r\n"
+        "start \"\" \"%DST%\"\r\n"
+        "del \"%~f0\" >nul 2>&1\r\n"
+    )
+    atomic_text(script, body, "ascii")
+    return script
+
+
+def _apply_linux_update(archive_path, target_exe):
+    target_exe = Path(target_exe).resolve()
+    with tarfile.open(archive_path, "r:gz") as tar:
+        member = next((m for m in tar.getmembers()
+                       if m.isfile() and Path(m.name).name == "luna-benchmark-studio"), None)
+        if member is None:
+            raise RuntimeError("Update archive does not contain luna-benchmark-studio.")
+        extracted = tar.extractfile(member)
+        if extracted is None:
+            raise RuntimeError("Could not read binary from update archive.")
+        with tempfile.NamedTemporaryFile(dir=target_exe.parent, prefix=".luna-upd-", delete=False) as out:
+            staged = Path(out.name)
+            shutil.copyfileobj(extracted, out)
+    try:
+        os.chmod(staged, 0o755)
+        os.replace(staged, target_exe)
+    except BaseException:
+        staged.unlink(missing_ok=True)
+        raise
+    marker = DATA / "updates" / "installed-release-sha.txt"
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    atomic_text(marker, file_sha256(archive_path).lower() + "\n")
+    subprocess.Popen([str(target_exe)], env=native_environment(), start_new_session=True)
+    return "restarting"
+
+
+def apply_app_update(downloaded_path=None, *, target_exe=None, pid=None):
+    if getattr(sys, "frozen", False):
+        if not downloaded_path or not Path(downloaded_path).is_file():
+            raise RuntimeError("Downloaded update file is missing.")
+        exe = Path(target_exe or sys.executable).resolve()
+        if WINDOWS:
+            script = _write_windows_updater(Path(downloaded_path).resolve(), exe, pid or os.getpid())
+            subprocess.Popen(["cmd.exe", "/c", str(script)], creationflags=HIDDEN, close_fds=True)
+            return "restarting"
+        if PLATFORM == "linux":
+            return _apply_linux_update(Path(downloaded_path), exe)
+        raise RuntimeError("Self-update is supported on Windows and Linux builds.")
+    if (APP / ".git").exists() and shutil.which("git"):
+        status = subprocess.check_output(["git", "-C", str(APP), "status", "--porcelain"],
+                                         text=True, creationflags=HIDDEN, env=native_environment()).strip()
+        if status:
+            raise RuntimeError("Local Git changes detected; commit or stash them before auto-updating.")
+        subprocess.run(["git", "-C", str(APP), "pull", "--ff-only"], check=True,
+                       creationflags=HIDDEN, env=native_environment())
+        subprocess.Popen([sys.executable, str(APP / "benchdesk.py")], cwd=APP, env=native_environment())
+        return "restarting"
+    raise RuntimeError("Auto-update requires a standalone build or a Git checkout.")

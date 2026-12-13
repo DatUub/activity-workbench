@@ -115,7 +115,20 @@ class Studio(tk.Tk):
         self.messages = queue.Queue()
         self.update_messages = queue.Queue()
         self.update_cache = {}
+        self.visibility_cache = {}
+        self.visibility_pending = set()
+        self.visibility_messages = queue.Queue()
         self.update_scan = None
+        self.auto_update = bool(self.state.get("auto_update", True))
+        self.app_update_queue = queue.Queue()
+        self.app_update_info = None
+        self.app_update_file = None
+        self.app_update_checking = False
+        self.app_update_downloading = False
+        self.app_update_progress = ""
+        self.app_update_dismissed = False
+        self.app_update_prompted_key = ""
+        self.app_update_timer = None
         self.build_log = None
         self.last_failed_build_log = None
         self.build_job = ""
@@ -162,8 +175,11 @@ class Studio(tk.Tk):
         tk.Label(self.sidebar, textvariable=self.status, bg=SIDE, fg=MUTED, wraplength=165,
                  justify="left", anchor="sw").pack(side="bottom", fill="x")
         self.job_meter = self.make_meter(self.sidebar)
-        self.main = tk.Frame(self, bg=BG, padx=25, pady=20)
-        self.main.pack(side="left", fill="both", expand=True)
+        self.right = tk.Frame(self, bg=BG)
+        self.right.pack(side="left", fill="both", expand=True)
+        self.update_banner = tk.Frame(self.right, bg=BG)
+        self.main = tk.Frame(self.right, bg=BG, padx=25, pady=20)
+        self.main.pack(side="top", fill="both", expand=True)
         self.update_projects()
         self.show("Workspace")
         self.bind("<MouseWheel>", self.scroll_builds, add="+")
@@ -173,6 +189,7 @@ class Studio(tk.Tk):
         self.hardware_queue = queue.Queue()
         threading.Thread(target=self.read_hardware, args=(self.hardware_queue,), daemon=True).start()
         self.hardware_timer = self.after(200, self.poll_hardware)
+        self.app_update_timer = self.after(1500, self.maybe_check_app_update)
         self.deiconify()
 
     def load_library(self):
@@ -388,7 +405,7 @@ class Studio(tk.Tk):
         self.destroy()
 
     def destroy(self):
-        for name in ("motion_timer", "poll_timer", "hardware_timer"):
+        for name in ("motion_timer", "poll_timer", "hardware_timer", "app_update_timer"):
             timer = getattr(self, name, None)
             if timer is not None:
                 self.after_cancel(timer)
@@ -723,6 +740,9 @@ class Studio(tk.Tk):
         column = self.label(header, "Status", 9, MUTED, True)
         column.configure(width=21)
         column.pack(side="right", fill="y", padx=(5, 7))
+        visibility = self.label(header, "Visibility", 9, MUTED, True)
+        visibility.configure(width=14)
+        visibility.pack(side="right", fill="y", padx=(4, 12))
         list_box = tk.Frame(box, bg=FIELD)
         list_box.pack(fill="both", expand=True)
         self.build_canvas = canvas = tk.Canvas(list_box, bg=FIELD, highlightthickness=0)
@@ -811,7 +831,9 @@ class Studio(tk.Tk):
             frame.pack(fill="x")
             title = tk.Frame(frame, bg=frame.cget("bg"))
             self.label(title, f"{name}   ·   {revision or 'Latest'}", 11, TEXT, True).pack(anchor="w")
-            repo = source.split("://", 1)[-1]
+            github_repo = core.github_repository(source)
+            flag = self.build_visibility(github_repo)
+            repo = "Private repository" if flag in {"Private", "Internal"} else source.split("://", 1)[-1]
             self.label(title, f"{repo}   ·   {gpu if gpu != '?' else 'GPU support unspecified'}", 9, MUTED).pack(anchor="w")
             actions = tk.Frame(frame, bg=frame.cget("bg"), width=197)
             actions.pack(side="right", fill="y")
@@ -841,6 +863,16 @@ class Studio(tk.Tk):
             state = self.label(frame, status if len(status) < 25 else status[:23] + "…", 9, color, True)
             state.configure(width=21)
             state.pack(side="right", padx=(5, 7))
+            if github_repo:
+                checking = github_repo in self.visibility_pending
+                access = self.button(frame, "Checking…" if checking else flag or "Check visibility",
+                                     lambda row=row: self.check_build_visibility(row))
+                access.configure(width=12, state="disabled" if checking or busy else "normal",
+                                 fg={"Public": "#83dbc5", "Private": "#e6ba87"}.get(flag, TEXT))
+            else:
+                access = self.label(frame, "Unverified", 9, MUTED)
+                access.configure(width=14)
+            access.pack(side="right", padx=(4, 12))
             title.pack(side="left", fill="x", expand=True)
         if not shown:
             self.label(self.build_list, "No builds match the search.", color=MUTED).pack(anchor="w", padx=12, pady=14)
@@ -849,6 +881,40 @@ class Studio(tk.Tk):
         self.build_status.configure(text=f"{installed} installed   ·   {available} updates available")
         canvas.update_idletasks()
         canvas.yview_moveto(start)
+
+    def build_visibility(self, repo):
+        cached = self.visibility_cache.get(repo)
+        return cached[0] if cached and time.monotonic() - cached[1] < 300 else None
+
+    def check_build_visibility(self, row):
+        self.available()
+        repo = core.github_repository(row[2])
+        if not repo or repo in self.visibility_pending:
+            return
+        self.visibility_pending.add(repo)
+        self.status.set(f"Checking visibility · {row[1]}")
+        self.render_build_rows()
+
+        def worker():
+            result = core.repository_visibility(row[2])
+            self.visibility_messages.put((repo, row[1], result))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def poll_visibility(self):
+        changed = False
+        for _ in range(MAX_QUEUE_BATCH):
+            try:
+                repo, name, result = self.visibility_messages.get_nowait()
+            except queue.Empty:
+                break
+            self.visibility_pending.discard(repo)
+            self.visibility_cache[repo] = (result, time.monotonic())
+            if not self.job:
+                self.status.set(f"{name} · {result}")
+            changed = True
+        if changed:
+            self.render_build_rows()
 
     def scan_updates(self, force=False):
         if self.update_scan:
@@ -910,6 +976,10 @@ class Studio(tk.Tk):
 
     def download_build(self, row, revision=None):
         self.available()
+        repo = core.github_repository(row[2])
+        if repo and (repo in self.visibility_pending or not self.build_visibility(repo)):
+            self.check_build_visibility(row)
+            return
         self.save()
         core.validate_paths(self.project, game_required=False, check_game=False)
         label = ("Updating " if revision else "Downloading ") + row[1]
@@ -1050,9 +1120,13 @@ class Studio(tk.Tk):
         if self.activity:
             self.button(output_actions, "Copy current ZIPs", self.copy_current_zips).pack(side="left", padx=7)
         self.button(output_actions, "Save project", self.save_notice).pack(side="right")
+        self.button(output_actions, "Check app update", lambda: self.check_app_update(manual=True)).pack(side="right", padx=(0, 7))
+        auto_upd = tk.BooleanVar(self, value=self.auto_update)
+        ttk.Checkbutton(output_actions, text="Auto-update app", variable=auto_upd,
+                        command=lambda: self.safely(lambda: self.set_auto_update(auto_upd.get()))).pack(side="right", padx=7)
         motion = tk.BooleanVar(self, value=self.animate_launcher)
         ttk.Checkbutton(output_actions, text="Animate launcher", variable=motion,
-                        command=lambda: self.safely(lambda: self.set_launcher_motion(motion.get()))).pack(side="right", padx=9)
+                        command=lambda: self.safely(lambda: self.set_launcher_motion(motion.get()))).pack(side="right", padx=7)
         picker = ttk.Combobox(panel, values=list(files), state="readonly")
         picker.current(0)
         picker.pack(fill="x", pady=3)
@@ -1093,6 +1167,150 @@ class Studio(tk.Tk):
         self.state["animate_launcher"] = enabled
         self.save()
         self.sync_motion()
+
+    def set_auto_update(self, enabled):
+        self.auto_update = enabled
+        self.state["auto_update"] = enabled
+        self.save()
+        if enabled:
+            self.maybe_check_app_update()
+
+    def maybe_check_app_update(self):
+        self.app_update_timer = None
+        if self.auto_update:
+            self.check_app_update(manual=False)
+            self.app_update_timer = self.after(15 * 60 * 1000, self.maybe_check_app_update)
+
+    def check_app_update(self, manual=False):
+        if self.app_update_checking or self.app_update_downloading:
+            if manual:
+                self.status.set("Already checking for app updates")
+            return
+        self.app_update_checking = True
+        if manual:
+            self.app_update_dismissed = False
+            self.status.set("Checking GitHub for app updates…")
+
+        def worker():
+            try:
+                info = core.check_app_update()
+            except Exception as error:
+                self.app_update_queue.put(("check_error", manual, str(error)))
+            else:
+                self.app_update_queue.put(("check_done", manual, info))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def start_app_update_download(self, info, auto_prompt=False):
+        if self.app_update_downloading:
+            return
+        if not getattr(sys, "frozen", False):
+            self.apply_staged_app_update()
+            return
+        self.app_update_downloading = True
+        self.app_update_progress = f"Downloading v{info['version']}…"
+        self.render_app_update_banner()
+
+        def on_progress(done, total):
+            pct = f" {int(done * 100 / total)}%" if total else ""
+            self.app_update_queue.put(("progress", auto_prompt, f"Downloading v{info['version']}…{pct}"))
+
+        def worker():
+            try:
+                path = core.download_app_update(info, progress=on_progress)
+            except Exception as error:
+                self.app_update_queue.put(("download_error", auto_prompt, str(error)))
+            else:
+                self.app_update_queue.put(("download_done", auto_prompt, path))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def apply_staged_app_update(self):
+        if self.job:
+            messagebox.showinfo("Update ready", "Wait for the current job or benchmark to finish, then click Install & Restart.", parent=self)
+            return
+        try:
+            core.apply_app_update(self.app_update_file)
+        except Exception as error:
+            messagebox.showerror("App update failed", str(error), parent=self)
+            return
+        self.save()
+        self.destroy()
+
+    def dismiss_app_update(self):
+        self.app_update_dismissed = True
+        self.render_app_update_banner()
+
+    def render_app_update_banner(self):
+        for child in self.update_banner.winfo_children():
+            child.destroy()
+        info = self.app_update_info
+        if not info or self.app_update_dismissed:
+            self.update_banner.pack_forget()
+            return
+        bar = tk.Frame(self.update_banner, bg=SELECT, padx=16, pady=8,
+                       highlightbackground=BLUE, highlightthickness=1)
+        bar.pack(fill="x", padx=25, pady=(12, 0))
+        if self.app_update_downloading:
+            text = self.app_update_progress or f"Downloading LUNA Benchmark Studio v{info['version']}…"
+        elif self.app_update_file:
+            text = f"LUNA Benchmark Studio v{info['version']} is ready (SHA-256 verified)."
+        else:
+            text = f"Update available: LUNA Benchmark Studio v{info['version']} (current v{core.APP_VERSION})."
+        self.label(bar, text, 10, TEXT, True).pack(side="left")
+        if not self.app_update_downloading:
+            self.button(bar, "Dismiss", self.dismiss_app_update).pack(side="right", padx=(6, 0))
+            if self.app_update_file or not getattr(sys, "frozen", False):
+                self.button(bar, "Install & Restart", self.apply_staged_app_update, primary=True).pack(side="right")
+            else:
+                self.button(bar, "Update now", lambda: self.start_app_update_download(info, auto_prompt=True), primary=True).pack(side="right")
+        self.update_banner.pack(side="top", fill="x", before=self.main)
+
+    def poll_app_update(self):
+        for _ in range(32):
+            try:
+                kind, flag, payload = self.app_update_queue.get_nowait()
+            except queue.Empty:
+                break
+            if kind == "check_done":
+                self.app_update_checking = False
+                if payload:
+                    key = payload.get("sha256") or payload.get("tag") or payload.get("version") or ""
+                    if key != self.app_update_prompted_key:
+                        self.app_update_dismissed = False
+                    self.app_update_info = payload
+                    self.render_app_update_banner()
+                    should_ask = (flag or key != self.app_update_prompted_key) and not self.job
+                    if should_ask:
+                        self.app_update_prompted_key = key
+                        if messagebox.askyesno(
+                            "Update available",
+                            f"A new update is available on GitHub: LUNA Benchmark Studio v{payload['version']}.\n\n"
+                            "Download and install it now?",
+                            parent=self,
+                        ):
+                            self.start_app_update_download(payload, auto_prompt=True)
+                elif flag:
+                    self.status.set(f"LUNA Benchmark Studio v{core.APP_VERSION} is up to date")
+            elif kind == "check_error":
+                self.app_update_checking = False
+                if flag:
+                    self.status.set("Could not check for app updates")
+            elif kind == "progress":
+                self.app_update_progress = payload
+                self.render_app_update_banner()
+            elif kind == "download_done":
+                self.app_update_downloading = False
+                self.app_update_file = payload
+                self.render_app_update_banner()
+                if not self.job:
+                    self.apply_staged_app_update()
+            elif kind == "download_error":
+                self.app_update_downloading = False
+                self.app_update_progress = ""
+                self.render_app_update_banner()
+                if flag:
+                    messagebox.showerror("App update failed", payload, parent=self)
 
     def choose_kit(self):
         self.available()
@@ -1210,6 +1428,8 @@ class Studio(tk.Tk):
         self.poll_timer = None
         try:
             self.poll_updates()
+            self.poll_visibility()
+            self.poll_app_update()
             if not self.job:
                 return
             proc, label, kit = self.job

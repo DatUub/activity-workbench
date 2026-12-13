@@ -6,6 +6,7 @@ import json
 import subprocess
 import sys
 import tempfile
+import zipfile
 import unittest
 import urllib.error
 import warnings
@@ -353,6 +354,132 @@ class StudioTests(unittest.TestCase):
         for name in studio_targets:
             self.assertIn(f"Studio.{name}", desk_checked)
         self.assertGreaterEqual(len(desk_checked), 28)
+
+    def test_app_updater_semver_and_sha_parsing(self):
+        self.assertEqual(core.parse_semver("0.1.1"), (0, 1, 1, 0))
+        self.assertEqual(core.parse_semver("v0.1.2"), (0, 1, 2, 0))
+        self.assertLess(core.parse_semver("0.1.1"), core.parse_semver("v0.1.2"))
+        self.assertIsNone(core.parse_semver("not-a-version"))
+
+        sha = "a" * 64
+        parsed = core.parse_sha256sums(f"{sha}  Benchmark-Studio-0.1.2-win-x64.exe\n")
+        self.assertEqual(parsed["Benchmark-Studio-0.1.2-win-x64.exe"], sha)
+
+    def test_app_updater_check_download_and_verify(self):
+        payload = b"fake-binary-payload-for-test"
+        expected_sha = hashlib.sha256(payload).hexdigest()
+        asset = core._platform_release_asset("0.9.9")
+        sums_body = f"{expected_sha}  {asset}\n".encode("utf-8")
+
+        class FakeResp:
+            def __init__(self, url, data=b""):
+                self._url = url
+                self._data = data
+                self._pos = 0
+                self.headers = {"Content-Length": str(len(data))}
+
+            def geturl(self):
+                return self._url
+
+            def read(self, n=-1):
+                if n < 0:
+                    chunk, self._pos = self._data[self._pos:], len(self._data)
+                    return chunk
+                chunk = self._data[self._pos:self._pos + n]
+                self._pos += len(chunk)
+                return chunk
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        def fake_urlopen(req, timeout=12):
+            url = req.full_url if hasattr(req, "full_url") else str(req)
+            if url.endswith("/releases/latest"):
+                return FakeResp("https://github.com/ScikuVRC/luna-benchmark-studio/releases/tag/v0.9.9")
+            if url.endswith("/SHA256SUMS.txt"):
+                return FakeResp(url, sums_body)
+            return FakeResp(url, payload)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+                info = core.check_app_update(current_version="0.1.1")
+                self.assertIsNotNone(info)
+                self.assertEqual(info["version"], "0.9.9")
+                self.assertEqual(info["sha256"], expected_sha)
+                # Same version with matching SHA -> up to date
+                self.assertIsNone(core.check_app_update(current_version="0.9.9", local_sha=expected_sha))
+                # Same version with different SHA -> detects hotfix push!
+                hotfix = core.check_app_update(current_version="0.9.9", local_sha="1" * 64)
+                self.assertIsNotNone(hotfix)
+                self.assertTrue(hotfix["hotfix"])
+                self.assertIn("new fix", hotfix["version"])
+
+                downloaded = core.download_app_update(info, dest_dir=Path(tmp))
+                self.assertEqual(downloaded.read_bytes(), payload)
+
+                bad_info = {**info, "sha256": "0" * 64}
+                downloaded.unlink()
+                with self.assertRaises(RuntimeError):
+                    core.download_app_update(bad_info, dest_dir=Path(tmp))
+
+    def test_release_link_normalizes_github_subpaths(self):
+        self.assertEqual(
+            core.source_revision("https://github.com/motherforge/mothercore/releases", "v0.2.3"),
+            ("https://github.com/motherforge/mothercore", "v0.2.3"),
+        )
+        self.assertEqual(
+            core.source_revision("https://github.com/motherforge/mothercore/releases/latest", ""),
+            ("https://github.com/motherforge/mothercore", ""),
+        )
+        self.assertEqual(
+            core.source_revision("https://github.com/motherforge/mothercore/releases/tag/v0.2.3", ""),
+            ("https://github.com/motherforge/mothercore", "v0.2.3"),
+        )
+        self.assertEqual(
+            core.source_revision("https://github.com/motherforge/mothercore/tree/main", ""),
+            ("https://github.com/motherforge/mothercore", "main"),
+        )
+
+    def test_start_activity_quotes_spaced_path_for_elevated_start_process(self):
+        with tempfile.TemporaryDirectory(prefix="Benchmark Studio ") as tmp:
+            root = Path(tmp)
+            with mock.patch("subprocess.Popen") as popen_mock:
+                core.start_activity(root, "", "mothercore", elevated=True, fresh=False)
+                popen_mock.assert_called_once()
+                cmd = popen_mock.call_args[0][0]
+                broker = cmd[-1]
+                launcher = root / "scripts" / ".luna-run.ps1"
+                self.assertIn(f"'\"{launcher}\"'", broker)
+
+    def test_activity_pass_repair_quotes_nested_launcher_and_reports_failure(self):
+        with tempfile.TemporaryDirectory(prefix="Benchmark Studio ") as tmp:
+            root = Path(tmp)
+            scripts = root / "scripts"
+            scripts.mkdir()
+            path = scripts / "bench.ps1"
+            with zipfile.ZipFile(core.BUNDLE) as bundle:
+                path.write_bytes(bundle.read("activity-bench-kit/scripts/bench.ps1"))
+            core.repair_activity_pass_launcher(root)
+            fixed = core.read_text(path)
+            self.assertIn(r"""'-File', "`"$Play`"" """.rstrip(), fixed)
+            self.assertIn("$launcher.HasExited -and $launcher.ExitCode -ne 0", fixed)
+            self.assertIn("Get-Content -LiteralPath $launchError -Tail 6", fixed)
+            core.repair_activity_pass_launcher(root)
+            self.assertEqual(core.read_text(path), fixed)
+
+    def test_windows_updater_script_is_plain_cmd(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            script = core._write_windows_updater(Path(tmp) / "new.exe", Path(tmp) / "app.exe", 12345)
+            try:
+                content = script.read_text(encoding="ascii")
+                self.assertIn('set "PID=12345"', content)
+                self.assertNotIn("EncodedCommand", content)
+                self.assertNotIn("FromBase64String", content)
+            finally:
+                script.unlink(missing_ok=True)
 
 
 if __name__ == "__main__":
