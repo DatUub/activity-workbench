@@ -115,6 +115,9 @@ class Studio(tk.Tk):
         self.messages = queue.Queue()
         self.update_messages = queue.Queue()
         self.update_cache = {}
+        self.visibility_cache = {}
+        self.visibility_pending = set()
+        self.visibility_messages = queue.Queue()
         self.update_scan = None
         self.auto_update = bool(self.state.get("auto_update", True))
         self.app_update_queue = queue.Queue()
@@ -696,6 +699,9 @@ class Studio(tk.Tk):
         column = self.label(header, "Status", 9, MUTED, True)
         column.configure(width=21)
         column.pack(side="right", fill="y", padx=(5, 7))
+        visibility = self.label(header, "Visibility", 9, MUTED, True)
+        visibility.configure(width=14)
+        visibility.pack(side="right", fill="y", padx=(4, 12))
         list_box = tk.Frame(box, bg=FIELD)
         list_box.pack(fill="both", expand=True)
         self.build_canvas = canvas = tk.Canvas(list_box, bg=FIELD, highlightthickness=0)
@@ -765,7 +771,9 @@ class Studio(tk.Tk):
             frame.pack(fill="x")
             title = tk.Frame(frame, bg=frame.cget("bg"))
             self.label(title, f"{name}   ·   {revision or 'Latest'}", 11, TEXT, True).pack(anchor="w")
-            repo = source.split("://", 1)[-1]
+            github_repo = core.github_repository(source)
+            flag = self.build_visibility(github_repo)
+            repo = "Private repository" if flag in {"Private", "Internal"} else source.split("://", 1)[-1]
             self.label(title, f"{repo}   ·   {gpu if gpu != '?' else 'GPU support unspecified'}", 9, MUTED).pack(anchor="w")
             actions = tk.Frame(frame, bg=frame.cget("bg"), width=197)
             actions.pack(side="right", fill="y")
@@ -795,6 +803,16 @@ class Studio(tk.Tk):
             state = self.label(frame, status if len(status) < 25 else status[:23] + "…", 9, color, True)
             state.configure(width=21)
             state.pack(side="right", padx=(5, 7))
+            if github_repo:
+                checking = github_repo in self.visibility_pending
+                access = self.button(frame, "Checking…" if checking else flag or "Check visibility",
+                                     lambda row=row: self.check_build_visibility(row))
+                access.configure(width=12, state="disabled" if checking or busy else "normal",
+                                 fg={"Public": "#83dbc5", "Private": "#e6ba87"}.get(flag, TEXT))
+            else:
+                access = self.label(frame, "Unverified", 9, MUTED)
+                access.configure(width=14)
+            access.pack(side="right", padx=(4, 12))
             title.pack(side="left", fill="x", expand=True)
         if not shown:
             self.label(self.build_list, "No builds match the search.", color=MUTED).pack(anchor="w", padx=12, pady=14)
@@ -803,6 +821,40 @@ class Studio(tk.Tk):
         self.build_status.configure(text=f"{installed} installed   ·   {available} updates available")
         canvas.update_idletasks()
         canvas.yview_moveto(start)
+
+    def build_visibility(self, repo):
+        cached = self.visibility_cache.get(repo)
+        return cached[0] if cached and time.monotonic() - cached[1] < 300 else None
+
+    def check_build_visibility(self, row):
+        self.available()
+        repo = core.github_repository(row[2])
+        if not repo or repo in self.visibility_pending:
+            return
+        self.visibility_pending.add(repo)
+        self.status.set(f"Checking visibility · {row[1]}")
+        self.render_build_rows()
+
+        def worker():
+            result = core.repository_visibility(row[2])
+            self.visibility_messages.put((repo, row[1], result))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def poll_visibility(self):
+        changed = False
+        for _ in range(MAX_QUEUE_BATCH):
+            try:
+                repo, name, result = self.visibility_messages.get_nowait()
+            except queue.Empty:
+                break
+            self.visibility_pending.discard(repo)
+            self.visibility_cache[repo] = (result, time.monotonic())
+            if not self.job:
+                self.status.set(f"{name} · {result}")
+            changed = True
+        if changed:
+            self.render_build_rows()
 
     def scan_updates(self, force=False):
         if self.update_scan:
@@ -864,6 +916,10 @@ class Studio(tk.Tk):
 
     def download_build(self, row, revision=None):
         self.available()
+        repo = core.github_repository(row[2])
+        if repo and (repo in self.visibility_pending or not self.build_visibility(repo)):
+            self.check_build_visibility(row)
+            return
         self.save()
         core.validate_paths(self.project, game_required=False, check_game=False)
         label = ("Updating " if revision else "Downloading ") + row[1]
@@ -1249,6 +1305,7 @@ class Studio(tk.Tk):
         self.poll_timer = None
         try:
             self.poll_updates()
+            self.poll_visibility()
             self.poll_app_update()
             if not self.job:
                 return

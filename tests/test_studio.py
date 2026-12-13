@@ -6,6 +6,7 @@ import json
 import subprocess
 import sys
 import tempfile
+import zipfile
 import unittest
 import warnings
 from pathlib import Path
@@ -337,6 +338,22 @@ class StudioTests(unittest.TestCase):
                 broker = cmd[-1]
                 launcher = root / "scripts" / ".luna-run.ps1"
                 self.assertIn(f"'\"{launcher}\"'", broker)
+
+    def test_activity_pass_repair_quotes_nested_launcher_and_reports_failure(self):
+        with tempfile.TemporaryDirectory(prefix="Benchmark Studio ") as tmp:
+            root = Path(tmp)
+            scripts = root / "scripts"
+            scripts.mkdir()
+            path = scripts / "bench.ps1"
+            with zipfile.ZipFile(core.BUNDLE) as bundle:
+                path.write_bytes(bundle.read("activity-bench-kit/scripts/bench.ps1"))
+            core.repair_activity_pass_launcher(root)
+            fixed = core.read_text(path)
+            self.assertIn(r"""'-File', "`"$Play`"" """.rstrip(), fixed)
+            self.assertIn("$launcher.HasExited -and $launcher.ExitCode -ne 0", fixed)
+            self.assertIn("Get-Content -LiteralPath $launchError -Tail 6", fixed)
+            core.repair_activity_pass_launcher(root)
+            self.assertEqual(core.read_text(path), fixed)
 
     def test_windows_updater_script_is_plain_cmd(self):
         with tempfile.TemporaryDirectory() as tmp:

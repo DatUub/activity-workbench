@@ -424,6 +424,52 @@ def activity_sha_manifest(root):
     return {"runtime_files": runtime_files, "archives": archives, "presentmon": presentmon}
 
 
+def github_repository(source):
+    url, _ = release_link(source)
+    parsed = urlsplit(url)
+    if parsed.scheme != "https" or parsed.netloc.lower() != "github.com":
+        return None
+    path = parsed.path.rstrip("/").removesuffix(".git")
+    match = re.fullmatch(r"/([a-zA-Z0-9][a-zA-Z0-9-]*)/([a-zA-Z0-9_.-]+)", path)
+    if match and match[2] not in {".", ".."}:
+        return f"{match[1]}/{match[2]}".lower()
+    return None
+
+
+def repository_visibility(source):
+    repo = github_repository(source)
+    if not repo:
+        return "Unverified"
+    choices = {"public": "Public", "private": "Private", "internal": "Internal"}
+    gh = shutil.which("gh")
+    if gh:
+        env = native_environment({"GH_PROMPT_DISABLED": "1", "GH_DEBUG": ""})
+        try:
+            checked = subprocess.run([gh, "api", "--hostname", "github.com", f"repos/{repo}", "--jq", ".visibility"],
+                                     env=env, capture_output=True, text=True, timeout=6, creationflags=HIDDEN)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        else:
+            value = choices.get(checked.stdout.strip()) if checked.returncode == 0 else None
+            if value:
+                return value
+    request = urllib.request.Request(
+        f"https://api.github.com/repos/{repo}",
+        headers={"Accept": "application/vnd.github+json", "User-Agent": "LUNA-Benchmark-Studio"},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=6) as response:
+            value = json.loads(response.read(256 * 1024)).get("visibility")
+    except urllib.error.HTTPError as error:
+        if error.code == 429 or (error.code == 403 and error.headers
+                                 and error.headers.get("X-RateLimit-Remaining") == "0"):
+            return "Rate limited"
+        return "Not accessible" if error.code in (401, 403, 404, 451) else "Check failed"
+    except (OSError, ValueError, AttributeError):
+        return "Check failed"
+    return choices.get(value, "Check failed") if isinstance(value, str) else "Check failed"
+
+
 def add_catalog_source(project, source, ref="", display_name="", expected_sha=""):
     if not isinstance(project, dict) or not project.get("root"):
         raise ValueError("Invalid project configuration.")
@@ -1067,8 +1113,35 @@ def export_activity_zips(project):
     return copy_result_zips(archives, destination / session)
 
 
+def repair_activity_pass_launcher(root):
+    path = root / "scripts" / "bench.ps1"
+    if not path.is_file():
+        return
+    source = read_text(path)
+    unquoted = "Start-Process powershell -ArgumentList '-ExecutionPolicy', 'Bypass', '-File', $Play"
+    if unquoted not in source:
+        return
+    # Windows PowerShell joins ArgumentList into one string. Quote the nested
+    # launcher path too, since the kit lives under "Benchmark Studio" by default.
+    repaired = source.replace(unquoted, unquoted[:-len("$Play")] + r'"`"$Play`""', 1)
+    repaired = repaired.replace('Remove-Item "Env:$DataEnv"',
+                                '$null = $launcher.Handle\nRemove-Item "Env:$DataEnv"', 1)
+    wait = "    if (-not $p) { Start-Sleep -Milliseconds 500 }"
+    if wait in repaired:
+        repaired = repaired.replace(wait, r"""
+    if (-not $p -and $launcher.HasExited -and $launcher.ExitCode -ne 0) {
+        Write-Output "$Tag : launcher exited with code $($launcher.ExitCode)"
+        $launchError = Join-Path $Out "$Tag.stderr.log"
+        if (Test-Path -LiteralPath $launchError) { Get-Content -LiteralPath $launchError -Tail 6 }
+        break
+    }
+""".lstrip("\n") + wait, 1)
+    atomic_text(path, repaired, "utf-8-sig")
+
+
 def start_activity(root, code, only, elevated, fresh):
     # Launch via a plain-text script + JSON payload instead of -EncodedCommand to avoid AV false positives.
+    repair_activity_pass_launcher(root)
     (root / "STOP").unlink(missing_ok=True)
     scripts_dir = root / "scripts"
     scripts_dir.mkdir(parents=True, exist_ok=True)
