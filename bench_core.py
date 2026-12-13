@@ -236,6 +236,16 @@ def validate_paths(project, game_required=True, check_game=True):
 
 def native_environment(overrides=None):
     env = dict(os.environ)
+    if WINDOWS:
+        # A PSModulePath inherited from PowerShell 7 makes powershell.exe (5.1) fail to
+        # autoload inbox cmdlets such as Get-FileHash; put the 5.1 module dir first.
+        # (dict(os.environ) keys keep their original case, e.g. PSMODULEPATH, so match any case.)
+        inbox = str(Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "WindowsPowerShell" / "v1.0" / "Modules")
+        entries = []
+        for key in [k for k in env if k.upper() == "PSMODULEPATH"]:
+            entries.extend(p for p in env.pop(key).split(os.pathsep)
+                           if p and p.rstrip("\\").lower() != inbox.rstrip("\\").lower())
+        env["PSModulePath"] = os.pathsep.join([inbox, *entries])
     if PLATFORM == "linux" and getattr(sys, "frozen", False):
         previous = env.pop("LD_LIBRARY_PATH_ORIG", None)
         env.pop("LD_LIBRARY_PATH", None)
@@ -979,12 +989,19 @@ function Invoke-ResilientDownload([string]$url, [string]$part) {
     $ua = 'LUNA-Benchmark-Studio/""" + APP_VERSION + r"""'
     if (Test-Path -LiteralPath $curl) {
         for ($try = 1; $try -le 2; $try++) {
-            $args = @('-fSL', '--retry', '5', '--retry-delay', '3', '--retry-max-time', '180',
+            $args = @('-fsSL', '--retry', '5', '--retry-delay', '3', '--retry-max-time', '180',
                       '--connect-timeout', '30', '-A', $ua)
             if ($try -eq 1 -and (Test-Path -LiteralPath $part)) { $args += @('--continue-at', '-') }
             elseif (Test-Path -LiteralPath $part) { Remove-Item -LiteralPath $part -Force -ErrorAction SilentlyContinue }
             $args += @('-o', $part, $url)
-            & $curl @args 2>$null
+            # PS 5.1 turns native-command stderr into a terminating error under Stop; curl errors must not abort the retry loop.
+            $prevEap = $ErrorActionPreference
+            try {
+                $ErrorActionPreference = 'Continue'
+                & $curl @args 2>$null
+            } finally {
+                $ErrorActionPreference = $prevEap
+            }
             if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $part)) { return }
         }
     }

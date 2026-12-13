@@ -501,6 +501,33 @@ class StudioTests(unittest.TestCase):
             core.repair_activity_pass_launcher(root)
             self.assertEqual(core.read_text(path), fixed)
 
+    def test_native_environment_puts_windows_powershell_modules_first(self):
+        if not core.WINDOWS:
+            self.skipTest("Windows only")
+        ps7_path = r"C:\Program Files\PowerShell\7\Modules"
+        inbox = r"\WindowsPowerShell\v1.0\Modules"
+        # Inherited keys may be upper-case (as pwsh leaves them); the rewrite must still find them.
+        with mock.patch.dict(core.os.environ, {"PSMODULEPATH": ps7_path + ";C:\\assistant\\Modules"}, clear=True):
+            env = core.native_environment()
+        entries = env["PSModulePath"].split(";")
+        self.assertTrue(entries[0].endswith(inbox), entries)
+        self.assertIn(ps7_path, entries)
+        self.assertIn(r"C:\assistant\Modules", entries)
+        self.assertNotIn("PSMODULEPATH", env)
+        # An explicit override still wins.
+        self.assertEqual(core.native_environment({"PSModulePath": "X"})["PSModulePath"], "X")
+
+    def test_studio_setup_download_suppresses_curl_progress_error(self):
+        # curl's progress meter on stderr must not terminate PS 5.1 setup (ErrorActionPreference=Stop).
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "setup.ps1"
+            with zipfile.ZipFile(core.BUNDLE) as bundle:
+                path.write_bytes(bundle.read("activity-bench-kit/scripts/setup.ps1"))
+            script = core.studio_setup_script(core.read_text(path))
+        self.assertIn("'-fsSL'", script)
+        self.assertIn("$ErrorActionPreference = 'Continue'", script)
+        self.assertNotIn("'-fSL',", script)
+
     def test_windows_updater_script_is_plain_cmd(self):
         with tempfile.TemporaryDirectory() as tmp:
             script = core._write_windows_updater(Path(tmp) / "new.exe", Path(tmp) / "app.exe", 12345)
