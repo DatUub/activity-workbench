@@ -10,6 +10,8 @@ For a source checkout, double-click **Launch Benchmark Studio.cmd** with Python 
 
 To rebuild the executable, install the collector dependencies and PyInstaller into a Windows Python environment, then run `python -m PyInstaller --noconfirm "Benchmark Studio.spec"` from the project folder. The build writes `dist/Benchmark Studio.exe`.
 
+Use **Settings → Animate launcher** to turn splash, Home, and navigation motion on or off. Launcher motion pauses while a benchmark is running.
+
 ## Run the bundled kit
 
 1. On **Home**, pick the build destination and your game executable. Use a local drive for the build destination. A path without spaces gives the kit's build tools the best compatibility. To add a source or a different release, paste its GitHub release link, or enter its HTTPS Git URL and an optional tag or commit, then choose **Add source to builds**.

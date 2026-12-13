@@ -2,6 +2,7 @@
 import csv
 import importlib.util
 import json
+import math
 import os
 import queue
 import runpy
@@ -9,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import tkinter as tk
 import zipfile
 from datetime import datetime
@@ -25,9 +27,26 @@ BUTTON, DANGER = "#263847", "#ffc2b9"
 COLORS = (BLUE, "#a9a0ff", "#6fdfb3", "#ffc585", "#fd8fb2")
 
 
+def blend_color(start, end, amount):
+    values = (round(int(start[index:index + 2], 16) * (1 - amount)
+                    + int(end[index:index + 2], 16) * amount) for index in (1, 3, 5))
+    return "#" + "".join(f"{value:02x}" for value in values)
+
+
+def slide_meter(canvas, elapsed):
+    width = canvas.winfo_width()
+    if width < 2:
+        return
+    length = max(20, width * .24)
+    left = (elapsed % 1.15) / 1.15 * (width + length) - length
+    canvas.coords("track", 0, 0, width, canvas.winfo_height())
+    canvas.coords("segment", left, 0, left + length, canvas.winfo_height())
+
+
 class Studio(tk.Tk):
     def __init__(self):
         super().__init__()
+        self.withdraw()
         self.title("Benchmark Studio")
         self.configure(bg=BG)
         self.geometry("1210x790")
@@ -69,6 +88,9 @@ class Studio(tk.Tk):
         self.page = ""
         self.hardware = None
         self.nav_art = {}
+        self.hero = None
+        self.nav_started = None
+        self.motion_timer = None
         self.protocol("WM_DELETE_WINDOW", self.close)
         self.sidebar = tk.Frame(self, bg=SIDE, width=194, padx=15, pady=20,
                                 highlightbackground=LINE, highlightthickness=1)
@@ -98,22 +120,29 @@ class Studio(tk.Tk):
         self.status = tk.StringVar(value="Ready")
         tk.Label(self.sidebar, textvariable=self.status, bg=SIDE, fg=MUTED, wraplength=165,
                  justify="left", anchor="sw").pack(side="bottom", fill="x")
+        self.job_meter = self.make_meter(self.sidebar)
         self.main = tk.Frame(self, bg=BG, padx=25, pady=20)
         self.main.pack(side="left", fill="both", expand=True)
         self.update_projects()
         self.show("Workspace")
         self.bind("<MouseWheel>", self.scroll_builds, add="+")
-        self.after(250, self.poll)
+        self.bind("<Map>", self.window_visibility, add="+")
+        self.bind("<Unmap>", self.window_visibility, add="+")
+        self.poll_timer = self.after(250, self.poll)
         self.hardware_queue = queue.Queue()
-        threading.Thread(target=self.read_hardware, daemon=True).start()
-        self.after(200, self.poll_hardware)
+        threading.Thread(target=self.read_hardware, args=(self.hardware_queue,), daemon=True).start()
+        self.hardware_timer = self.after(200, self.poll_hardware)
+        self.deiconify()
 
     def load_library(self):
-        if (core.DATA / "projects.json").is_file():
-            return core.initial_state()
-        self.withdraw()
+        saved = core.read_json(core.DATA / "projects.json")
+        self.animate_launcher = bool((saved or {}).get("animate_launcher", True))
+        if saved is not None and not self.animate_launcher:
+            return saved
         splash = tk.Toplevel(self, bg=PANEL, highlightbackground=LINE, highlightthickness=1)
+        splash.title("LUNA Benchmark Studio Startup")
         splash.overrideredirect(True)
+        splash.attributes("-topmost", True)
         picture = self.art.photo("splash", (407, 210))
         splash_width = picture.width()
         x = (self.winfo_screenwidth() - splash_width) // 2
@@ -121,12 +150,118 @@ class Studio(tk.Tk):
         splash.geometry(f"+{x}+{y}")
         tk.Label(splash, image=picture, bg=PANEL, bd=0).pack(fill="x")
         self.label(splash, "Loading bench kits…", 11, TEXT).pack(anchor="w", padx=14, pady=9)
+        meter = self.make_meter(splash)
+        meter.pack(fill="x", padx=14, pady=(0, 13))
+        answers = queue.Queue()
+        complete = tk.BooleanVar(self, value=False)
+        answer = None
+
+        def load():
+            try:
+                answers.put((core.initial_state(), None))
+            except Exception as error:
+                answers.put((None, error))
+
+        if saved is None:
+            threading.Thread(target=load, daemon=True).start()
+        else:
+            answers.put((saved, None))
+        started = time.monotonic()
+
+        def tick():
+            nonlocal answer
+            if answer is None:
+                try:
+                    answer = answers.get_nowait()
+                except queue.Empty:
+                    pass
+            elapsed = time.monotonic() - started
+            if answer is not None and elapsed >= .48:
+                complete.set(True)
+                return
+            splash.attributes("-alpha", min(1, .28 + elapsed / .21))
+            slide_meter(meter, elapsed + .14)
+            splash.after(24, tick)
+
         try:
-            splash.update()
-            return core.initial_state()
+            tick()
+            self.wait_variable(complete)
+            state, error = answer
+            if error:
+                raise error
+            return state
         finally:
             splash.destroy()
-            self.deiconify()
+
+    @staticmethod
+    def make_meter(parent):
+        canvas = tk.Canvas(parent, height=3, bg=parent.cget("bg"), highlightthickness=0, takefocus=False)
+        canvas.create_rectangle(0, 0, 0, 0, fill=LINE, outline="", tags="track")
+        canvas.create_rectangle(0, 0, 0, 0, fill=BLUE, outline="", tags="segment")
+        return canvas
+
+    def moving_allowed(self):
+        return (self.animate_launcher and self.wm_state() == "normal" and self.winfo_viewable()
+                and not (self.job and self.job[1] in {"Benchmark", "Custom benchmark"}))
+
+    def window_visibility(self, event):
+        if event.widget == self:
+            self.sync_motion()
+
+    def sync_motion(self):
+        allowed = self.moving_allowed()
+        busy = allowed and bool(self.job or self.update_scan)
+        if busy and not self.job_meter.winfo_manager():
+            self.job_meter.pack(side="bottom", fill="x", pady=(0, 7))
+        elif not busy and self.job_meter.winfo_manager():
+            self.job_meter.pack_forget()
+        if allowed and (self.hero is not None or self.nav_started is not None or busy):
+            if self.motion_timer is None:
+                self.motion_timer = self.after(40, self.animate_frame)
+        else:
+            if self.motion_timer is not None:
+                self.after_cancel(self.motion_timer)
+                self.motion_timer = None
+            if self.nav_started is not None:
+                self.paint_navigation(1)
+                self.nav_started = None
+            if self.hero is not None:
+                self.paint_hero(0, moving=False)
+
+    def animate_frame(self):
+        self.motion_timer = None
+        if self.moving_allowed():
+            now = time.monotonic()
+            if self.nav_started is not None:
+                progress = min(1, (now - self.nav_started) / .20)
+                self.paint_navigation(1 - (1 - progress) ** 3)
+                if progress >= 1:
+                    self.nav_started = None
+            if self.hero is not None:
+                self.paint_hero(now - self.hero_started)
+            if self.job_meter.winfo_manager():
+                slide_meter(self.job_meter, now)
+        self.sync_motion()
+
+    def paint_navigation(self, amount):
+        button, indicator = self.nav[self.page]
+        color = blend_color(SIDE, SELECT, amount)
+        button.configure(bg=color, highlightbackground=color)
+        indicator.configure(bg=blend_color(SIDE, BLUE, amount))
+
+    def paint_hero(self, elapsed, moving=True):
+        hero = self.hero
+        if not hero.find_withtag("art") or (not moving and not hero.motion_active):
+            return
+        hero.motion_active = moving
+        width, height = hero.winfo_width(), hero.winfo_height()
+        shift = 7 * math.sin(elapsed * math.tau / 9) if moving else 0
+        slide = 24 * (1 - min(1, elapsed / .50)) ** 3 if moving else 0
+        hero.coords("art", width - 1 + slide, height / 2 + shift)
+        hero.itemconfigure("glint", state="normal" if moving else "hidden")
+        if moving:
+            start = width * (.48 + .46 * ((elapsed % 4.6) / 4.6))
+            hero.coords("glint", start, height - 3, min(width - 2, start + 54), height - 3)
 
     def logo(self):
         # The supplied artwork is monochrome. Render its luminance as opacity so the
@@ -211,17 +346,29 @@ class Studio(tk.Tk):
         self.safely(self.save)
         self.destroy()
 
+    def destroy(self):
+        for name in ("motion_timer", "poll_timer", "hardware_timer"):
+            timer = getattr(self, name, None)
+            if timer is not None:
+                self.after_cancel(timer)
+                setattr(self, name, None)
+        super().destroy()
+
     def show(self, page):
         self.save()
         self.fields.clear()
         self.field_values.clear()
+        self.hero = None
         for child in self.main.winfo_children():
             child.destroy()
+        animate_nav = page != self.page and self.moving_allowed()
         self.page = page
+        self.nav_started = time.monotonic() if animate_nav else None
         for name, (button, indicator) in self.nav.items():
-            color = SELECT if page == name else SIDE
+            selected = page == name
+            color = SELECT if selected and not animate_nav else SIDE
             button.configure(bg=color, fg=BLUE if page == name else TEXT, highlightbackground=color)
-            indicator.configure(bg=BLUE if page == name else SIDE)
+            indicator.configure(bg=BLUE if selected and not animate_nav else SIDE)
         if page != "Workspace":
             header = tk.Frame(self.main, bg=BG)
             header.pack(fill="x", pady=(0, 14))
@@ -233,6 +380,7 @@ class Studio(tk.Tk):
         self.body.pack(fill="both", expand=True)
         self.safely({"Workspace": self.workspace, "Builds": self.builds,
                      "Settings": self.settings, "Results": self.result_page}[page])
+        self.sync_motion()
 
     def card(self, parent, title=None):
         panel = tk.Frame(parent, bg=PANEL, padx=15, pady=11, highlightbackground=LINE, highlightthickness=1)
@@ -267,7 +415,8 @@ class Studio(tk.Tk):
         if value:
             variable.set(value)
 
-    def read_hardware(self):
+    @staticmethod
+    def read_hardware(result_queue):
         script = (
             "$c=Get-CimInstance Win32_Processor | Select-Object -First 1; "
             "$g=@(Get-CimInstance Win32_VideoController | ForEach-Object Name); "
@@ -285,20 +434,21 @@ class Studio(tk.Tk):
             if isinstance(gpu, str):
                 gpu = [gpu]
             dedicated = [card for card in gpu if any(word in card.lower() for word in ("geforce", "radeon", "arc"))]
-            self.hardware_queue.put({
+            result_queue.put({
                 "Processor": (info.get("cpu") or "Unavailable").strip(),
                 "Graphics": ", ".join(dedicated or gpu) or "Unavailable",
                 "Memory": f"{info['ram']} GB" if info.get("ram") else "Unavailable",
                 "OS": info.get("os") or "Unavailable",
             })
         except (OSError, ValueError, subprocess.SubprocessError):
-            self.hardware_queue.put({})
+            result_queue.put({})
 
     def poll_hardware(self):
+        self.hardware_timer = None
         try:
             self.hardware = self.hardware_queue.get_nowait()
         except queue.Empty:
-            self.after(200, self.poll_hardware)
+            self.hardware_timer = self.after(200, self.poll_hardware)
             return
         if self.page == "Workspace":
             for name, widget in self.hardware_labels.items():
@@ -307,19 +457,26 @@ class Studio(tk.Tk):
     def workspace(self):
         hero = tk.Canvas(self.body, height=144, bg=FIELD, highlightthickness=1,
                          highlightbackground=LINE)
+        self.hero = hero
+        self.hero_started = time.monotonic()
         hero.pack(fill="x", pady=(0, 13))
 
         def draw_hero(event):
             hero.delete("all")
-            size = (max(1, round(event.width * .69)), max(1, event.height - 2))
+            hero.motion_active = False
+            size = (max(1, round(event.width * .69)), max(1, event.height + 16))
             if getattr(hero, "art_size", None) != size:
                 hero.art_size = size
                 hero.picture = self.art.photo("hero", size, background=FIELD)
-            hero.create_image(event.width - 1, event.height / 2, image=hero.picture, anchor="e")
+            hero.create_image(event.width - 1, event.height / 2, image=hero.picture, anchor="e", tags="art")
+            hero.create_line(0, 0, 0, 0, fill="#77bbd4", state="hidden", tags="glint")
             hero.create_text(26, 57, anchor="w", text="LUNA Benchmark", fill=TEXT,
                              font=("Segoe UI", 30, "bold"))
             hero.create_text(28, 92, anchor="w", text=self.project["name"], fill="#c1d5e6",
                              font=("Segoe UI", 12))
+            if self.moving_allowed():
+                self.paint_hero(time.monotonic() - self.hero_started)
+            self.sync_motion()
 
         hero.bind("<Configure>", draw_hero)
         upper = tk.Frame(self.body, bg=BG)
@@ -680,6 +837,9 @@ class Studio(tk.Tk):
         if self.activity:
             self.button(output_actions, "Copy current ZIPs", self.copy_current_zips).pack(side="left", padx=7)
         self.button(output_actions, "Save project", self.save_notice).pack(side="right")
+        motion = tk.BooleanVar(self, value=self.animate_launcher)
+        ttk.Checkbutton(output_actions, text="Animate launcher", variable=motion,
+                        command=lambda: self.safely(lambda: self.set_launcher_motion(motion.get()))).pack(side="right", padx=9)
         picker = ttk.Combobox(panel, values=list(files), state="readonly")
         picker.current(0)
         picker.pack(fill="x", pady=3)
@@ -714,6 +874,12 @@ class Studio(tk.Tk):
         editor.configure(yscrollcommand=scroll.set, xscrollcommand=horizontal.set)
         editor.pack(fill="both", expand=True)
         load()
+
+    def set_launcher_motion(self, enabled):
+        self.animate_launcher = enabled
+        self.state["animate_launcher"] = enabled
+        self.save()
+        self.sync_motion()
 
     def choose_kit(self):
         self.available()
@@ -781,6 +947,7 @@ class Studio(tk.Tk):
             self.job = (core.start_activity(root, code, only, self.elevate.get(), fresh), "Benchmark", root)
             self.activity_zip_project = dict(self.project) if destination else None
             self.status.set("Benchmark starting")
+            self.sync_motion()
         else:
             self.custom_job("run")
 
@@ -813,9 +980,11 @@ class Studio(tk.Tk):
         thread = threading.Thread(target=worker, daemon=True)
         self.job = (thread, label, self.kit)
         self.status.set(f"{label} running")
+        self.sync_motion()
         thread.start()
 
     def poll(self):
+        self.poll_timer = None
         try:
             self.poll_updates()
             if not self.job:
@@ -861,7 +1030,8 @@ class Studio(tk.Tk):
                 elif self.page in {"Builds", "Results", "Workspace"}:
                     self.show(self.page)
         finally:
-            self.after(350, self.poll)
+            self.sync_motion()
+            self.poll_timer = self.after(350, self.poll)
 
     def open_zip_folder(self):
         self.save()
