@@ -478,10 +478,10 @@ class Studio(tk.Tk):
             gpu = info.get("gpu") or []
             if isinstance(gpu, str):
                 gpu = [gpu]
-            dedicated = [card for card in gpu if any(word in card.lower() for word in ("geforce", "radeon", "arc"))]
+            visible = [card for card in gpu if not core.is_virtual_gpu_adapter(card)]
             result_queue.put({
                 "Processor": (info.get("cpu") or "Unavailable").strip(),
-                "Graphics": ", ".join(dedicated or gpu) or "Unavailable",
+                "Graphics": ", ".join(visible or gpu) or "Unavailable",
                 "Memory": f"{info['ram']} GB" if info.get("ram") else "Unavailable",
                 "OS": info.get("os") or "Unavailable",
             })
@@ -509,8 +509,8 @@ class Studio(tk.Tk):
     def gpu_filter_options(self):
         vendor = self.detected_gpu_vendor()
         if vendor:
-            return ["All GPUs", f"My GPU ({vendor})", f"My GPU ({vendor}) + ?", "AMD", "NVIDIA"]
-        return ["All GPUs", "AMD", "NVIDIA", "AMD + ?", "NVIDIA + ?"]
+            return ["All GPUs", f"My GPU ({vendor})", f"My GPU ({vendor}) + ?", "AMD", "NVIDIA", "Intel"]
+        return ["All GPUs", "AMD", "NVIDIA", "Intel", "AMD + ?", "NVIDIA + ?", "Intel + ?"]
 
     def parse_gpu_filter(self, selection):
         text = (selection or "").strip()
@@ -523,6 +523,8 @@ class Studio(tk.Tk):
             return "AMD", include_unknown
         if text.startswith("NVIDIA"):
             return "NVIDIA", include_unknown
+        if text.startswith("Intel"):
+            return "Intel", include_unknown
         return "", True
 
     def workspace(self):
@@ -622,7 +624,7 @@ class Studio(tk.Tk):
         actions.pack(anchor="e", pady=(6, 0))
         self.button(actions, "Save project", self.save_notice).pack(side="left")
         if self.activity:
-            self.button(actions, "Browse activity.wtf/review",
+            self.button(actions, "Browse review list",
                         lambda: self.open_add_source_dialog(focus_review=True)).pack(side="left", padx=(8, 0))
             self.button(actions, "Add source to builds", self.add_source).pack(side="left", padx=(8, 0))
 
@@ -634,7 +636,7 @@ class Studio(tk.Tk):
         self.available()
         self.save()
         if core.is_activity_review_url(self.project.get("source", "")):
-            self.open_add_source_dialog(focus_review=True)
+            self.open_add_source_dialog(focus_review=True, review_api=core.ACTIVITY_REVIEW_API)
             return
         name = core.add_source(self.project)
         for key in ("source", "ref"):
@@ -643,10 +645,10 @@ class Studio(tk.Tk):
         self.status.set(f"Source selected · {name}")
         self.show("Builds")
 
-    def open_add_source_dialog(self, focus_review=False):
+    def open_add_source_dialog(self, focus_review=False, review_api=None):
         self.available()
         self.save()
-        AddSourceDialog(self, focus_review=focus_review)
+        AddSourceDialog(self, focus_review=focus_review, review_api=review_api)
 
     def open_integrity_dialog(self):
         self.save()
@@ -738,8 +740,6 @@ class Studio(tk.Tk):
         footer.pack(fill="x", pady=(10, 0))
         self.button(footer, "Open job log", self.open_log).pack(side="right")
         self.button(footer, "Open build folder", self.open_build_folder).pack(side="right", padx=7)
-        self.button(footer, "activity.wtf/review ↗",
-                    lambda: webbrowser.open(core.ACTIVITY_REVIEW_URL)).pack(side="right")
         caption = "Stop batch" if self.batch_cancel else "Queue visible"
         self.queue_visible_btn = self.button(footer, caption, self.queue_visible_builds)
         self.queue_visible_btn.pack(side="right", padx=(0, 7))
@@ -1518,9 +1518,9 @@ class Studio(tk.Tk):
 
 
 class AddSourceDialog(tk.Toplevel):
-    """Modal dialog for adding a Git/release source or importing from activity.wtf/review."""
+    """Modal dialog for adding a Git/release source or importing from an optional review list API."""
 
-    def __init__(self, studio, focus_review=False):
+    def __init__(self, studio, focus_review=False, review_api=None):
         assert studio is not None
         super().__init__(studio, bg=BG, padx=20, pady=16)
         self.studio = studio
@@ -1533,9 +1533,14 @@ class AddSourceDialog(tk.Toplevel):
         self.repos = []
         self.fetching = False
         self.probing_gpu = False
+        self.review_api_var = tk.StringVar(value=review_api or studio.state.get("review_api", ""))
         self.build_manual_card(focus_review)
         self.build_review_card(focus_review)
-        self.refresh_review()
+        if self.review_api_var.get().strip():
+            self.refresh_review()
+        else:
+            self.review_status.configure(
+                text="Optional: enter a review list API URL above and click Load.", fg=MUTED)
 
     def build_manual_card(self, focus_review):
         card = self.studio.card(self, "Add source to builds")
@@ -1577,8 +1582,6 @@ class AddSourceDialog(tk.Toplevel):
         gpu_box = ttk.Combobox(bar, textvariable=self.gpu_var, values=options, state="readonly", width=16)
         gpu_box.pack(side="left")
         gpu_box.bind("<<ComboboxSelected>>", lambda _: self.render_review())
-        self.studio.button(bar, "Open activity.wtf/review ↗",
-                           lambda: webbrowser.open(core.ACTIVITY_REVIEW_URL)).pack(side="right")
         self.studio.button(bar, "Refresh", self.refresh_review).pack(side="right", padx=6)
         self.detect_btn = self.studio.button(bar, "Detect GPUs", self.start_gpu_probe)
         self.detect_btn.pack(side="right")
@@ -1586,10 +1589,17 @@ class AddSourceDialog(tk.Toplevel):
             filter_entry.focus_set()
 
     def build_review_card(self, focus_review):
-        card = self.studio.card(self, "Under review · activity.wtf/review")
+        card = self.studio.card(self, "Review list (optional)")
         card.pack(fill="both", expand=True)
+        source_row = tk.Frame(card, bg=PANEL)
+        source_row.pack(fill="x", pady=(0, 8))
+        self.studio.label(source_row, "Review API URL", 10, MUTED, True).pack(side="left", padx=(0, 6))
+        ttk.Entry(source_row, textvariable=self.review_api_var).pack(side="left", fill="x", expand=True)
+        self.studio.button(source_row, "Load", self.refresh_review).pack(side="left", padx=(6, 0))
+        self.studio.button(source_row, "Use activity.wtf",
+                           self.use_activity_review_api).pack(side="left", padx=(6, 0))
         self._build_review_toolbar(card, focus_review)
-        self.review_status = self.studio.label(card, "Loading repos from activity.wtf/review…", 9, MUTED)
+        self.review_status = self.studio.label(card, "", 9, MUTED)
         self.review_status.pack(anchor="w", pady=(0, 6))
         self.review_tree = self.studio.tree(
             card, [("#", 42), ("Repository", 230), ("GPU", 95), ("Opened", 125), ("Status", 95)],
@@ -1608,6 +1618,7 @@ class AddSourceDialog(tk.Toplevel):
         url = self.url_var.get().strip()
         if core.is_activity_review_url(url):
             self.url_var.set("")
+            self.review_api_var.set(core.ACTIVITY_REVIEW_API)
             self.refresh_review()
             return
         slug = core.add_catalog_source(
@@ -1622,15 +1633,26 @@ class AddSourceDialog(tk.Toplevel):
         self.destroy()
         self.studio.show("Builds")
 
+    def use_activity_review_api(self):
+        self.review_api_var.set(core.ACTIVITY_REVIEW_API)
+        self.refresh_review()
+
     def refresh_review(self):
         if self.fetching:
             return
+        try:
+            api_url = core.validate_review_api_url(self.review_api_var.get())
+        except ValueError as error:
+            self.review_status.configure(text=str(error), fg=DANGER)
+            return
+        self.review_api_var.set(api_url)
+        self.studio.state["review_api"] = api_url
         self.fetching = True
-        self.review_status.configure(text="Loading repos from activity.wtf/review…", fg=MUTED)
+        self.review_status.configure(text="Loading the review list…", fg=MUTED)
 
         def worker():
             try:
-                self.queue.put(("review", True, core.fetch_activity_review()))
+                self.queue.put(("review", True, core.fetch_activity_review(api_url=api_url)))
             except Exception as error:
                 self.queue.put(("review", False, str(error)))
 
@@ -1748,7 +1770,7 @@ class AddSourceDialog(tk.Toplevel):
         added = 0
         for url in visible_urls[:core.MAX_REVIEW_REPOS]:
             item = by_url.get(url)
-            if item:
+            if item and item.get("gpu") != "Unavailable":
                 core.add_catalog_source(
                     self.studio.project, item["url"], display_name=item["repo"], gpu=item.get("gpu", "?"),
                 )

@@ -310,38 +310,83 @@ def is_activity_review_url(value):
             and parsed.path.rstrip("/") == "/review")
 
 
+_DISCRETE_GPU_RE = re.compile(
+    r"\b(geforce|rtx|gtx|quadro|rx\s*[56789]\d{2,3}|arc\s+[ab]\d{3})\b"
+    r"|\bradeon(?!\s*\(?tm\)?\s+graphics|\s+graphics)\b", re.I)
+_VIRTUAL_GPU_RE = re.compile(
+    r"\b(microsoft\s+basic|virtual|parsec|citrix|vnc|rdp|oculus|spacedesk|iddsample)\b", re.I)
+# CPU model tokens after a CPU name; never swallow a following GPU vendor word.
+_CPU_TAIL = r"(?:\s+(?!amd\b|nvidia\b|radeon\b|geforce\b|intel\b)[a-z0-9-]+){0,2}"
+# CPU names, cross-vendor upscalers, driver DLLs and legal boilerplate say nothing about GPU support.
+_GPU_NOISE_RES = tuple(re.compile(pattern, re.I) for pattern in (
+    r"\bamd\s+(ryzen|epyc|threadripper|athlon)" + _CPU_TAIL,
+    r"\bryzen\s+\d" + _CPU_TAIL,
+    r"\bintel\s+(core|xeon|celeron|pentium|ultra)" + _CPU_TAIL,
+    r"\bcore\s+(i[3579]|ultra)[ -]?[a-z0-9-]*",
+    r"\b(amd|intel|nvidia)\s+(cpu|processor|machine|chipset|platform)\b",
+    r"\b(amd64|x86\s?64)\b",
+    r"\bamd\s+(fsr|fidelityfx|anti-lag)(\s*[\d.]+)?",
+    r"\bnvidia\s+(dlss|reflex|streamline)(\s+(frame\s+gen\w*|super\s+resolution|ray\s+reconstruction|[\d.]+))?",
+    r"\bintel\s+(xess|xefg)(\s*[\d.]+)?",
+    r"\b(pnpm|pw)\s+intel\b|\bintel\.json\b|\bintelligence\b",
+    r"\brdna\s*[0-9]\s*(?:/\s*gfx\w*|instructions?|architecture)?",
+    r"[^.\n]*\btrademarks?\b[^.\n]*",
+    r"\b(not\s+affiliated\s+with|endorsed\s+by)[^\n.]*",
+))
+
+
+def strip_gpu_noise(text):
+    cleaned = re.sub(r"!?\[([^\]]*)\]\([^)]+\)", r"\1", text or "")
+    cleaned = re.sub(r"<[^>]+>|[*_`~]+", " ", cleaned)
+    cleaned = re.sub(r"[-_]+", " ", cleaned)
+    for pattern in _GPU_NOISE_RES:
+        cleaned = pattern.sub(" ", cleaned)
+    return cleaned
+
+
+def is_virtual_gpu_adapter(name):
+    """True for remote/virtual display adapters that say nothing about the real GPU."""
+    return bool(_VIRTUAL_GPU_RE.search(str(name or "")))
+
+
 def detect_gpu_vendors(graphics_text):
-    text = (graphics_text or "").lower()
-    if not text:
-        return []
+    """Vendors of the PC's graphics adapters, discrete cards first, CPU graphics last."""
+    adapters = [part.strip() for part in (graphics_text or "").split(",") if part.strip()][:32]
+    real = [a for a in adapters if not is_virtual_gpu_adapter(a)] or adapters
+    ordered = sorted(real, key=lambda a: 0 if _DISCRETE_GPU_RE.search(a) else 1)
     vendors = []
-    if re.search(r"\b(nvidia|geforce|rtx|gtx|quadro)\b", text):
-        vendors.append("NVIDIA")
-    if re.search(r"\b(amd|radeon|rdna|rx\s*\d{3,4})\b", text):
-        vendors.append("AMD")
-    if re.search(r"\b(intel|arc)\b", text):
-        vendors.append("Intel")
+    for adapter in ordered:
+        text = adapter.lower()
+        if re.search(r"\b(nvidia|geforce|rtx|gtx|quadro)\b", text):
+            vendor = "NVIDIA"
+        elif re.search(r"\b(amd|radeon|rdna|rx\s*\d{3,4})\b", text):
+            vendor = "AMD"
+        elif re.search(r"\b(intel|arc\s+[ab]\d{3})\b", text):
+            vendor = "Intel"
+        else:
+            continue
+        if vendor not in vendors:
+            vendors.append(vendor)
     assert all(v in GPU_VENDORS for v in vendors)
     return vendors
 
 
 def infer_gpu_support(text):
-    sample = (text or "")[:MAX_README_BYTES].lower()
-    if not sample:
+    sample = strip_gpu_noise((text or "")[:MAX_README_BYTES]).lower()
+    if not sample.strip():
         return "?"
-    if re.search(r"\bamd[- ]only\b", sample):
+    if re.search(r"\bamd[- ]only\b|\btested\s+only\s+on\s+(an\s+)?amd\b", sample):
         return "AMD"
-    if re.search(r"\bnvidia[- ]only\b", sample):
+    if re.search(r"\bnvidia[- ]only\b|\btested\s+only\s+on\s+(an\s+)?nvidia\b", sample):
         return "NVIDIA"
-    has_amd = bool(re.search(r"\b(amd|radeon|rdna|rx\s*\d{3,4})\b", sample))
-    has_nv = bool(re.search(r"\b(nvidia|geforce|rtx\s*\d{3,4}|gtx\s*\d{3,4}|cuda)\b", sample))
-    if has_amd and has_nv:
-        return "NVIDIA, AMD"
-    if has_amd:
-        return "AMD"
-    if has_nv:
-        return "NVIDIA"
-    return "?"
+    if re.search(r"\bintel[- ]only\b|\btested\s+only\s+on\s+(an\s+)?intel\b", sample):
+        return "Intel"
+    has_amd = bool(re.search(r"\b(amd|radeon|rx\s*\d{3,4})\b", sample))
+    has_nv = bool(re.search(r"\b(nvidia|geforce|quadro|rtx\s*\d{3,4}|gtx\s*\d{3,4}|cuda)\b", sample))
+    has_intel = bool(re.search(
+        r"\bintel\s+arc\b|\bintel\s+(?:uhd|iris|graphics)\b|\barc\s+[ab]\d{3}\b", sample))
+    vendors = [name for name, found in (("NVIDIA", has_nv), ("AMD", has_amd), ("Intel", has_intel)) if found]
+    return ", ".join(vendors) if vendors else "?"
 
 
 def gpu_matches_filter(gpu_field, vendor, include_unknown=False):
@@ -349,6 +394,8 @@ def gpu_matches_filter(gpu_field, vendor, include_unknown=False):
     if not target or target == "ALL":
         return True
     raw = (gpu_field or "").strip()
+    if raw.lower() == "unavailable":
+        return False
     if not raw or raw == "?":
         return bool(include_unknown)
     tokens = {part.strip().upper() for part in re.split(r"[,/]", raw) if part.strip()}
@@ -399,16 +446,24 @@ def probe_github_readme_gpu(owner, repo, timeout=5):
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
             readme = response.read(MAX_README_BYTES).decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as error:
+        return "Unavailable" if error.code == 404 else fallback
     except (urllib.error.URLError, TimeoutError, OSError, UnicodeError):
         return fallback
     return infer_gpu_support(f"{owner_s}/{repo_s}\n{readme}")
 
 
 def _parse_review_repo(item, vendor_map):
+    if isinstance(item, str):
+        item = {"url": item}
     if not isinstance(item, dict):
         return None
     owner = str(item.get("owner") or "").strip()
     repo = str(item.get("repo") or "").strip()
+    if not (owner and repo):
+        link_text = str(item.get("url") or item.get("repoUrl") or item.get("html_url") or "").strip()
+        link = re.fullmatch(r"(?:https?://github\.com/)?([^/\s]+)/([^/\s]+?)(?:\.git)?/?", link_text)
+        owner, repo = link.groups() if link else ("", "")
     if (not owner or not repo or owner in (".", "..") or repo in (".", "..")
             or not GITHUB_SEGMENT_RE.fullmatch(owner) or not GITHUB_SEGMENT_RE.fullmatch(repo)):
         return None
@@ -425,34 +480,53 @@ def _parse_review_repo(item, vendor_map):
     }
 
 
-def fetch_activity_review(timeout=10):
+def validate_review_api_url(api_url):
+    """Return a review API URL stripped, or raise ValueError if it is not a usable HTTPS URL."""
+    text = (api_url or "").strip()
+    parsed = urlsplit(text)
+    if parsed.scheme != "https" or not parsed.hostname or parsed.username:
+        raise ValueError("Enter an HTTPS review API URL.")
+    return text
+
+
+def fetch_activity_review(timeout=10, api_url=ACTIVITY_REVIEW_API):
+    """Load a review list from any HTTPS JSON API: {"repos": [...]} or a bare array.
+
+    Entries may be {"owner", "repo"}, {"url"} / {"repoUrl"}, or "owner/repo" strings.
+    The activity.wtf list is only one possible API; callers pass the URL they opted into.
+    """
     if timeout <= 0:
         raise ValueError("Timeout must be positive.")
+    api_url = validate_review_api_url(api_url)
     request = urllib.request.Request(
-        ACTIVITY_REVIEW_API,
+        api_url,
         headers={"User-Agent": "LUNA-Benchmark-Studio", "Accept": "application/json"},
     )
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
             raw = response.read(MAX_REVIEW_BYTES + 1)
     except (urllib.error.URLError, TimeoutError, OSError) as error:
-        raise RuntimeError(f"Could not load activity.wtf/review: {error}") from error
+        raise RuntimeError(f"Could not load the review list: {error}") from error
     if len(raw) > MAX_REVIEW_BYTES:
-        raise RuntimeError("Response from activity.wtf/review exceeded size limit.")
+        raise RuntimeError("The review list exceeded the size limit.")
     try:
         payload = json.loads(raw.decode("utf-8"))
     except (UnicodeError, ValueError) as error:
-        raise RuntimeError(f"Could not parse activity.wtf/review response: {error}") from error
-    if not isinstance(payload, dict) or not isinstance(payload.get("repos"), list):
-        raise RuntimeError("Unexpected response format from activity.wtf/review.")
-    vendor_map = fetch_activity_builds_vendors(timeout=min(timeout, 6))
+        raise RuntimeError(f"Could not parse the review list: {error}") from error
+    items = payload.get("repos") if isinstance(payload, dict) else payload
+    if not isinstance(items, list):
+        raise RuntimeError("Unexpected review list format; expected a repos array.")
+    # Vendor tags from activity.wtf's scored builds only apply to its own review list.
+    vendor_map = (fetch_activity_builds_vendors(timeout=min(timeout, 6))
+                  if api_url == ACTIVITY_REVIEW_API else {})
     repos = []
-    for item in payload["repos"][:MAX_REVIEW_REPOS]:
+    for item in items[:MAX_REVIEW_REPOS]:
         parsed = _parse_review_repo(item, vendor_map)
         if parsed:
             repos.append(parsed)
     assert isinstance(repos, list)
-    return {"synced_at": str(payload.get("syncedAt") or ""), "repos": repos}
+    synced = payload.get("syncedAt") if isinstance(payload, dict) else ""
+    return {"synced_at": str(synced or ""), "repos": repos}
 
 
 def normalize_sha256(value):
@@ -565,7 +639,7 @@ def add_catalog_source(project, source, ref="", display_name="", expected_sha=""
     expected = normalize_sha256(expected_sha)
     gpu_val = re.sub(r"[\r\n|]+", " ", (gpu or "?")).strip() or "?"
     if is_activity_review_url(source):
-        raise ValueError("Use the activity.wtf/review browser to pick repositories from the review queue.")
+        raise ValueError("Pick a repository from the review list instead.")
     source, ref = source_revision(source, ref)
     parsed = urlsplit(source)
     if (parsed.scheme != "https" or not parsed.hostname or not parsed.path.strip("/")

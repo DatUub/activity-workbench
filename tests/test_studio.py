@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import urllib.error
 import warnings
 from pathlib import Path
 from unittest import mock
@@ -208,8 +209,32 @@ class StudioTests(unittest.TestCase):
     def test_gpu_detection_inference_and_filtering(self):
         self.assertEqual(core.detect_gpu_vendors("AMD Radeon RX 7900 XTX"), ["AMD"])
         self.assertEqual(core.detect_gpu_vendors("NVIDIA GeForce RTX 4070"), ["NVIDIA"])
-        self.assertEqual(core.detect_gpu_vendors("Intel Arc A770, AMD Radeon"), ["AMD", "Intel"])
+        self.assertEqual(core.detect_gpu_vendors("Intel Arc A770, AMD Radeon"), ["Intel", "AMD"])
         self.assertEqual(core.detect_gpu_vendors(""), [])
+        # CPU graphics never outrank a discrete card, and virtual adapters are ignored.
+        self.assertEqual(core.detect_gpu_vendors("AMD Radeon(TM) Graphics, NVIDIA GeForce RTX 4070"), ["NVIDIA", "AMD"])
+        self.assertEqual(core.detect_gpu_vendors("Intel(R) UHD Graphics, AMD Radeon RX 7900 XTX"), ["AMD", "Intel"])
+        self.assertEqual(core.detect_gpu_vendors("Microsoft Basic Display Adapter, AMD Radeon RX 6800"), ["AMD"])
+        self.assertEqual(core.detect_gpu_vendors("Intel(R) UHD Graphics, AMD Radeon"), ["AMD", "Intel"])
+        self.assertTrue(core.is_virtual_gpu_adapter("Microsoft Basic Display Adapter"))
+        self.assertFalse(core.is_virtual_gpu_adapter("NVIDIA GeForce RTX 4070"))
+
+        # CPU names, cross-vendor upscalers and legal boilerplate are not GPU support.
+        self.assertEqual(core.infer_gpu_support("Tested on a Ryzen 7 7800X3D and AMD Ryzen 9 9950X3D."), "?")
+        self.assertEqual(core.infer_gpu_support("Runs on Intel Core i7-13700K and Intel Xeon."), "?")
+        self.assertEqual(core.infer_gpu_support("System requirements: AMD CPU, 16 GB RAM"), "?")
+        self.assertEqual(core.infer_gpu_support("Built with an AMD processor in mind"), "?")
+        self.assertEqual(core.infer_gpu_support("x86_64 build, tested on an AMD machine with an NVIDIA GPU"), "NVIDIA")
+        self.assertEqual(core.infer_gpu_support("Intel Core i7 tested on NVIDIA hardware"), "NVIDIA")
+        self.assertEqual(core.infer_gpu_support("Optimized for RDNA 2 architecture"), "?")
+        self.assertEqual(core.infer_gpu_support("NVIDIA, GeForce and DLSS are trademarks of NVIDIA Corporation."), "?")
+        self.assertEqual(core.infer_gpu_support("amd-ryzen-tweaks"), "?")
+        self.assertEqual(core.infer_gpu_support("NVIDIA GeForce RTX 4070 with AMD FSR 3 and Intel XeSS upscaling"), "NVIDIA")
+        self.assertEqual(core.infer_gpu_support("Not affiliated with NVIDIA, AMD or Microsoft."), "?")
+        self.assertEqual(core.infer_gpu_support("Tested only on AMD Radeon RX 7600."), "AMD")
+        self.assertEqual(core.infer_gpu_support("Intel Arc A770 support"), "Intel")
+        self.assertEqual(core.infer_gpu_support("Works on Intel Arc GPUs"), "Intel")
+        self.assertEqual(core.infer_gpu_support("Quadro P4000 workstation support"), "NVIDIA")
 
         self.assertEqual(core.infer_gpu_support("iceboerg00/larp-amd"), "AMD")
         self.assertEqual(core.infer_gpu_support("Supports NVIDIA RTX 4070 and AMD Radeon FSR"), "NVIDIA, AMD")
@@ -222,6 +247,36 @@ class StudioTests(unittest.TestCase):
         self.assertFalse(core.gpu_matches_filter("?", "AMD", include_unknown=False))
         self.assertTrue(core.gpu_matches_filter("?", "AMD", include_unknown=True))
         self.assertTrue(core.gpu_matches_filter("NVIDIA", "All"))
+        self.assertTrue(core.gpu_matches_filter("Intel", "Intel"))
+        self.assertFalse(core.gpu_matches_filter("Intel", "AMD"))
+
+    def test_review_api_is_generic_and_404_is_unavailable(self):
+        body = json.dumps({"repos": [{"url": "https://github.com/some-org/some-port.git"},
+                                     {"owner": "a", "repo": "b"}, {"url": "https://evil.example/x/y"},
+                                     "plain-org/plain-port",
+                                     {"repoUrl": "https://github.com/url-org/url-port"}]}).encode()
+        seen = []
+
+        def fake_open(req, timeout=10):
+            seen.append(req.full_url)
+            return FakeResponse(body)
+
+        with mock.patch("urllib.request.urlopen", side_effect=fake_open):
+            result = core.fetch_activity_review(api_url="https://example.org/list.json")
+        self.assertEqual(seen, ["https://example.org/list.json"])  # no activity.wtf calls for other APIs
+        self.assertEqual([r["name"] for r in result["repos"]],
+                         ["some-org/some-port", "a/b", "plain-org/plain-port", "url-org/url-port"])
+        self.assertEqual(core.validate_review_api_url(" https://example.org/list.json "),
+                         "https://example.org/list.json")
+        with self.assertRaises(ValueError):
+            core.fetch_activity_review(api_url="http://example.org/list.json")
+        with self.assertRaises(ValueError):
+            core.validate_review_api_url("")
+
+        missing = urllib.error.HTTPError("u", 404, "nf", None, None)
+        with mock.patch("urllib.request.urlopen", side_effect=missing):
+            self.assertEqual(core.probe_github_readme_gpu("gone", "repo"), "Unavailable")
+        self.assertFalse(core.gpu_matches_filter("Unavailable", "AMD", include_unknown=True))
 
     def test_probe_readme_and_catalog_gpu_updates(self):
         with self.assertRaises(ValueError):
