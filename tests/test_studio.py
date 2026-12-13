@@ -293,7 +293,13 @@ class StudioTests(unittest.TestCase):
                 self.assertIsNotNone(info)
                 self.assertEqual(info["version"], "0.9.9")
                 self.assertEqual(info["sha256"], expected_sha)
-                self.assertIsNone(core.check_app_update(current_version="0.9.9"))
+                # Same version with matching SHA -> up to date
+                self.assertIsNone(core.check_app_update(current_version="0.9.9", local_sha=expected_sha))
+                # Same version with different SHA -> detects hotfix push!
+                hotfix = core.check_app_update(current_version="0.9.9", local_sha="1" * 64)
+                self.assertIsNotNone(hotfix)
+                self.assertTrue(hotfix["hotfix"])
+                self.assertIn("new fix", hotfix["version"])
 
                 downloaded = core.download_app_update(info, dest_dir=Path(tmp))
                 self.assertEqual(downloaded.read_bytes(), payload)

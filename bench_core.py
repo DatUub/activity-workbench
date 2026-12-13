@@ -1665,7 +1665,43 @@ def _platform_release_asset(version):
     return ""
 
 
-def check_app_update(current_version=APP_VERSION, repo=APP_REPO, timeout=12):
+def _installed_app_sha():
+    if getattr(sys, "frozen", False) and WINDOWS:
+        exe = Path(sys.executable)
+        if exe.is_file():
+            return file_sha256(exe).lower()
+    marker = DATA / "updates" / "installed-release-sha.txt"
+    if marker.is_file():
+        return normalize_sha256(read_text(marker)).lower()
+    return ""
+
+
+def _check_git_source_update(repo=APP_REPO, timeout=12):
+    if getattr(sys, "frozen", False) or not (APP / ".git").exists():
+        return None
+    git = shutil.which("git")
+    if not git:
+        return None
+    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GCM_INTERACTIVE": "never"}
+    local_head = subprocess.check_output([git, "-C", str(APP), "rev-parse", "HEAD"],
+                                         text=True, timeout=timeout, creationflags=HIDDEN, env=env).strip()
+    remote = subprocess.check_output([git, "-C", str(APP), "ls-remote", "origin", "HEAD"],
+                                     text=True, timeout=timeout, creationflags=HIDDEN, env=env).strip()
+    remote_head = remote.split()[0] if remote else ""
+    if remote_head and re.fullmatch(r"[0-9a-f]{40,64}", remote_head) and remote_head != local_head:
+        return {
+            "version": f"{APP_VERSION} ({remote_head[:7]})",
+            "tag": remote_head[:7],
+            "hotfix": True,
+            "release_url": f"https://github.com/{repo}/commit/{remote_head}",
+            "asset_name": "",
+            "asset_url": "",
+            "sha256": remote_head,
+        }
+    return None
+
+
+def check_app_update(current_version=APP_VERSION, repo=APP_REPO, timeout=12, local_sha=None):
     latest_url = f"https://github.com/{repo}/releases/latest"
     headers = {"User-Agent": f"LUNA-Benchmark-Studio/{current_version}"}
     req = urllib.request.Request(latest_url, method="HEAD", headers=headers)
@@ -1681,11 +1717,11 @@ def check_app_update(current_version=APP_VERSION, repo=APP_REPO, timeout=12):
             raise
     match = re.search(r"/releases/tag/([^/?#]+)$", urlsplit(final_url).path)
     if not match:
-        return None
+        return _check_git_source_update(repo=repo, timeout=timeout)
     tag = unquote(match.group(1))
     remote_ver = parse_semver(tag)
     local_ver = parse_semver(current_version)
-    if not remote_ver or not local_ver or remote_ver <= local_ver:
+    if not remote_ver or not local_ver or remote_ver < local_ver:
         return None
     version = tag.lstrip("vV")
     asset_name = _platform_release_asset(version)
@@ -1699,9 +1735,18 @@ def check_app_update(current_version=APP_VERSION, repo=APP_REPO, timeout=12):
             expected_sha = parse_sha256sums(sums_text).get(asset_name, "")
         except (OSError, urllib.error.URLError):
             expected_sha = ""
+    hotfix = False
+    if remote_ver == local_ver:
+        if not getattr(sys, "frozen", False) and local_sha is None:
+            return _check_git_source_update(repo=repo, timeout=timeout)
+        installed = (local_sha if local_sha is not None else _installed_app_sha()).lower()
+        if not expected_sha or not installed or expected_sha == installed:
+            return None
+        hotfix = True
     return {
-        "version": version,
+        "version": f"{version} (new fix)" if hotfix else version,
         "tag": tag,
+        "hotfix": hotfix,
         "release_url": f"https://github.com/{repo}/releases/tag/{tag}",
         "asset_name": asset_name,
         "asset_url": f"{base}/{asset_name}" if asset_name else "",
@@ -1798,6 +1843,9 @@ def _apply_linux_update(archive_path, target_exe):
     except BaseException:
         staged.unlink(missing_ok=True)
         raise
+    marker = DATA / "updates" / "installed-release-sha.txt"
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    atomic_text(marker, file_sha256(archive_path).lower() + "\n")
     subprocess.Popen([str(target_exe)], env=native_environment(), start_new_session=True)
     return "restarting"
 

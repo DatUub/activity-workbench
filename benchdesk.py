@@ -124,6 +124,7 @@ class Studio(tk.Tk):
         self.app_update_downloading = False
         self.app_update_progress = ""
         self.app_update_dismissed = False
+        self.app_update_prompted_key = ""
         self.app_update_timer = None
         self.build_log = None
         self.last_failed_build_log = None
@@ -999,6 +1000,7 @@ class Studio(tk.Tk):
         self.app_update_timer = None
         if self.auto_update:
             self.check_app_update(manual=False)
+            self.app_update_timer = self.after(15 * 60 * 1000, self.maybe_check_app_update)
 
     def check_app_update(self, manual=False):
         if self.app_update_checking or self.app_update_downloading:
@@ -1094,10 +1096,21 @@ class Studio(tk.Tk):
             if kind == "check_done":
                 self.app_update_checking = False
                 if payload:
+                    key = payload.get("sha256") or payload.get("tag") or payload.get("version") or ""
+                    if key != self.app_update_prompted_key:
+                        self.app_update_dismissed = False
                     self.app_update_info = payload
                     self.render_app_update_banner()
-                    if self.auto_update and getattr(sys, "frozen", False) and not self.job:
-                        self.start_app_update_download(payload, auto_prompt=not flag)
+                    should_ask = (flag or key != self.app_update_prompted_key) and not self.job
+                    if should_ask:
+                        self.app_update_prompted_key = key
+                        if messagebox.askyesno(
+                            "Update available",
+                            f"A new update is available on GitHub: LUNA Benchmark Studio v{payload['version']}.\n\n"
+                            "Download and install it now?",
+                            parent=self,
+                        ):
+                            self.start_app_update_download(payload, auto_prompt=True)
                 elif flag:
                     self.status.set(f"LUNA Benchmark Studio v{core.APP_VERSION} is up to date")
             elif kind == "check_error":
@@ -1111,12 +1124,7 @@ class Studio(tk.Tk):
                 self.app_update_downloading = False
                 self.app_update_file = payload
                 self.render_app_update_banner()
-                ver = (self.app_update_info or {}).get("version", "")
-                if not self.job and messagebox.askyesno(
-                    "Update ready",
-                    f"LUNA Benchmark Studio v{ver} has been downloaded and verified.\n\nRestart now to install the update?",
-                    parent=self,
-                ):
+                if not self.job:
                     self.apply_staged_app_update()
             elif kind == "download_error":
                 self.app_update_downloading = False
