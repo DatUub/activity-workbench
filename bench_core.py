@@ -1,19 +1,21 @@
 """Local project, kit and result handling for Benchmark Studio."""
 from __future__ import annotations
 
-import base64
 import csv
 import hashlib
 import io
 import json
 import math
 import os
+import platform
 import re
+import shlex
 import shutil
 import stat
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.request
 import uuid
@@ -23,10 +25,15 @@ from datetime import datetime
 from pathlib import Path, PurePosixPath
 from urllib.parse import unquote, urlsplit
 
+APP_VERSION = "0.1.1"
 APP = Path(__file__).resolve().parent
 BUNDLE = APP / "assets" / "activity-bench-kit.zip"
-DATA = Path(os.environ.get("BENCHMARK_STUDIO_HOME") or
-            (Path(os.environ.get("LOCALAPPDATA", Path.home())) / "Benchmark Studio"))
+WINDOWS = sys.platform == "win32"
+PLATFORM = "windows" if WINDOWS else "linux" if sys.platform.startswith("linux") else sys.platform
+XDG_DATA = Path(os.environ.get("XDG_DATA_HOME", ""))
+DEFAULT_DATA = (Path(os.environ.get("LOCALAPPDATA", Path.home())) / "Benchmark Studio" if WINDOWS else
+                (XDG_DATA if XDG_DATA.is_absolute() else Path.home() / ".local" / "share") / "benchmark-studio")
+DATA = Path(os.environ.get("BENCHMARK_STUDIO_HOME") or DEFAULT_DATA)
 CREATE_CONSOLE = getattr(subprocess, "CREATE_NEW_CONSOLE", 0)
 HIDDEN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 POWERSHELL = str(Path(os.environ.get("SystemRoot", r"C:\Windows")) /
@@ -81,7 +88,7 @@ def write_json(path, data):
     atomic_text(path, json.dumps(data, indent=2, ensure_ascii=False) + "\n")
 
 
-def import_kit(source, name):
+def import_kit(source, name, *, keep_activity=WINDOWS):
     source = Path(source).resolve()
     store = DATA / "kits"
     store.mkdir(parents=True, exist_ok=True)
@@ -124,9 +131,31 @@ def import_kit(source, name):
                             shutil.copyfileobj(data, destination)
             kit, mode = locate_kit([extracted, *(p for p in extracted.iterdir() if p.is_dir())])
         shutil.move(str(kit), str(target))
+    if mode == "activity" and not keep_activity:
+        write_json(target / "benchkit.json", starter_manifest())
+        mode = "custom"
     return {"name": name, "root": str(target), "mode": mode, "build_dir": "",
             "game": "", "presentmon": "", "source": "", "ref": "", "code": "",
             "only": "", "catalog_builds": [], "imports": []}
+
+
+def starter_manifest():
+    return {
+        "version": 1,
+        "sample_interval_seconds": 1,
+        "build": {"cwd": "{build}", "command": []},
+        "run": {"cwd": "{game_dir}", "command": ["{game}"], "duration_seconds": 60,
+                "frame_csv": "", "capture_tool": "Frame CSV", "gpu_vendor": "auto",
+                "gpu_index": 0, "input_backend": "none", "screenshot_interval_seconds": 0,
+                "input_events": [], "environment": {}},
+    }
+
+
+def create_custom_kit(name):
+    with tempfile.TemporaryDirectory() as temporary:
+        folder = Path(temporary)
+        write_json(folder / "benchkit.json", starter_manifest())
+        return import_kit(folder, name)
 
 
 def locate_kit(candidates):
@@ -148,10 +177,16 @@ def initial_state():
     stored = read_json(path)
     if stored is not None:
         return stored
-    example = import_kit(BUNDLE, "actiVIty FAIRkit")
-    state = {"active": 0, "projects": [example]}
+    bundled = import_kit(BUNDLE, "actiVIty FAIRkit", keep_activity=True)
+    example = bundled if WINDOWS else create_custom_kit("Linux benchmark")
+    state = {"active": 0, "projects": [example], "collector_root": bundled["root"]}
     write_json(path, state)
     return state
+
+
+def bundled_runner(state):
+    root = state.get("collector_root") or state["projects"][0]["root"]
+    return Path(root) / "universal" / "universal_fairkit.py"
 
 
 def catalog(root):
@@ -172,11 +207,66 @@ def validate_paths(project, game_required=True, check_game=True):
         return work
     if project["game"]:
         game = Path(project["game"])
-        if not game.is_absolute() or not game.is_file() or game.suffix.lower() != ".exe":
-            raise ValueError("Pick an existing game .exe.")
+        if not game.is_absolute() or not game.is_file() or (WINDOWS and game.suffix.lower() != ".exe"):
+            raise ValueError("Pick an existing game .exe." if WINDOWS else "Pick an existing game executable or script.")
     elif game_required:
         raise ValueError("Pick the game executable.")
     return work
+
+
+def native_environment(overrides=None):
+    env = dict(os.environ)
+    if PLATFORM == "linux" and getattr(sys, "frozen", False):
+        previous = env.pop("LD_LIBRARY_PATH_ORIG", None)
+        env.pop("LD_LIBRARY_PATH", None)
+        if previous is not None:
+            env["LD_LIBRARY_PATH"] = previous
+    env.update(overrides or {})
+    return env
+
+
+def open_path(path):
+    if WINDOWS:
+        os.startfile(path)
+        return
+    opener = shutil.which("xdg-open")
+    if not opener:
+        raise ValueError(f"Open this location in your file manager: {path}")
+    subprocess.Popen([opener, str(path)], env=native_environment())
+
+
+def linux_hardware():
+    def proc_fields(name):
+        try:
+            return dict(line.split(":", 1) for line in (Path("/proc") / name).read_text().splitlines() if ":" in line)
+        except OSError:
+            return {}
+
+    cpu_fields = {key.strip(): value.strip() for key, value in proc_fields("cpuinfo").items()}
+    ram = proc_fields("meminfo").get("MemTotal", "").strip().split()
+    adapters = []
+    for name, arguments in (("nvidia-smi", ["--query-gpu=name", "--format=csv,noheader"]),
+                            ("lspci", [])):
+        if not shutil.which(name):
+            continue
+        try:
+            output = subprocess.check_output([name, *arguments], text=True, timeout=4,
+                                             stderr=subprocess.DEVNULL, env=native_environment())
+        except (OSError, subprocess.SubprocessError):
+            continue
+        adapters = ([line.split(": ", 1)[-1].strip() for line in output.splitlines()
+                     if re.search(r"VGA compatible controller|3D controller|Display controller", line, re.I)]
+                    if name == "lspci" else [line.strip() for line in output.splitlines() if line.strip()])
+        if adapters:
+            break
+    try:
+        system = platform.freedesktop_os_release().get("PRETTY_NAME", "Linux")
+    except OSError:
+        system = "Linux"
+    return {"Processor": cpu_fields.get("model name") or cpu_fields.get("Hardware") or platform.machine(),
+            "Graphics": ", ".join(dict.fromkeys(adapters)) or "Unavailable",
+            "Memory": f"{round(int(ram[0]) / 1024 ** 2)} GB" if ram and ram[0].isdigit() else "Unavailable",
+            "OS": system}
 
 
 def source_revision(source, ref):
@@ -397,9 +487,9 @@ def configure_activity(project, game_required=True):
     config = root / "config.ps1"
     updated = read_text(config)
     for key, value in {"GameExe": project["game"], "BuildsDir": str(work), "BenchPresentMon": pm}.items():
-        # Base64 keeps every path literal in PowerShell, including Unicode and apostrophes.
-        encoded = base64.b64encode(value.encode("utf-8")).decode("ascii")
-        assignment = f"${key} = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{encoded}'))"
+        # Single-quoted PowerShell strings are literal (no variable expansion) and avoid base64 AV heuristics.
+        literal = "'" + value.replace("'", "''") + "'"
+        assignment = f"${key} = {literal}"
         updated, count = re.subn(rf"(?m)^\${key}\s*=.*$", lambda _: assignment, updated, count=1)
         if not count:
             raise ValueError(f"config.ps1 is missing the {key} assignment.")
@@ -462,6 +552,17 @@ def managed_build_paths(root, work, row):
         yield path
 
 
+def _retry_fs(operation, *args, attempts=6, delay=0.4):
+    for attempt in range(attempts):
+        try:
+            return operation(*args)
+        except PermissionError:
+            if attempt == attempts - 1:
+                raise RuntimeError("Could not move or delete build files because another process is using them. "
+                                   "Close any running build executable and try again.")
+            time.sleep(delay * (attempt + 1))
+
+
 def remove_path(path):
     if path.is_dir() and not path.is_symlink():
         def clear_readonly(operation, name, _error):
@@ -469,9 +570,9 @@ def remove_path(path):
                 raise OSError(f"Unable to remove {name}")
             os.chmod(name, stat.S_IWRITE)
             operation(name)
-        shutil.rmtree(path, onerror=clear_readonly)
+        _retry_fs(lambda: shutil.rmtree(path, onerror=clear_readonly))
     else:
-        path.unlink(missing_ok=True)
+        _retry_fs(lambda: path.unlink(missing_ok=True))
 
 
 @contextmanager
@@ -484,7 +585,7 @@ def replace_build_files(paths, *, keep_new):
         for path in paths:
             if path.exists():
                 backup = path.with_name(f".luna-{token}-{path.name}")
-                path.rename(backup)
+                _retry_fs(path.rename, backup)
                 moved[path] = backup
         started = True
         yield
@@ -493,9 +594,9 @@ def replace_build_files(paths, *, keep_new):
         if started and keep_new:
             for path in paths:
                 if path.exists():
-                    failed.append(path.rename(path.with_name(f".luna-{token}-failed-{path.name}")))
+                    failed.append(_retry_fs(path.rename, path.with_name(f".luna-{token}-failed-{path.name}")))
         for path, backup in moved.items():
-            backup.rename(path)
+            _retry_fs(backup.rename, path)
         for path in failed:
             remove_path(path)
         raise
@@ -519,6 +620,184 @@ def write_queue_entry(root, slug, new_line=""):
     atomic_text(path, "\n".join(lines) + "\n")
 
 
+def add_libdeflate_retry(source):
+    signature = 'function Invoke-Cargo([string]$src, [string]$pkg, [string]$blog, [bool]$locked)'
+    anchor = "# 1. This PC"
+    if signature not in source or anchor not in source:
+        return source
+    source = source.replace(signature, signature.replace("Invoke-Cargo", "Invoke-KitCargo"), 1)
+    # MSVC 14.44 can expose stdatomic.h to this crate in its default C mode.
+    # Apply C11 only to a failed Rust build with the specific native compiler error.
+    retry = r"""
+function Invoke-Cargo([string]$src, [string]$pkg, [string]$blog, [bool]$locked) {
+    $exitCode = Invoke-KitCargo $src $pkg $blog $locked
+    if ($exitCode -eq 0 -or -not (Test-Path -LiteralPath $blog)) { return $exitCode }
+    if (-not (Select-String -LiteralPath $blog -Pattern 'failed to run custom build command for .*libdeflate-sys' -Quiet)) {
+        return $exitCode
+    }
+    if (-not (Select-String -LiteralPath $blog -Pattern 'fatal error C1189:.*C atomics require C11 or later' -Quiet)) {
+        return $exitCode
+    }
+    $variable = 'CFLAGS_x86_64-pc-windows-msvc'
+    $previous = [Environment]::GetEnvironmentVariable($variable)
+    if ($previous -match '(?:^|\s)[-/]std:c(?:11|17|latest)(?:\s|$)') { return $exitCode }
+    Copy-Item -LiteralPath $blog -Destination "$blog.before-c11" -Force
+    Write-Host '       Retrying libdeflate-sys with MSVC C11 mode...'
+    try {
+        [Environment]::SetEnvironmentVariable($variable, "$previous /std:c11".Trim())
+        return (Invoke-KitCargo $src $pkg $blog $locked)
+    } finally {
+        [Environment]::SetEnvironmentVariable($variable, $previous)
+    }
+}
+"""
+    return source.replace(anchor, retry + "\n" + anchor, 1)
+
+
+def add_resilient_network(source):
+    # Make runtime downloads resumable/retried (handles dropped 276 MB downloads and HTTP 429/5xx)
+    # and make git fetches retry transient errors and fall back when shallow SHA fetch is unsupported.
+    anchor = "# 1. This PC"
+    if anchor not in source:
+        return source
+    has_get_verified = "function Get-Verified([string]$url, [string]$file, [string]$sha, [string]$what)" in source
+    has_get_source = "function Get-Source($b)" in source
+    if has_get_verified:
+        source = source.replace(
+            "function Get-Verified([string]$url, [string]$file, [string]$sha, [string]$what)",
+            "function Get-KitVerified([string]$url, [string]$file, [string]$sha, [string]$what)",
+            1,
+        )
+    if has_get_source:
+        source = source.replace("function Get-Source($b)", "function Get-KitSource($b)", 1)
+    helpers = []
+    if has_get_verified:
+        helpers.append(r"""
+function Invoke-ResilientDownload([string]$url, [string]$part) {
+    $curl = Join-Path $env:SystemRoot 'System32\curl.exe'
+    $ua = 'LUNA-Benchmark-Studio/""" + APP_VERSION + r"""'
+    if (Test-Path -LiteralPath $curl) {
+        for ($try = 1; $try -le 2; $try++) {
+            $args = @('-fSL', '--retry', '5', '--retry-delay', '3', '--retry-max-time', '180',
+                      '--connect-timeout', '30', '-A', $ua)
+            if ($try -eq 1 -and (Test-Path -LiteralPath $part)) { $args += @('--continue-at', '-') }
+            elseif (Test-Path -LiteralPath $part) { Remove-Item -LiteralPath $part -Force -ErrorAction SilentlyContinue }
+            $args += @('-o', $part, $url)
+            & $curl @args 2>$null
+            if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $part)) { return }
+        }
+    }
+    $lastErr = $null
+    for ($attempt = 1; $attempt -le 4; $attempt++) {
+        try {
+            if (Test-Path -LiteralPath $part) { Remove-Item -LiteralPath $part -Force -ErrorAction SilentlyContinue }
+            Invoke-WebRequest -UseBasicParsing -Headers @{ 'User-Agent' = $ua } -Uri $url -OutFile $part
+            return
+        } catch {
+            $lastErr = $_.Exception.Message
+            if ($attempt -lt 4) {
+                $wait = [int]([math]::Pow(2, $attempt) * 2)
+                if ($lastErr -match '429|Too Many Requests|rate limit') {
+                    Warn "Rate-limited downloading $url; waiting ${wait}s before retry ($attempt/4)..."
+                } else {
+                    Warn "Download interrupted; retrying in ${wait}s ($attempt/4)..."
+                }
+                Start-Sleep -Seconds $wait
+            }
+        }
+    }
+    Fail "The download failed: $url`n       $lastErr`n       Check your internet connection or try again later if rate-limited."
+}
+
+function Get-Verified([string]$url, [string]$file, [string]$sha, [string]$what) {
+    if (Test-Hash $file $sha) { Ok "$what (already downloaded)"; return }
+    Info "Downloading $what ..."
+    $part = "$file.part"
+    $hadPart = Test-Path -LiteralPath $part
+    Invoke-ResilientDownload $url $part
+    $h = (Get-FileHash -LiteralPath $part -Algorithm SHA256).Hash
+    if ($h -ne $sha -and $hadPart) {
+        Warn "Resumed partial download did not match expected checksum; re-downloading cleanly..."
+        Remove-Item -LiteralPath $part -Force -ErrorAction SilentlyContinue
+        Invoke-ResilientDownload $url $part
+        $h = (Get-FileHash -LiteralPath $part -Algorithm SHA256).Hash
+    }
+    if ($h -ne $sha) {
+        Remove-Item -LiteralPath $part -Force -ErrorAction SilentlyContinue
+        Fail "The file from $url is not the expected one (its SHA-256 is $h). Nothing from it was used. Tell the actiVIty team."
+    }
+    Move-Item -LiteralPath $part -Destination $file -Force
+    Ok $what
+}
+""")
+    if has_get_source:
+        helpers.append(r"""
+function Invoke-GitRetry([string[]]$argv, [string]$glog, [int]$maxAttempts = 3) {
+    $rc = 1
+    for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
+        $rc = Invoke-Quiet $git $argv $glog
+        if ($rc -eq 0) { return 0 }
+        $err = if (Test-Path -LiteralPath "$glog.err") { Get-Content -LiteralPath "$glog.err" -Raw -ErrorAction SilentlyContinue } else { '' }
+        if ($err -match 'DMCA|Repository not found|Authentication failed|403') { return $rc }
+        if ($attempt -lt $maxAttempts) {
+            $wait = $attempt * 3
+            if ($err -match '429|rate limit|Too Many Requests') {
+                Warn "Git host rate-limited request; waiting ${wait}s before retry ($attempt/$maxAttempts)..."
+            } else {
+                Warn "Git network step failed; retrying in ${wait}s ($attempt/$maxAttempts)..."
+            }
+            Start-Sleep -Seconds $wait
+        }
+    }
+    return $rc
+}
+
+function Get-Source($b) {
+    $src = Join-Path $BuildsDir "$($b.Name)-src"
+    $glog = Join-Path $BuildsDir "logs\git-$($b.Name).log"
+    $ref = $b.Version
+    $gitUrl = if ($b.Url -match '\.git$') { $b.Url } else { "$($b.Url).git" }
+    if (-not $ref) {
+        $rc = Invoke-GitRetry @('ls-remote', '--tags', '--refs', '--sort=-v:refname', $gitUrl) $glog
+        if ($rc -ne 0) { throw "its git page could not be reached ($($b.Url))." }
+        $first = Get-Content $glog | Select-Object -First 1
+        $ref = if ($first -match 'refs/tags/(.+)$') { $Matches[1] } else { 'HEAD' }
+    }
+    $marker = Join-Path $src '.git\bench-ref'
+    if ($ref -ne 'HEAD' -and (Test-Path $marker) -and ((Get-Content $marker -Raw).Trim() -eq "$($b.Url) $ref")) {
+        return @{ Ref = $ref; Commit = (& $git -C $src rev-parse HEAD).Trim() }
+    }
+    if (-not (Test-Path (Join-Path $src '.git'))) {
+        if (Test-Path $src) {
+            Warn "Removing incomplete source folder $src ..."
+            Remove-Item -LiteralPath $src -Recurse -Force
+        }
+        $null = Invoke-Quiet $git @('init', '--quiet', "`"$src`"") $glog
+    }
+    $null = Invoke-Quiet $git @('-C', "`"$src`"", 'remote', 'remove', 'origin') $glog
+    $null = Invoke-Quiet $git @('-C', "`"$src`"", 'remote', 'add', 'origin', $gitUrl) $glog
+    Info "downloading $ref from $($b.Url) ..."
+    $checkoutTarget = 'FETCH_HEAD'
+    $rc = Invoke-GitRetry @('-C', "`"$src`"", 'fetch', '--quiet', '--depth', '1', 'origin', $ref) $glog
+    if ($rc -ne 0) {
+        Warn "Shallow fetch of $ref failed; trying full repository fetch..."
+        $rc = Invoke-GitRetry @('-C', "`"$src`"", 'fetch', '--quiet', '--tags', 'origin') $glog
+        if ($rc -ne 0) { throw "git could not download version $ref from $($b.Url) (details in $glog.err)." }
+        $checkoutTarget = if ($ref -eq 'HEAD') { 'origin/HEAD' } else { $ref }
+    }
+    $rc = Invoke-Quiet $git @('-C', "`"$src`"", '-c', 'advice.detachedHead=false', 'checkout', '--quiet', '--force', '--detach', $checkoutTarget) $glog
+    if ($rc -ne 0) { throw "git could not check out $ref (details in $glog.err)." }
+    $commit = (& $git -C $src rev-parse HEAD).Trim()
+    if ($ref -match '^[0-9a-f]{40}$' -and $commit -ne $ref) { throw "it came out as $commit instead of $ref." }
+    Set-Content $marker "$($b.Url) $ref" -Encoding ascii
+    @{ Ref = $ref; Commit = $commit }
+}
+""")
+    if not helpers:
+        return source
+    return source.replace(anchor, "\n".join(helpers) + "\n" + anchor, 1)
+
+
 def studio_setup_script(source):
     # Reuse the kit's tooling, downloads and launchers while taking selections and output from Studio.
     selection = r"""
@@ -536,11 +815,19 @@ if ($env:LUNA_BUILD_REF) { $chosen[0].Version = $env:LUNA_BUILD_REF }
     if count != 1 or game_step != 1 or source.count(target) != 1 or source.count(prompt) != 1:
         raise ValueError("This actiVIty setup script does not support Studio's download controls.")
     source = source.replace(target, "Set-Content -LiteralPath $env:LUNA_BUILD_QUEUE")
-    source = re.sub(r"(?m)^function Read-Line\([^\n]*\n",
-                    lambda _: 'function Read-Line([string]$p) { throw "Setup needs attention: $p. Review the prerequisite above and retry." }\n',
-                    source, count=1)
+    source = re.sub(
+        r"(?m)^function Read-Line\([^\n]*\n",
+        lambda _: (
+            'function Read-Line([string]$p) { '
+            r'if ($p -match "Continue anyway\?") { return "y" }; '
+            'throw "Setup needs attention: $p. Review the prerequisite above and retry." }\n'
+        ),
+        source,
+        count=1,
+    )
     # The original banner's next steps apply to its interactive menu.
     source = source.split("Write-Host '  Next:'", 1)[0]
+    source = add_resilient_network(add_libdeflate_retry(source))
     return "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)\n" + source
 
 
@@ -587,7 +874,7 @@ def delete_activity_build(project, row):
     work = validate_paths(project, game_required=False, check_game=False)
     slug = row[0]
     paths = list(managed_build_paths(root, work, row))
-    if not (installed_build(work, slug) or (work / f"{slug}-src" / ".git").is_dir()):
+    if not (installed_build(work, slug) or any(path.exists() for path in paths)):
         raise ValueError("There is no managed download to delete for this build.")
     with replace_build_files(paths, keep_new=False):
         write_queue_entry(root, slug)
@@ -601,9 +888,35 @@ def check_build_update(row, info):
     git = shutil.which("git")
     if not git:
         raise RuntimeError("Git is needed to check for build updates.")
-    result = subprocess.run([git, "ls-remote", "--symref", "--", url], timeout=14, check=True,
-                            env={**os.environ, "GIT_TERMINAL_PROMPT": "0", "GCM_INTERACTIVE": "never"},
-                            capture_output=True, text=True, creationflags=HIDDEN)
+    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GCM_INTERACTIVE": "never"}
+    result = None
+    last_stderr = ""
+    for attempt in range(3):
+        try:
+            proc = subprocess.run([git, "ls-remote", "--symref", "--", url], timeout=18, check=False,
+                                  env=env, capture_output=True, text=True, creationflags=HIDDEN)
+        except subprocess.TimeoutExpired:
+            last_stderr = "Connection timed out"
+            if attempt < 2:
+                time.sleep(1.5 * (attempt + 1))
+                continue
+            raise RuntimeError(f"Timed out checking updates for {row[1]}.")
+        if proc.returncode == 0:
+            result = proc
+            break
+        last_stderr = (proc.stderr or "").strip()
+        lower = last_stderr.lower()
+        if any(token in lower for token in ("429", "too many requests", "rate limit")):
+            if attempt < 2:
+                time.sleep(2.0 * (attempt + 1))
+                continue
+            raise RuntimeError(f"Rate-limited by {parsed.hostname} while checking updates.")
+        if any(token in lower for token in ("dmca", "403", "not found", "authentication")):
+            raise RuntimeError(last_stderr.splitlines()[0] if last_stderr else f"Could not reach {url}.")
+        if attempt < 2:
+            time.sleep(1.5 * (attempt + 1))
+    if result is None:
+        raise RuntimeError(last_stderr.splitlines()[0] if last_stderr else f"Could not reach {url}.")
     refs = {ref: sha for line in result.stdout.splitlines() if "\t" in line
             for sha, ref in [line.split("\t", 1)] if re.fullmatch("[0-9a-f]{40,64}", sha)}
     current, commit = str(info.get("version") or "HEAD"), info.get("commit")
@@ -633,6 +946,23 @@ def check_build_update(row, info):
         if candidates:
             _, name, head = max(candidates)
             return name if head != commit else None
+    # Commit-pinned builds (40/64 hex SHA): offer update to HEAD (or a versioned tag on HEAD) when newer commits exist.
+    if current_ref == current and re.fullmatch(r"[0-9a-fA-F]{40,64}", current):
+        head = refs.get("HEAD")
+        if head and head != commit:
+            head_tags = []
+            for ref in refs:
+                if ref.startswith("refs/tags/") and not ref.endswith("^{}"):
+                    target = refs.get(ref + "^{}", refs[ref])
+                    if target == head:
+                        name = ref.removeprefix("refs/tags/")
+                        parsed_ver = version(name)
+                        if parsed_ver:
+                            head_tags.append((parsed_ver, name))
+            if head_tags:
+                return max(head_tags)[1]
+            return "HEAD"
+        return None
     if not current_ref.startswith("refs/") and current_ref != "HEAD":
         current_ref = f"refs/heads/{current_ref}"
     head = refs.get(current_ref + "^{}", refs.get(current_ref))
@@ -726,13 +1056,15 @@ def export_activity_zips(project):
 
 
 def start_activity(root, code, only, elevated, fresh):
-    # Run via an encoded launcher, using literal paths and waiting for the elevated child.
+    # Launch via a plain-text script + JSON payload instead of -EncodedCommand to avoid AV false positives.
     (root / "STOP").unlink(missing_ok=True)
-    payload = json.dumps({"root": str(root), "code": code, "only": only, "fresh": fresh})
-    data = base64.b64encode(payload.encode("utf-8")).decode("ascii")
-    body = r"""
-$ErrorActionPreference = 'Stop'
-$d = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('@DATA@')) | ConvertFrom-Json
+    scripts_dir = root / "scripts"
+    scripts_dir.mkdir(parents=True, exist_ok=True)
+    payload_path = scripts_dir / ".luna-run.json"
+    launcher_path = scripts_dir / ".luna-run.ps1"
+    write_json(payload_path, {"root": str(root), "code": code, "only": only, "fresh": fresh})
+    body = r"""$ErrorActionPreference = 'Stop'
+$d = Get-Content -LiteralPath (Join-Path $PSScriptRoot '.luna-run.json') -Raw | ConvertFrom-Json
 Set-Location -LiteralPath $d.root
 try {
     if ($d.fresh -and (@('results','zips','gamelogs') | Where-Object { Test-Path -LiteralPath $_ })) {
@@ -748,14 +1080,17 @@ try {
     Read-Host 'Press Enter to close'
     exit 1
 }
-""".replace("@DATA@", data)
-    encoded = base64.b64encode(body.encode("utf-16-le")).decode("ascii")
-    args = ["-NoProfile", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded]
+"""
+    atomic_text(launcher_path, body, "utf-8-sig")
+    args = ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(launcher_path)]
     if not elevated:
         return subprocess.Popen([POWERSHELL, *args], cwd=root, creationflags=CREATE_CONSOLE)
-    broker = ("try { $p = Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') "
-              f"-ArgumentList '{' '.join(args)}' -Verb RunAs -Wait -PassThru -ErrorAction Stop; "
-              "exit $p.ExitCode } catch { exit 1 }")
+    escaped = str(launcher_path).replace("'", "''")
+    broker = (
+        "try { $p = Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') "
+        f"-ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-File','{escaped}') "
+        "-Verb RunAs -Wait -PassThru -ErrorAction Stop; exit $p.ExitCode } catch { exit 1 }"
+    )
     return subprocess.Popen([POWERSHELL, "-NoProfile", "-Command", broker],
                             cwd=root, creationflags=HIDDEN)
 
@@ -770,6 +1105,84 @@ def custom_fields(project):
         if not isinstance(values, dict):
             raise ValueError(f"{key} must be a JSON object.")
     return root, manifest
+
+
+def custom_runs(manifest):
+    defaults = manifest.get("run", {})
+    entries = manifest.get("runs", [{"id": "capture"}])
+    if not isinstance(entries, list) or not all(isinstance(entry, dict) for entry in entries):
+        raise ValueError("The benchmark queue must be a JSON array of run objects.")
+    runs = {}
+    for entry in entries:
+        run_id = entry.get("id")
+        if (not isinstance(run_id, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", run_id)
+                or Path(run_id).is_reserved()):
+            raise ValueError("Give every queued run a short ID using letters, numbers, dashes, or underscores.")
+        combined = {**defaults, **entry}
+        if not combined.get("enabled", True):
+            continue
+        if any(existing.casefold() == run_id.casefold() for existing in runs):
+            raise ValueError(f"The queue contains duplicate run ID {run_id}.")
+        runs[run_id] = combined
+    return runs
+
+
+def platform_option(values, field, default):
+    options = values.get(field, {})
+    if not isinstance(options, dict):
+        raise ValueError(f"{field} must be a JSON object keyed by platform.")
+    return options.get(PLATFORM, default)
+
+
+def native_command(values, expand, default):
+    command = platform_option(values, "platform_commands", values.get("command", default))
+    if not isinstance(command, list) or not all(isinstance(arg, str) for arg in command):
+        raise ValueError("Commands must be JSON arrays of strings.")
+    args = [expand(arg) for arg in command]
+    if not args or not args[0]:
+        raise ValueError("Configure a command in benchkit.json or pick the game executable.")
+    if not WINDOWS and Path(args[0]).is_absolute() and Path(args[0]).is_file() and not os.access(args[0], os.X_OK):
+        raise ValueError(f"This file lacks execute permission: {args[0]}. Pick a launcher or configure a command to run it.")
+    cwd = Path(expand(values.get("cwd", "{build}"))).resolve()
+    env = values.get("environment", {})
+    if not isinstance(env, dict) or not all(isinstance(value, str) for value in env.values()):
+        raise ValueError("Environment values must be strings.")
+    return args, cwd, {key: expand(value) for key, value in env.items()}
+
+
+def collector_entries(runs, expand, run_path):
+    entries = []
+    captures = set()
+    for run_id, values in runs.items():
+        def for_run(value):
+            return expand(value, run_id)
+
+        args, cwd, env = native_command(values, for_run, ["{game}"])
+        if not cwd.is_dir():
+            raise ValueError(f"The working folder for {run_id} does not exist: {cwd}")
+        duration = float(values.get("duration_seconds", 60))
+        if not math.isfinite(duration) or duration < 1:
+            raise ValueError(f"Use a duration of at least one second for {run_id}.")
+        entry = {**values, "id": run_id, "cwd": str(cwd), "platform_commands": {PLATFORM: args},
+                 "environment": env, "duration_seconds": duration}
+        for key in ("save_source", "save_target"):
+            if entry.get(key):
+                entry[key] = for_run(entry[key])
+        if entry.get("save_target") and not Path(entry["save_target"]).resolve().is_relative_to(run_path.resolve()):
+            raise ValueError("Set save_target inside {output} to stage a fresh save copy.")
+        frame = platform_option(values, "platform_frame_csv", values.get("frame_csv"))
+        if frame:
+            frame_path = (cwd / for_run(frame)).resolve()
+            if frame_path.exists():
+                raise ValueError("The frame CSV already exists. Use a unique path such as {output}/{run}-frames.csv.")
+            if frame_path in captures:
+                raise ValueError("Queue entries need different frame CSV paths. Include {run} in each path.")
+            captures.add(frame_path)
+            entry["platform_frame_csv"] = {PLATFORM: str(frame_path)}
+            tool = platform_option(values, "platform_capture_tools", values.get("capture_tool", "Frame CSV"))
+            entry["platform_capture_tools"] = {PLATFORM: tool}
+        entries.append(entry)
+    return entries
 
 
 def custom_operation(project, runner, operation, log):
@@ -792,27 +1205,19 @@ def custom_operation(project, runner, operation, log):
                  "game_dir": str(Path(project["game"]).parent) if project["game"] else str(work),
                  "kit": str(root), "output": str(run_path)}
 
-    def expand(value):
-        return re.sub(r"\{(source|build|game|game_dir|kit|output)\}", lambda m: locations[m[1]], value)
+    def expand(value, run_id="capture"):
+        return re.sub(r"\{(source|build|game|game_dir|kit|output|run)\}",
+                      lambda m: run_id if m[1] == "run" else locations[m[1]], value)
 
-    args = values.get("command", ["{game}"] if operation == "run" else [])
-    if not isinstance(args, list) or not all(isinstance(arg, str) for arg in args):
-        raise ValueError("Commands must be JSON arrays of strings.")
-    args = [expand(arg) for arg in args]
-    if not args or not args[0]:
-        raise ValueError("Configure a command in benchkit.json or pick the game executable.")
-    cwd = Path(expand(values.get("cwd", "{build}")))
-    env = values.get("environment", {})
-    if not isinstance(env, dict) or not all(isinstance(value, str) for value in env.values()):
-        raise ValueError("Environment values must be strings.")
-    env = {key: expand(value) for key, value in env.items()}
+    if operation == "build":
+        args, cwd, env = native_command(values, expand, [])
     work.mkdir(parents=True, exist_ok=True)
     if operation == "build" and remote:
         ref = project["ref"].strip()
         git = ["git", "-C", str(stage)]
         if stage.exists():
             existing = subprocess.check_output([*git, "remote", "get-url", "origin"],
-                                               text=True, creationflags=HIDDEN).strip()
+                                               text=True, creationflags=HIDDEN, env=native_environment()).strip()
             if existing != source:
                 raise ValueError(f"The source URL changed. Choose a new build folder or move {stage}.")
             run_logged([*git, "fetch", "origin"], work, {}, log)
@@ -821,55 +1226,52 @@ def custom_operation(project, runner, operation, log):
             run_logged(["git", "clone", "--", source, str(stage)], work, {}, log)
         if ref:
             revision = subprocess.check_output([*git, "rev-parse", "--verify", "--end-of-options",
-                                                ref + "^{commit}"], text=True, creationflags=HIDDEN).strip()
+                                                ref + "^{commit}"], text=True, creationflags=HIDDEN,
+                                               env=native_environment()).strip()
             run_logged([*git, "checkout", "--detach", revision], work, {}, log)
         else:
             run_logged([*git, "checkout", "--detach", "origin/HEAD"], work, {}, log)
-    if not cwd.is_dir():
-        raise ValueError(f"The command working folder does not exist: {cwd}")
     if operation == "build":
+        if not cwd.is_dir():
+            raise ValueError(f"The command working folder does not exist: {cwd}")
         run_logged(args, cwd, env, log)
         return
     zip_destination = check_zip_output(project)
     if not runner.is_file():
         raise ValueError("The bundled UniversalFAIRkit runner is missing.")
-    duration = float(values.get("duration_seconds", 60))
     interval = float(manifest.get("sample_interval_seconds", 1))
-    if not math.isfinite(duration) or duration < 1 or not math.isfinite(interval) or interval <= 0:
-        raise ValueError("Use a duration of at least 1 second and a positive sampling interval.")
-    entry = {**values, "id": "capture", "cwd": str(cwd), "platform_commands": {"windows": args},
-             "environment": env, "duration_seconds": duration}
-    for key in ("save_source", "save_target"):
-        if entry.get(key):
-            entry[key] = expand(entry[key])
-    if entry.get("save_target") and not Path(entry["save_target"]).resolve().is_relative_to(run_path.resolve()):
-        raise ValueError("Set save_target inside {output} to stage a fresh save copy.")
-    frame = values.get("frame_csv")
-    if frame:
-        frame_path = cwd / expand(frame)
-        if frame_path.exists():
-            raise ValueError("The frame CSV already exists. Use a unique path such as {output}/frames.csv.")
-        entry["platform_frame_csv"] = {"windows": str(frame_path)}
-        entry["platform_capture_tools"] = {"windows": values.get("capture_tool", "Frame CSV")}
+    if not math.isfinite(interval) or interval <= 0:
+        raise ValueError("Use a positive sampling interval.")
+    runs = custom_runs(manifest)
+    only = project.get("only", "")
+    if only:
+        if only not in runs:
+            raise ValueError("Choose an enabled benchmark run from the queue.")
+        runs = {only: runs[only]}
+    if not runs:
+        raise ValueError("Enable at least one benchmark run in benchkit.json.")
+    entries = collector_entries(runs, expand, run_path)
     run_path.mkdir(parents=True)
     config = run_path / "config.json"
-    write_json(config, {"results_dir": str(run_path), "sample_interval_seconds": interval, "runs": [entry]})
+    write_json(config, {"results_dir": str(run_path), "sample_interval_seconds": interval, "runs": entries})
     if getattr(sys, "frozen", False):
         # The windowed executable has no Python console streams. Its collector mode opens the job log itself.
         log.write(b"> Starting the bundled UniversalFAIRkit collector\n")
         child = subprocess.run([sys.executable, "--collect", str(runner), str(config), str(log.name)],
-                               cwd=cwd, check=False)
+                               cwd=run_path, check=False)
         if child.returncode:
             raise RuntimeError(f"The collector exited with code {child.returncode}. See the job log.")
     else:
-        run_logged([sys.executable, str(runner), "--config", str(config)], cwd, {}, log)
-    if zip_destination and not copy_result_zips([run_path / "capture.zip"], zip_destination / run_path.name):
-        raise RuntimeError("The collector did not produce a ZIP to copy. See the job log.")
+        run_logged([sys.executable, str(runner), "--config", str(config)], run_path, {}, log)
+    if zip_destination:
+        archives = [run_path / f"{entry['id']}.zip" for entry in entries]
+        if copy_result_zips(archives, zip_destination / run_path.name) != len(archives):
+            raise RuntimeError("The collector did not produce every ZIP. See the job log.")
 
 
 def run_logged(args, cwd, env, log):
-    log.write(("> " + subprocess.list2cmdline(args) + "\n").encode("utf-8"))
-    child = subprocess.run(args, cwd=cwd, env={**os.environ, **env}, stdout=log, stderr=subprocess.STDOUT,
+    log.write(("> " + (subprocess.list2cmdline(args) if WINDOWS else shlex.join(args)) + "\n").encode("utf-8"))
+    child = subprocess.run(args, cwd=cwd, env=native_environment(env), stdout=log, stderr=subprocess.STDOUT,
                            creationflags=HIDDEN, check=False)
     if child.returncode:
         raise RuntimeError(f"{Path(args[0]).name} exited with code {child.returncode}. See the job log.")
@@ -963,8 +1365,10 @@ def results(project):
                 all_results.extend(folder_results(folder, scope))
     elif project["build_dir"]:
         work = Path(project["build_dir"]) / "benchmark-results" / root.name
-        for folder in sorted(work.glob("*/capture")):
-            all_results.extend(folder_results(folder, "Custom runs", folder.parent.name))
+        for folder in sorted(work.glob("*/*")):
+            if folder.is_dir():
+                label = folder.parent.name if folder.name == "capture" else f"{folder.parent.name} / {folder.name}"
+                all_results.extend(folder_results(folder, "Custom runs", label))
     for name in project.get("imports", []):
         try:
             all_results.extend(zip_results(Path(name)))

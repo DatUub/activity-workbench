@@ -5,10 +5,10 @@ import json
 import math
 import os
 import queue
+import re
 import runpy
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 import tkinter as tk
@@ -17,6 +17,7 @@ import zipfile
 from datetime import datetime
 from pathlib import Path
 from tkinter import filedialog, messagebox, simpledialog, ttk
+from typing import NamedTuple
 
 import bench_core as core
 from bench_art import AssetSheet
@@ -45,11 +46,44 @@ def slide_meter(canvas, elapsed):
     canvas.coords("segment", left, 0, left + length, canvas.winfo_height())
 
 
+class BuildFailure(NamedTuple):
+    summary: str
+    log: Path
+
+
+def log_stamp(path):
+    try:
+        info = path.stat()
+    except OSError:
+        return None
+    return info.st_mtime_ns, info.st_size
+
+
+def build_diagnostic(error, job_log, candidates):
+    # Prefer the real compiler or Git diagnostic over the kit's cleanup messages.
+    diagnostic = re.compile(r"\b(?:(?:fatal\s+)?error\s+(?:C|D|LNK)\d+:|error\[E\d+\]:|fatal:)\s*.+", re.I)
+    fallback = job_log
+    for path, before in candidates:
+        current = log_stamp(path)
+        if current is None or current == before or not current[1]:
+            continue
+        try:
+            with path.open(encoding="utf-8-sig", errors="replace") as log:
+                match = next((found for line in log if (found := diagnostic.search(line))), None)
+        except OSError:
+            continue
+        if match:
+            return BuildFailure(match.group().strip()[:480], path)
+        if fallback == job_log:
+            fallback = path
+    return BuildFailure(str(error)[:480], fallback)
+
+
 class Studio(tk.Tk):
     def __init__(self):
         super().__init__()
         self.withdraw()
-        self.title("Benchmark Studio")
+        self.title(f"LUNA Benchmark Studio {core.APP_VERSION}")
         self.configure(bg=BG)
         self.geometry("1210x790")
         self.minsize(980, 720)
@@ -83,6 +117,7 @@ class Studio(tk.Tk):
         self.update_cache = {}
         self.update_scan = None
         self.build_log = None
+        self.last_failed_build_log = None
         self.build_job = ""
         self.find_build = ""
         self.fields = {}
@@ -413,12 +448,16 @@ class Studio(tk.Tk):
         if picker == "folder":
             value = filedialog.askdirectory(parent=self, mustexist=False)
         else:
-            value = filedialog.askopenfilename(parent=self, filetypes=[("Windows executable", "*.exe")])
+            filetypes = [("Windows executable", "*.exe")] if core.WINDOWS else [("All files", "*")]
+            value = filedialog.askopenfilename(parent=self, filetypes=filetypes)
         if value:
             variable.set(value)
 
     @staticmethod
     def read_hardware(result_queue):
+        if not core.WINDOWS:
+            result_queue.put(core.linux_hardware())
+            return
         script = (
             "$c=Get-CimInstance Win32_Processor | Select-Object -First 1; "
             "$g=@(Get-CimInstance Win32_VideoController | ForEach-Object Name); "
@@ -529,6 +568,15 @@ class Studio(tk.Tk):
             self.label(controls, "Series S + Series X  ·  Automated input and screenshots",
                        9, MUTED).pack(anchor="w", pady=(7, 0))
         else:
+            _, manifest = core.custom_fields(self.project)
+            runs = core.custom_runs(manifest)
+            if self.project.get("only") not in runs:
+                self.project["only"] = ""
+            if len(runs) > 1 or "runs" in manifest:
+                options = {"All queued runs": "", **{run_id: run_id for run_id in runs}}
+                scope = self.field(controls, "Run scope", "only", options=options, label_width=16)
+                if not runs:
+                    scope.configure(state="disabled")
             self.label(controls, "Edit launch arguments, duration and capture options in Settings.",
                        10, MUTED).pack(anchor="w", pady=6)
             self.button(controls, "Open kit settings", lambda: self.show("Settings")).pack(anchor="w")
@@ -596,7 +644,9 @@ class Studio(tk.Tk):
             box.pack(fill="both", expand=True)
             _, manifest = core.custom_fields(self.project)
             self.label(box, "Build command", color=MUTED, bold=True).pack(anchor="w")
-            self.label(box, json.dumps(manifest.get("build", {}).get("command", []))).pack(anchor="w", pady=5)
+            build = manifest.get("build", {})
+            command = core.platform_option(build, "platform_commands", build.get("command", []))
+            self.label(box, json.dumps(command)).pack(anchor="w", pady=5)
             self.label(box, self.project["build_dir"] or "Choose a build folder on Home.").pack(anchor="w", pady=5)
             entries = self.tree(box, [("Recent build logs for this kit", 500)])
             for path in sorted((self.kit / "studio-logs").glob("*build*.log"), reverse=True):
@@ -672,7 +722,8 @@ class Studio(tk.Tk):
             slug = row[0]
             info = core.installed_build(work, slug)
             cache_key = (str(work), slug, row[2], info.get("commit")) if info else None
-            partial = bool(work and slug.replace("-", "").isalnum() and (work / f"{slug}-src" / ".git").is_dir())
+            partial = bool(work and re.fullmatch(r"[a-z0-9][a-z0-9-]*", slug)
+                           and ((work / f"{slug}-src").exists() or (work / f"{slug}-run").exists()))
             rows.append((row, info, cache_key, partial))
         return rows
 
@@ -755,14 +806,19 @@ class Studio(tk.Tk):
 
         def worker():
             errors = 0
-            for row, info, key in pending:
+            rate_limited = 0
+            for index, (row, info, key) in enumerate(pending):
+                if index:
+                    time.sleep(0.25)
                 try:
                     revision = core.check_build_update(row, info)
-                except (OSError, ValueError, subprocess.SubprocessError, RuntimeError):
+                except (OSError, ValueError, subprocess.SubprocessError, RuntimeError) as error:
                     errors += 1
+                    if "rate-limit" in str(error).lower() or "429" in str(error):
+                        rate_limited += 1
                 else:
                     self.update_messages.put((origin, key, revision))
-            self.update_messages.put((origin, None, errors))
+            self.update_messages.put((origin, None, (errors, rate_limited)))
 
         self.update_scan = threading.Thread(target=worker, daemon=True)
         self.update_scan.start()
@@ -776,8 +832,14 @@ class Studio(tk.Tk):
                 break
             if key is None:
                 self.update_scan = None
+                errors, rate_limited = value if isinstance(value, tuple) else (value, 0)
                 if origin == self.kit and not self.job:
-                    self.status.set(f"Could not check {value} source(s)" if value else "Update check complete")
+                    if rate_limited:
+                        self.status.set("Rate-limited while checking updates; try again shortly")
+                    elif errors:
+                        self.status.set(f"Could not check {errors} source(s)")
+                    else:
+                        self.status.set("Update check complete")
                 elif self.page == "Builds" and self.activity and origin != self.kit:
                     self.scan_updates()
             else:
@@ -806,6 +868,13 @@ class Studio(tk.Tk):
         logs.mkdir(exist_ok=True)
         self.build_log = logs / f"{datetime.now():%Y-%m-%d_%H%M%S_%f}-{row[0]}.log"
         project, log_path = dict(self.project), self.build_log
+        self.last_failed_build_log = None
+        candidates = []
+        work = Path(project["build_dir"])
+        if not deleting and work.is_absolute() and re.fullmatch(r"[a-z0-9][a-z0-9-]*", row[0]):
+            for name in (f"build-{row[0]}.log", f"git-{row[0]}.log.err"):
+                diagnostic_log = work / "logs" / name
+                candidates.append((diagnostic_log, log_stamp(diagnostic_log)))
 
         def worker():
             try:
@@ -815,8 +884,8 @@ class Studio(tk.Tk):
                     else:
                         core.install_activity_build(project, row, revision or "", log)
             except Exception as error:
-                detail = self.log_excerpt(log_path)
-                self.messages.put((False, f"{error}\n\n{detail}" if detail else str(error)))
+                failure = str(error) if deleting else build_diagnostic(error, log_path, candidates)
+                self.messages.put((False, failure))
             else:
                 self.messages.put((True, f"{row[1]} {'deleted' if deleting else 'ready to run'}"))
 
@@ -887,7 +956,7 @@ class Studio(tk.Tk):
         actions = tk.Frame(box, bg=PANEL)
         actions.pack(side="bottom", fill="x", pady=(8, 0))
         self.button(actions, "Save kit settings", save_file, True).pack(side="left")
-        self.button(actions, "Open kit folder", lambda: os.startfile(self.kit)).pack(side="left", padx=8)
+        self.button(actions, "Open kit folder", lambda: core.open_path(self.kit)).pack(side="left", padx=8)
         scroll = ttk.Scrollbar(box, orient="vertical", command=editor.yview)
         scroll.pack(side="right", fill="y")
         horizontal = ttk.Scrollbar(box, orient="horizontal", command=editor.xview)
@@ -925,17 +994,7 @@ class Studio(tk.Tk):
             name = simpledialog.askstring("New bench kit", "Kit name", parent=dialog)
             if not name or not name.strip():
                 return
-            with tempfile.TemporaryDirectory() as temp:
-                folder = Path(temp)
-                core.write_json(folder / "benchkit.json", {
-                    "version": 1, "sample_interval_seconds": 1,
-                    "build": {"cwd": "{build}", "command": []},
-                    "run": {"cwd": "{game_dir}", "command": ["{game}"], "duration_seconds": 60,
-                            "frame_csv": "", "capture_tool": "Frame CSV", "gpu_vendor": "auto",
-                            "gpu_index": 0, "input_backend": "none", "screenshot_interval_seconds": 0,
-                            "input_events": [], "environment": {}},
-                })
-                self.install_project(core.import_kit(folder, name.strip()))
+            self.install_project(core.create_custom_kit(name.strip()))
             dialog.destroy()
             self.show("Settings")
 
@@ -1002,13 +1061,13 @@ class Studio(tk.Tk):
         self.available()
         self.save()
         if operation == "run" and importlib.util.find_spec("psutil") is None:
-            raise ValueError("Install the collector dependencies with Install Collector Support.cmd.")
+            install = "Install Collector Support.cmd" if core.WINDOWS else "python3 -m pip install -r requirements-linux.txt"
+            raise ValueError(f"Install the collector dependencies with {install}.")
         logs = self.kit / "studio-logs"
         logs.mkdir(exist_ok=True)
         log_path = logs / f"{datetime.now():%Y-%m-%d_%H%M%S_%f}-{operation}.log"
         project = dict(self.project)
-        bundled = Path(self.state["projects"][0]["root"])
-        runner = bundled / "universal" / "universal_fairkit.py"
+        runner = core.bundled_runner(self.state)
         label = "Custom build" if operation == "build" else "Custom benchmark"
         def worker():
             try:
@@ -1055,8 +1114,12 @@ class Studio(tk.Tk):
                         self.build_status.configure(text=(lines[-1][:100] if lines else label))
                     return
                 if not success:
-                    detail = "\n".join(status.splitlines()[-12:])
-                    messagebox.showerror(label, detail, parent=self)
+                    if isinstance(status, BuildFailure):
+                        self.last_failed_build_log = (kit, status.log)
+                        self.show_build_failure(label, status)
+                    else:
+                        detail = "\n".join(status.splitlines()[-12:])
+                        messagebox.showerror(label, detail, parent=self)
                     status = label + " failed"
             self.job = None
             self.build_job = ""
@@ -1086,7 +1149,7 @@ class Studio(tk.Tk):
             folder = work / "benchmark-results" / self.kit.name
         if not folder.is_dir():
             raise ValueError("The kit has not produced any ZIPs yet.")
-        os.startfile(folder)
+        core.open_path(folder)
 
     def copy_current_zips(self):
         self.available()
@@ -1114,9 +1177,14 @@ class Studio(tk.Tk):
         path = Path(self.project["build_dir"])
         if not path.is_absolute() or not path.is_dir():
             raise ValueError("Choose an existing build destination first.")
-        os.startfile(path)
+        core.open_path(path)
 
     def open_log(self):
+        if self.last_failed_build_log and self.last_failed_build_log[0] == self.kit:
+            saved_log = self.last_failed_build_log[1]
+            if saved_log.is_file():
+                self.open_log_file(saved_log)
+                return
         paths = list((self.kit / "studio-logs").glob("*.log"))
         if self.activity:
             paths.extend((self.kit / "results").glob("*.log"))
@@ -1125,9 +1193,32 @@ class Studio(tk.Tk):
                              if path.is_file() and path.stat().st_size)
         if not paths:
             raise ValueError("No build or benchmark logs were found.")
-        path = max(paths, key=lambda p: p.stat().st_mtime)
+        self.open_log_file(max(paths, key=lambda p: p.stat().st_mtime))
+
+    @staticmethod
+    def open_log_file(path):
+        if not core.WINDOWS:
+            core.open_path(path)
+            return
         viewer = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "notepad.exe"
         subprocess.Popen([str(viewer), str(path)])
+
+    def show_build_failure(self, label, failure):
+        dialog = tk.Toplevel(self, bg=PANEL, padx=21, pady=17)
+        dialog.title(f"{label} failed")
+        dialog.transient(self)
+        dialog.grab_set()
+        self.label(dialog, "Build could not be completed", 16, TEXT, True).pack(anchor="w", pady=(0, 8))
+        detail = self.label(dialog, failure.summary, color=MUTED)
+        detail.configure(wraplength=480)
+        detail.pack(anchor="w")
+        actions = tk.Frame(dialog, bg=PANEL)
+        actions.pack(fill="x", pady=(14, 0))
+        if failure.log.is_file():
+            self.button(actions, "Open full log", lambda: self.open_log_file(failure.log), True).pack(side="left")
+        self.button(actions, "Close", dialog.destroy).pack(side="right")
+        dialog.bind("<Escape>", lambda _: dialog.destroy())
+        self.wait_window(dialog)
 
     def result_page(self):
         self.records = core.results(self.project)
@@ -1735,6 +1826,13 @@ def collect(runner, config, log_path):
     import traceback
 
     sys.argv = [runner, "--config", config]
+    if core.PLATFORM == "linux" and getattr(sys, "frozen", False):
+        original_env = core.native_environment()
+        for name in ("LD_LIBRARY_PATH", "LD_LIBRARY_PATH_ORIG"):
+            if name in original_env:
+                os.environ[name] = original_env[name]
+            else:
+                os.environ.pop(name, None)
     with open(log_path, "a", encoding="utf-8", buffering=1) as log:
         with redirect_stdout(log), redirect_stderr(log):
             try:

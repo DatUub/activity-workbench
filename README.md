@@ -1,16 +1,32 @@
-# Benchmark Studio
+# LUNA Benchmark Studio
 
-Benchmark Studio is a Windows desktop app for compiling builds, running bench kits, and comparing results. It includes the supplied actiVIty FAIRkit and supports custom kits that use UniversalFAIRkit's collector.
+LUNA Benchmark Studio is a desktop app for Windows and Linux for compiling builds, running bench kits, and comparing results. It includes the supplied actiVIty FAIRkit (Windows) and supports custom kits that use UniversalFAIRkit's collector on both Windows and Linux.
 
 ## Launch
 
-Download the Windows x64 executable from the [latest release](https://github.com/ScikuVRC/luna-benchmark-studio/releases/latest) and open it. It includes Python, the original actiVIty kit, and the custom benchmark collector. Game and build prerequisites are still handled by each kit.
+Download the Windows x64 executable (`Benchmark-Studio-0.1.1-win-x64.exe`) or the Linux x64 archive (`LUNA-Benchmark-Studio-0.1.1-linux-x86_64.tar.gz`) from the [latest release](https://github.com/ScikuVRC/luna-benchmark-studio/releases/latest). The standalone builds include Python, the original actiVIty kit, and the custom benchmark collector. Game and build prerequisites are still handled by each kit.
 
 For a source checkout, double-click **Launch Benchmark Studio.cmd** with Python 3.10 or newer on your PATH. Run **Install Collector Support.cmd** once to enable custom benchmarks from the source checkout.
 
 To rebuild the executable, install the collector dependencies and PyInstaller into a Windows Python environment, then run `python -m PyInstaller --noconfirm "Benchmark Studio.spec"` from the project folder. The build writes `dist/Benchmark Studio.exe`.
 
 Use **Settings → Animate launcher** to turn splash, Home, and navigation motion on or off. Launcher motion pauses while a benchmark is running.
+
+## Linux
+
+Extract the Linux x64 archive and run `./luna-benchmark-studio` from a graphical desktop session. The portable build targets Ubuntu 22.04 or newer and compatible x86-64 distributions with glibc 2.35 or newer. The launcher keeps project settings under `${XDG_DATA_HOME:-~/.local/share}/benchmark-studio`.
+
+The Linux starter kit runs a native game or benchmark executable. Set the build destination and executable on **Home**, and use **Settings** to set launch arguments, duration, frame capture, or a queue. **Builds** compiles a local source folder or HTTPS Git checkout with the kit's build command. A kit can also launch Wine or Proton explicitly through its command array. The actiVIty catalog installer and its PowerShell launchers are Windows-specific. On Linux, importing an actiVIty ZIP makes a configurable native kit using UniversalFAIRkit. The Results view can import existing ZIPs from either platform.
+
+From a source checkout, install Python 3.10 or newer with Tk (`python3-tk` on Ubuntu), then run:
+
+```sh
+python3 -m venv .venv
+.venv/bin/pip install -r requirements-linux.txt
+sh launch-linux.sh
+```
+
+Some systems need a C compiler, Python development headers, and Linux API headers to install `pynput` from source. To build the standalone binary, install PyInstaller in the same environment and run `.venv/bin/python -m PyInstaller --noconfirm "Benchmark Studio.spec"` on Linux.
 
 ## Run the bundled kit
 
@@ -50,6 +66,8 @@ Example manifest for a CMake project with a built-in benchmark:
 ```
 
 The example build command configures CMake. For a compile step as well, call a kit script that runs both `cmake -S ... -B ...` and `cmake --build ...`. Replace the sample game flags with those supported by your executable. Commands use argument arrays. `{source}`, `{build}`, `{game}`, `{game_dir}`, `{kit}`, and `{output}` expand in paths, arguments and environment values. The custom run can use the selected executable or a launcher defined in the manifest. Optional run settings include GPU vendor and index, screenshot interval, timed input, and save staging within `{output}`. UniversalFAIRkit records process telemetry for the launched process, so prefer launching the benchmark executable directly.
+
+Use `platform_commands` in a build or run to provide separate `linux` and `windows` argument arrays. For a benchmark queue, add a top-level `runs` array. Each run has its own `id` and can override any option in the shared `run` object. The app runs enabled entries in order and creates one ZIP per entry. Frame capture paths should include the ID, for example `{output}/{run}-frames.csv`, when multiple entries generate frame data.
 
 To graph capture FPS and frame time, configure the game or a capture wrapper to write a fresh CSV with a frame-time column such as `frame_time_ms` or `MsBetweenPresents`. Runs without a frame capture can still show process memory. Each custom session writes its raw data and result ZIP under the build destination's `benchmark-results` folder. The studio stores the kit library and project settings under `%LOCALAPPDATA%\Benchmark Studio`.
 
