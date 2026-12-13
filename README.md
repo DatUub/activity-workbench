@@ -4,7 +4,7 @@ LUNA Benchmark Studio is a desktop app for Windows and Linux for compiling build
 
 ## Launch
 
-Download the Windows x64 executable (`Benchmark-Studio-0.1.1-win-x64.exe`) or the Linux x64 archive (`LUNA-Benchmark-Studio-0.1.1-linux-x86_64.tar.gz`) from the [latest release](https://github.com/ScikuVRC/luna-benchmark-studio/releases/latest). The standalone builds include Python, the original actiVIty kit, and the custom benchmark collector. Game and build prerequisites are still handled by each kit.
+Download the Windows x64 executable (`Benchmark-Studio-0.1.2-win-x64.exe`) or the Linux x64 archive (`LUNA-Benchmark-Studio-0.1.2-linux-x86_64.tar.gz`) from the [latest release](https://github.com/ScikuVRC/luna-benchmark-studio/releases/latest). The standalone builds include Python, the original actiVIty kit, and the custom benchmark collector. Game and build prerequisites are still handled by each kit.
 
 For a source checkout, double-click **Launch Benchmark Studio.cmd** with Python 3.10 or newer on your PATH. Run **Install Collector Support.cmd** once to enable custom benchmarks from the source checkout.
 
