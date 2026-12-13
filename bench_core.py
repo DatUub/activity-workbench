@@ -1087,6 +1087,11 @@ try {
         }
     }
     & '.\Start-Bench.ps1' -Code $d.code -Only $d.only
+    if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) {
+        Write-Host "Benchmark exited with code $LASTEXITCODE." -ForegroundColor Red
+        Read-Host 'Press Enter to close'
+        exit $LASTEXITCODE
+    }
 } catch {
     Write-Host $_ -ForegroundColor Red
     Read-Host 'Press Enter to close'
@@ -1097,7 +1102,9 @@ try {
     args = ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(launcher_path)]
     if not elevated:
         return subprocess.Popen([POWERSHELL, *args], cwd=root, creationflags=CREATE_CONSOLE)
-    escaped = str(launcher_path).replace("'", "''")
+    # Windows PowerShell 5.1 Start-Process joins -ArgumentList without quoting spaces, so quote -File explicitly.
+    quoted_file = '"' + str(launcher_path).replace('"', '""') + '"'
+    escaped = quoted_file.replace("'", "''")
     broker = (
         "try { $p = Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') "
         f"-ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-File','{escaped}') "

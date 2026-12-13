@@ -321,6 +321,17 @@ class StudioTests(unittest.TestCase):
             ("https://github.com/motherforge/mothercore", "main"),
         )
 
+    def test_start_activity_quotes_spaced_path_for_elevated_start_process(self):
+        with tempfile.TemporaryDirectory(prefix="Benchmark Studio ") as tmp:
+            root = Path(tmp)
+            with mock.patch("subprocess.Popen") as popen_mock:
+                core.start_activity(root, "", "mothercore", elevated=True, fresh=False)
+                popen_mock.assert_called_once()
+                cmd = popen_mock.call_args[0][0]
+                broker = cmd[-1]
+                launcher = root / "scripts" / ".luna-run.ps1"
+                self.assertIn(f"'\"{launcher}\"'", broker)
+
     def test_windows_updater_script_is_plain_cmd(self):
         with tempfile.TemporaryDirectory() as tmp:
             script = core._write_windows_updater(Path(tmp) / "new.exe", Path(tmp) / "app.exe", 12345)
