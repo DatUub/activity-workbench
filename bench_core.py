@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 import csv
+import hashlib
 import io
 import json
 import math
@@ -13,6 +14,8 @@ import stat
 import subprocess
 import sys
 import tempfile
+import urllib.error
+import urllib.request
 import uuid
 import zipfile
 from contextlib import contextmanager
@@ -28,6 +31,18 @@ CREATE_CONSOLE = getattr(subprocess, "CREATE_NEW_CONSOLE", 0)
 HIDDEN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 POWERSHELL = str(Path(os.environ.get("SystemRoot", r"C:\Windows")) /
                  r"System32\WindowsPowerShell\v1.0\powershell.exe")
+ACTIVITY_REVIEW_URL = "https://activity.wtf/review"
+ACTIVITY_REVIEW_API = "https://activity.wtf/api/review"
+SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+GITHUB_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+HASH_CHUNK_BYTES = 65536
+MAX_REVIEW_BYTES = 2 * 1024 * 1024
+MAX_REVIEW_REPOS = 500
+MAX_SLUG_ATTEMPTS = 64
+MAX_DEFENDER_TARGETS = 64
+MAX_SCAN_ITEMS = 512
+SHA_STATUSES = frozenset({"verified", "mismatch", "modified", "unpinned", "missing"})
+DEFENDER_STATUSES = frozenset({"clean", "threat", "unavailable", "error"})
 METRICS = {
     "Frame capture average FPS": ("capture", "FPS"),
     "Game-reported average FPS": ("game", "FPS"),
@@ -188,27 +203,167 @@ def release_link(source):
     return source, ""
 
 
-def add_source(project):
+def is_activity_review_url(value):
+    text = (value or "").strip()
+    if not text:
+        return False
+    if text.lower().startswith("activity.wtf/review"):
+        text = "https://" + text
+    parsed = urlsplit(text)
+    return (parsed.scheme in ("http", "https")
+            and (parsed.hostname or "").lower() == "activity.wtf"
+            and parsed.path.rstrip("/") == "/review")
+
+
+def fetch_activity_review(timeout=10):
+    if timeout <= 0:
+        raise ValueError("Timeout must be positive.")
+    request = urllib.request.Request(
+        ACTIVITY_REVIEW_API,
+        headers={"User-Agent": "LUNA-Benchmark-Studio", "Accept": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            raw = response.read(MAX_REVIEW_BYTES + 1)
+    except (urllib.error.URLError, TimeoutError, OSError) as error:
+        raise RuntimeError(f"Could not load activity.wtf/review: {error}") from error
+    if len(raw) > MAX_REVIEW_BYTES:
+        raise RuntimeError("Response from activity.wtf/review exceeded size limit.")
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except (UnicodeError, ValueError) as error:
+        raise RuntimeError(f"Could not parse activity.wtf/review response: {error}") from error
+    if not isinstance(payload, dict) or not isinstance(payload.get("repos"), list):
+        raise RuntimeError("Unexpected response format from activity.wtf/review.")
+    repos = []
+    for item in payload["repos"][:MAX_REVIEW_REPOS]:
+        if not isinstance(item, dict):
+            continue
+        owner = str(item.get("owner") or "").strip()
+        repo = str(item.get("repo") or "").strip()
+        if (not owner or not repo or owner in (".", "..") or repo in (".", "..")
+                or not GITHUB_SEGMENT_RE.fullmatch(owner) or not GITHUB_SEGMENT_RE.fullmatch(repo)):
+            continue
+        repos.append({
+            "name": f"{owner}/{repo}",
+            "owner": owner,
+            "repo": repo,
+            "url": f"https://github.com/{owner}/{repo}",
+            "position": item.get("position"),
+            "opened_at": str(item.get("openedAt") or item.get("firstSeenAt") or ""),
+        })
+    assert isinstance(repos, list)
+    return {"synced_at": str(payload.get("syncedAt") or ""), "repos": repos}
+
+
+def normalize_sha256(value):
+    text = (value or "").strip()
+    if not text:
+        return ""
+    if not SHA256_RE.fullmatch(text):
+        raise ValueError("Expected SHA-256 must be 64 hexadecimal characters.")
+    return text.upper()
+
+
+def file_sha256(path):
+    target = Path(path)
+    if not target.is_file():
+        raise FileNotFoundError(f"File not found for SHA-256 hashing: {target}")
+    size = target.stat().st_size
+    max_chunks = (size // HASH_CHUNK_BYTES) + 2
+    digest = hashlib.sha256()
+    reached_eof = False
+    with target.open("rb") as stream:
+        for _ in range(max_chunks):
+            chunk = stream.read(HASH_CHUNK_BYTES)
+            if not chunk:
+                reached_eof = True
+                break
+            digest.update(chunk)
+    if not reached_eof:
+        raise RuntimeError(f"File grew unexpectedly during hashing: {target}")
+    result = digest.hexdigest().upper()
+    assert len(result) == 64
+    return result
+
+
+def virustotal_hash_url(sha256):
+    normalized = normalize_sha256(sha256)
+    if not normalized:
+        raise ValueError("Select an item with a computed SHA-256 first.")
+    return f"https://www.virustotal.com/gui/file/{normalized.lower()}"
+
+
+def activity_sha_manifest(root):
+    setup_path = Path(root) / "scripts" / "setup.ps1"
+    if not setup_path.is_file():
+        return {"runtime_files": {}, "archives": {}, "presentmon": ""}
+    text = read_text(setup_path)
+    runtime_files = {}
+    block = re.search(r"\$RuntimeFiles\s*=\s*\[ordered\]@\{(.*?)\}", text, re.S)
+    if block:
+        for rel, sha in re.findall(r"'([^']+)'\s*=\s*'([0-9A-Fa-f]{64})'", block.group(1)):
+            runtime_files[rel] = sha.upper()
+    presentmon = ""
+    pm_block = re.search(r"\$PresentMon\s*=\s*@\{(.*?)\}", text, re.S)
+    if pm_block:
+        match = re.search(r"Sha\s*=\s*'([0-9A-Fa-f]{64})'", pm_block.group(1))
+        if match:
+            presentmon = match.group(1).upper()
+    archives = {}
+    for var in ("Streamline", "Agility", "Sdl"):
+        var_block = re.search(rf"\${var}\s*=\s*@\{{\s*(.*?)\}}", text, re.S)
+        if not var_block:
+            continue
+        sha_match = re.search(r"Sha\s*=\s*'([0-9A-Fa-f]{64})'", var_block.group(1))
+        file_match = re.search(r"File\s*=\s*'([^']+)'", var_block.group(1))
+        if sha_match and file_match:
+            archives[file_match.group(1)] = sha_match.group(1).upper()
+    return {"runtime_files": runtime_files, "archives": archives, "presentmon": presentmon}
+
+
+def add_catalog_source(project, source, ref="", display_name="", expected_sha=""):
+    if not isinstance(project, dict) or not project.get("root"):
+        raise ValueError("Invalid project configuration.")
     root = Path(project["root"])
-    source, ref = source_revision(project["source"], project["ref"])
+    expected = normalize_sha256(expected_sha)
+    if is_activity_review_url(source):
+        raise ValueError("Use the activity.wtf/review browser to pick repositories from the review queue.")
+    source, ref = source_revision(source, ref)
     parsed = urlsplit(source)
     if (parsed.scheme != "https" or not parsed.hostname or not parsed.path.strip("/")
             or parsed.username or re.search(r"[|\s]", source)
             or re.search(r"[|\s]", ref) or ref.startswith("-") or "://" in ref):
         raise ValueError("Enter an HTTPS Git URL and an optional tag or commit.")
-    project.update(source=source, ref=ref)
     rows = catalog(root)
     for name, _, url, version, *_ in rows:
         if url.rstrip("/").removesuffix(".git") == source.removesuffix(".git") and version == ref:
+            if expected:
+                project.setdefault("expected_sha256", {})[f"build:{name}"] = expected
             return name
-    label = parsed.path.rsplit("/", 1)[-1].removesuffix(".git")
+    raw_label = re.sub(r"[\r\n|]+", " ", (display_name or "")).strip()
+    label = raw_label or parsed.path.rsplit("/", 1)[-1].removesuffix(".git")
     base = re.sub(r"[^a-z0-9-]+", "-", label.lower()).strip("-")[:55] or "build"
     used = {row[0].lower() for row in rows}
-    name = base
-    while name in used or (root / "builds" / name).exists():
-        name = f"{base}-{uuid.uuid4().hex[:6]}"
+    name = ""
+    for attempt in range(MAX_SLUG_ATTEMPTS):
+        candidate = base if attempt == 0 else f"{base}-{uuid.uuid4().hex[:6]}"
+        if candidate not in used and not (root / "builds" / candidate).exists():
+            name = candidate
+            break
+    if not name:
+        raise RuntimeError("Could not allocate a unique build ID.")
     file = root / "builds" / "catalog.txt"
     atomic_text(file, read_text(file).rstrip("\r\n") + f"\n{name}|{label}|{source}|{ref}|?|auto\n")
+    if expected:
+        project.setdefault("expected_sha256", {})[f"build:{name}"] = expected
+    return name
+
+
+def add_source(project):
+    source, ref = source_revision(project["source"], project["ref"])
+    name = add_catalog_source(project, source, ref)
+    project.update(source=source, ref=ref)
     return name
 
 
@@ -252,6 +407,11 @@ def configure_activity(project, game_required=True):
     return root, work
 
 
+def build_executable(work, slug, info):
+    return (work / f"{slug}-run" / info["runExe"] if info.get("runExe") else
+            work / f"{slug}-src" / str(info.get("exe", "")))
+
+
 def installed_build(work, slug):
     if not work or not re.fullmatch(r"[a-z0-9][a-z0-9-]*", slug):
         return None
@@ -261,9 +421,29 @@ def installed_build(work, slug):
         return None
     if not isinstance(info, dict) or not info.get("ready"):
         return None
-    program = (work / f"{slug}-run" / info["runExe"] if info.get("runExe") else
-               work / f"{slug}-src" / str(info.get("exe", "")))
-    return info if program.is_file() else None
+    return info if build_executable(work, slug, info).is_file() else None
+
+
+def record_build_sha(work, slug, expected_sha=""):
+    if not work or not slug:
+        raise ValueError("Build folder and slug are required for SHA verification.")
+    work = Path(work)
+    info_path = work / "build-info" / f"{slug}.json"
+    info = read_json(info_path, {})
+    if not isinstance(info, dict) or not info.get("ready"):
+        raise RuntimeError("Build metadata could not be read for SHA verification.")
+    exe_path = build_executable(work, slug, info)
+    if not exe_path.is_file():
+        raise RuntimeError("Compiled build executable could not be found for SHA verification.")
+    actual = file_sha256(exe_path)
+    assert len(actual) == 64
+    expected = normalize_sha256(expected_sha)
+    if expected and actual != expected:
+        raise RuntimeError(f"SHA-256 mismatch for {slug}: expected {expected}, got {actual}.")
+    info["exeSha256"] = actual
+    info["exeSha256RecordedAt"] = datetime.now().isoformat(timespec="seconds")
+    write_json(info_path, info)
+    return actual
 
 
 def managed_build_paths(root, work, row):
@@ -388,6 +568,9 @@ def install_activity_build(project, row, revision, log):
                 entry = next((line for line in rows if line.startswith(slug + "|")), "")
                 if not entry or not installed_build(work, slug):
                     raise RuntimeError("Setup ended before the build was ready. See the build log.")
+                expected = (project.get("expected_sha256") or {}).get(f"build:{slug}", "")
+                sha = record_build_sha(work, slug, expected)
+                log.write(f"> Verified build executable SHA-256: {sha}\n".encode("utf-8"))
                 write_queue_entry(root, slug, entry)
 
             if updating:
@@ -788,3 +971,243 @@ def results(project):
         except (OSError, ValueError, zipfile.BadZipFile):
             continue
     return all_results
+
+
+def _sha_record(key, name, category, path, status, actual="", expected="", detail=""):
+    assert status in SHA_STATUSES
+    return {
+        "key": key,
+        "name": name,
+        "category": category,
+        "path": str(path) if path else "",
+        "status": status,
+        "actual": actual,
+        "expected": expected,
+        "detail": detail,
+    }
+
+
+def _check_file_sha(key, name, category, path, expected="", recorded="", missing_detail="File not found"):
+    target = Path(path) if path else None
+    if target is None or not target.is_file():
+        return _sha_record(key, name, category, target, "missing", "", expected or recorded, missing_detail)
+    actual = file_sha256(target)
+    if expected:
+        ok = actual == expected
+        status = "verified" if ok else "mismatch"
+        detail = "Matches expected SHA-256" if ok else f"Expected {expected[:12]}…"
+        return _sha_record(key, name, category, target, status, actual, expected, detail)
+    if recorded:
+        ok = actual == recorded
+        status = "verified" if ok else "modified"
+        detail = "Matches build-time SHA-256" if ok else "Changed since build completed"
+        return _sha_record(key, name, category, target, status, actual, recorded, detail)
+    return _sha_record(key, name, category, target, "unpinned", actual, "", "No expected SHA-256 pinned yet")
+
+
+def _check_presentmon_shas(project, root, manifest, expected_map):
+    records = []
+    kit_pm = root / "tools" / "PresentMon.exe"
+    official_pm = manifest.get("presentmon", "")
+    records.append(_check_file_sha(
+        "presentmon", "PresentMon.exe (kit)", "Tool", kit_pm,
+        expected=expected_map.get("presentmon") or official_pm,
+        missing_detail="Not downloaded yet",
+    ))
+    custom_pm = (project.get("presentmon") or "").strip()
+    if custom_pm:
+        custom_path = Path(custom_pm)
+        try:
+            same = custom_path.resolve() == kit_pm.resolve()
+        except OSError:
+            same = False
+        if not same:
+            records.append(_check_file_sha(
+                "presentmon_custom", f"PresentMon ({custom_path.name})", "Tool", custom_path,
+                expected=expected_map.get("presentmon_custom") or official_pm,
+            ))
+    return records
+
+
+def _check_runtime_shas(work, manifest, has_installed):
+    records = []
+    if not work:
+        return records
+    runtimes_dir = work / "runtimes"
+    if runtimes_dir.is_dir() or has_installed:
+        for rel, sha in manifest.get("runtime_files", {}).items():
+            records.append(_check_file_sha(
+                f"runtime:{rel}", rel, "Runtime DLL", runtimes_dir / rel,
+                expected=sha, missing_detail="Not downloaded yet",
+            ))
+    downloads_dir = work / "downloads"
+    for fname, sha in manifest.get("archives", {}).items():
+        archive_path = downloads_dir / fname
+        if archive_path.is_file():
+            records.append(_check_file_sha(
+                f"archive:{fname}", fname, "Archive", archive_path, expected=sha,
+            ))
+    return records
+
+
+def _check_git_commit_sha(work, slug, row, info):
+    src_dir = work / f"{slug}-src"
+    git = shutil.which("git")
+    if not (src_dir / ".git").exists() or not git:
+        return None
+    expected_commit = str(info.get("commit") or "").strip().lower()
+    pinned_ref = row[3].strip().lower() if len(row) > 3 else ""
+    if re.fullmatch(r"[0-9a-f]{40,64}", pinned_ref):
+        expected_commit = pinned_ref
+    try:
+        res = subprocess.run([git, "-C", str(src_dir), "rev-parse", "HEAD"], timeout=8, check=False,
+                             capture_output=True, text=True, creationflags=HIDDEN)
+    except (OSError, subprocess.SubprocessError) as error:
+        return _sha_record(f"build_commit:{slug}", f"{row[1]} (git HEAD)", "Build commit", src_dir,
+                           "mismatch", "", expected_commit, f"Git check failed: {error}")
+    actual_commit = res.stdout.strip().lower() if res.returncode == 0 else ""
+    if res.returncode != 0 or not re.fullmatch(r"[0-9a-f]{40,64}", actual_commit):
+        return _sha_record(f"build_commit:{slug}", f"{row[1]} (git HEAD)", "Build commit", src_dir,
+                           "mismatch", actual_commit, expected_commit, "Could not read git HEAD commit")
+    if not expected_commit:
+        return _sha_record(f"build_commit:{slug}", f"{row[1]} (git HEAD)", "Build commit", src_dir,
+                           "unpinned", actual_commit, "", "No recorded commit SHA")
+    ok = actual_commit == expected_commit
+    detail = "Matches recorded commit" if ok else f"Expected {expected_commit[:12]}…"
+    return _sha_record(f"build_commit:{slug}", f"{row[1]} (git HEAD)", "Build commit", src_dir,
+                       "verified" if ok else "mismatch", actual_commit, expected_commit, detail)
+
+
+def _check_build_runtime_dlls(work, slug, display, manifest):
+    run_dir = work / f"{slug}-run"
+    d3d12_dir = work / f"{slug}-src" / "target" / "release" / "D3D12"
+    runtime_map = manifest.get("runtime_files", {})
+    if run_dir.is_dir():
+        pairs = list(runtime_map.items())
+        base_dir = run_dir
+    elif d3d12_dir.is_dir():
+        pairs = [(rel, sha) for rel, sha in runtime_map.items() if rel.startswith("D3D12\\")]
+        base_dir = work / f"{slug}-src" / "target" / "release"
+    else:
+        return []
+    if not pairs:
+        return []
+    failures = []
+    for rel, sha in pairs:
+        rec = _check_file_sha(f"build_dll:{slug}:{rel}", f"{display} · {rel}", "Build DLL",
+                              base_dir / rel, expected=sha)
+        if rec["status"] != "verified":
+            failures.append(rec)
+    if failures:
+        return failures
+    return [_sha_record(f"build_dlls:{slug}", f"{display} runtime DLLs ({len(pairs)}/{len(pairs)})",
+                        "Build DLL", base_dir, "verified", "", "", "All copied runtime DLLs match SHA-256")]
+
+
+def _check_build_shas(project, root, work, manifest, expected_map, slugs=None):
+    if not work:
+        return []
+    records = []
+    allowed = set(slugs) if slugs is not None else None
+    for row in catalog(root)[:MAX_SCAN_ITEMS]:
+        slug, display = row[0], row[1]
+        if allowed is not None and slug not in allowed:
+            continue
+        info = installed_build(work, slug)
+        if not info:
+            continue
+        exe_path = build_executable(work, slug, info)
+        records.append(_check_file_sha(
+            f"build:{slug}", f"{display} ({exe_path.name})", "Build", exe_path,
+            expected=expected_map.get(f"build:{slug}", ""),
+            recorded=str(info.get("exeSha256") or "").upper(),
+        ))
+        commit_rec = _check_git_commit_sha(work, slug, row, info)
+        if commit_rec:
+            records.append(commit_rec)
+        records.extend(_check_build_runtime_dlls(work, slug, display, manifest))
+    return records
+
+
+def verify_project_shas(project, slugs=None):
+    if not isinstance(project, dict) or not project.get("root"):
+        raise ValueError("Invalid project configuration.")
+    expected_map = project.get("expected_sha256") or {}
+    records = []
+    if project.get("mode") == "activity":
+        root = Path(project["root"])
+        manifest = activity_sha_manifest(root)
+        raw_work = (project.get("build_dir") or "").strip()
+        work = Path(raw_work) if raw_work and Path(raw_work).is_absolute() else None
+        has_installed = bool(work and any(installed_build(work, row[0]) for row in catalog(root)[:MAX_SCAN_ITEMS]))
+        records.extend(_check_presentmon_shas(project, root, manifest, expected_map))
+        records.extend(_check_runtime_shas(work, manifest, has_installed))
+        records.extend(_check_build_shas(project, root, work, manifest, expected_map, slugs))
+    game_path = (project.get("game") or "").strip()
+    if game_path:
+        exe = Path(game_path)
+        records.append(_check_file_sha("game", f"Game ({exe.name})", "Game", exe,
+                                       expected=expected_map.get("game", "")))
+    assert len(records) <= MAX_SCAN_ITEMS
+    return records
+
+
+def find_defender():
+    program_data = Path(os.environ.get("ProgramData", r"C:\ProgramData"))
+    platform_root = program_data / "Microsoft" / "Windows Defender" / "Platform"
+    if platform_root.is_dir():
+        versions = sorted((p for p in platform_root.iterdir() if p.is_dir()),
+                          key=lambda p: p.name, reverse=True)[:64]
+        for folder in versions:
+            candidate = folder / "MpCmdRun.exe"
+            if candidate.is_file():
+                return candidate
+    fallback = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Windows Defender" / "MpCmdRun.exe"
+    return fallback if fallback.is_file() else None
+
+
+def _classify_defender_result(returncode, combined):
+    if returncode == 0:
+        status, detail = "clean", "No threats found (Windows Defender)"
+    elif returncode == 2:
+        lower = combined.lower()
+        is_threat = (bool(re.search(r"found\s+[1-9]\d*\s+threat", lower))
+                     or "list of threats" in lower
+                     or ("threat" in lower and "no threats" not in lower))
+        if is_threat:
+            status, detail = "threat", "Threat detected by Windows Defender (remediation disabled)"
+        else:
+            lines = [line.strip() for line in combined.splitlines() if line.strip()]
+            status = "error"
+            detail = lines[-1] if lines else "Windows Defender could not complete the scan (exit 2)."
+    else:
+        status = "error"
+        detail = f"Windows Defender exited with code {returncode}."
+    assert status in DEFENDER_STATUSES
+    return status, detail
+
+
+def scan_malware_defender(target, timeout=180):
+    if timeout <= 0:
+        raise ValueError("Defender scan timeout must be positive.")
+    target_path = Path(target)
+    defender = find_defender()
+    if defender is None:
+        result = {"path": str(target_path), "status": "unavailable",
+                  "detail": "Windows Defender (MpCmdRun.exe) was not found.", "output": ""}
+    elif not target_path.exists():
+        result = {"path": str(target_path), "status": "error",
+                  "detail": "Target path does not exist.", "output": ""}
+    else:
+        args = [str(defender), "-Scan", "-ScanType", "3", "-File", str(target_path), "-DisableRemediation"]
+        try:
+            proc = subprocess.run(args, capture_output=True, text=True, timeout=timeout,
+                                  check=False, creationflags=HIDDEN)
+            combined = "\n".join(part for part in (proc.stdout, proc.stderr) if part).strip()
+            status, detail = _classify_defender_result(proc.returncode, combined)
+            result = {"path": str(target_path), "status": status, "detail": detail, "output": combined}
+        except (OSError, subprocess.SubprocessError) as error:
+            result = {"path": str(target_path), "status": "error",
+                      "detail": f"Defender scan failed: {error}", "output": ""}
+    assert result["status"] in DEFENDER_STATUSES
+    return result

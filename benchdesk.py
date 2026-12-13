@@ -12,6 +12,7 @@ import tempfile
 import threading
 import time
 import tkinter as tk
+import webbrowser
 import zipfile
 from datetime import datetime
 from pathlib import Path
@@ -25,6 +26,7 @@ TEXT, MUTED, BLUE = "#edf3f8", "#acbed0", "#83d6f4"
 FIELD, ALT, SELECT = "#111c26", "#192733", "#244153"
 BUTTON, DANGER = "#263847", "#ffc2b9"
 COLORS = (BLUE, "#a9a0ff", "#6fdfb3", "#ffc585", "#fd8fb2")
+MAX_QUEUE_BATCH = 64
 
 
 def blend_color(start, end, amount):
@@ -542,6 +544,8 @@ class Studio(tk.Tk):
         actions.pack(anchor="e", pady=(6, 0))
         self.button(actions, "Save project", self.save_notice).pack(side="left")
         if self.activity:
+            self.button(actions, "Browse activity.wtf/review",
+                        lambda: self.open_add_source_dialog(focus_review=True)).pack(side="left", padx=(8, 0))
             self.button(actions, "Add source to builds", self.add_source).pack(side="left", padx=(8, 0))
 
     def save_notice(self):
@@ -551,12 +555,24 @@ class Studio(tk.Tk):
     def add_source(self):
         self.available()
         self.save()
+        if core.is_activity_review_url(self.project.get("source", "")):
+            self.open_add_source_dialog(focus_review=True)
+            return
         name = core.add_source(self.project)
         for key in ("source", "ref"):
             self.fields[key].set(self.project[key])
         self.find_build = name
         self.status.set(f"Source selected · {name}")
         self.show("Builds")
+
+    def open_add_source_dialog(self, focus_review=False):
+        self.available()
+        self.save()
+        AddSourceDialog(self, focus_review=focus_review)
+
+    def open_integrity_dialog(self):
+        self.save()
+        IntegrityDialog(self)
 
     def tree(self, parent, columns, height=8, select="browse"):
         frame = tk.Frame(parent, bg=PANEL)
@@ -590,6 +606,7 @@ class Studio(tk.Tk):
             self.button(actions, "Build project", lambda: self.custom_job("build"), True).pack(side="left")
             self.button(actions, "Open build folder", self.open_build_folder).pack(side="left", padx=7)
             self.button(actions, "Open job log", self.open_log).pack(side="left")
+            self.button(actions, "Verify SHA", self.open_integrity_dialog).pack(side="left", padx=7)
             return
 
         toolbar = tk.Frame(self.body, bg=BG)
@@ -597,9 +614,10 @@ class Studio(tk.Tk):
         self.build_filter = tk.StringVar(value=self.find_build)
         self.find_build = ""
         self.label(toolbar, "Find a build", 10, MUTED, True).pack(side="left", padx=(0, 9))
-        ttk.Entry(toolbar, textvariable=self.build_filter, width=28).pack(side="left")
+        ttk.Entry(toolbar, textvariable=self.build_filter, width=22).pack(side="left")
         self.button(toolbar, "Check updates", lambda: self.scan_updates(force=True)).pack(side="right")
-        self.button(toolbar, "Open build folder", self.open_build_folder).pack(side="right", padx=7)
+        self.button(toolbar, "Verify SHA", self.open_integrity_dialog).pack(side="right", padx=7)
+        self.button(toolbar, "+ Add source", self.open_add_source_dialog, True).pack(side="right")
 
         box = self.card(self.body)
         box.pack(fill="both", expand=True)
@@ -630,6 +648,9 @@ class Studio(tk.Tk):
         footer = tk.Frame(self.body, bg=BG)
         footer.pack(fill="x", pady=(10, 0))
         self.button(footer, "Open job log", self.open_log).pack(side="right")
+        self.button(footer, "Open build folder", self.open_build_folder).pack(side="right", padx=7)
+        self.button(footer, "activity.wtf/review ↗",
+                    lambda: webbrowser.open(core.ACTIVITY_REVIEW_URL)).pack(side="right")
         self.build_status = self.label(footer, "", 10, MUTED)
         self.build_status.pack(side="left", fill="x", expand=True)
         self.render_build_rows()
@@ -935,6 +956,21 @@ class Studio(tk.Tk):
         if self.job:
             raise ValueError("Wait for the current build or benchmark to finish.")
 
+    def confirm_run_integrity(self, slugs=None):
+        checks = core.verify_project_shas(self.project, slugs=slugs)
+        issues = [c for c in checks if c["status"] in ("mismatch", "modified")]
+        if not issues:
+            return True
+        preview = "\n".join(f"• {c['name']}: {c['detail']}" for c in issues[:8])
+        if len(issues) > 8:
+            preview += f"\n…and {len(issues) - 8} more."
+        return messagebox.askyesno(
+            "SHA-256 mismatch detected",
+            f"The following files failed SHA-256 verification:\n\n{preview}\n\n"
+            "Continue running the benchmark anyway?",
+            parent=self,
+        )
+
     def run(self, fresh):
         self.available()
         self.save()
@@ -943,12 +979,17 @@ class Studio(tk.Tk):
                     "Start fresh run", "Archive the current results and start a new run?", parent=self):
                 return
             root, code, only = core.prepare_activity_run(self.project, fresh)
+            slugs = [only] if only else core.queue(root)
+            if not self.confirm_run_integrity(slugs):
+                return
             destination = core.check_zip_output(self.project)
             self.job = (core.start_activity(root, code, only, self.elevate.get(), fresh), "Benchmark", root)
             self.activity_zip_project = dict(self.project) if destination else None
             self.status.set("Benchmark starting")
             self.sync_motion()
         else:
+            if not self.confirm_run_integrity():
+                return
             self.custom_job("run")
 
     def stop(self):
@@ -1257,6 +1298,435 @@ class Studio(tk.Tk):
                              "P99 frame time (ms)", "Peak process RAM (MiB)", "Status"))
             writer.writerows([spreadsheet_safe(record[key]) for key in keys] for record in records)
         self.status.set("Results exported")
+
+
+class AddSourceDialog(tk.Toplevel):
+    """Modal dialog for adding a Git/release source or importing from activity.wtf/review."""
+
+    def __init__(self, studio, focus_review=False):
+        assert studio is not None
+        super().__init__(studio, bg=BG, padx=20, pady=16)
+        self.studio = studio
+        self.title("Add source")
+        self.geometry("760x600")
+        self.minsize(640, 500)
+        self.transient(studio)
+        self.grab_set()
+        self.queue = queue.Queue()
+        self.repos = []
+        self.fetching = False
+        self.build_manual_card(focus_review)
+        self.build_review_card(focus_review)
+        self.refresh_review()
+
+    def build_manual_card(self, focus_review):
+        card = self.studio.card(self, "Add source to builds")
+        card.pack(fill="x", pady=(0, 12))
+        initial_url = "" if focus_review else (self.studio.project.get("source") or "")
+        if core.is_activity_review_url(initial_url):
+            initial_url = ""
+        self.url_var = tk.StringVar(value=initial_url)
+        self.ref_var = tk.StringVar(value="" if focus_review else (self.studio.project.get("ref") or ""))
+        self.sha_var = tk.StringVar()
+        self._entry_row(card, "Git or release URL", self.url_var)
+        self._entry_row(card, "Tag or commit (optional)", self.ref_var)
+        self._entry_row(card, "Expected SHA-256 (optional)", self.sha_var)
+        footer = tk.Frame(card, bg=PANEL)
+        footer.pack(fill="x", pady=(6, 0))
+        self.studio.label(footer, "Paste a Git HTTPS URL, release link, or pick a repo under review below.",
+                          9, MUTED).pack(side="left")
+        self.studio.button(footer, "Add source", self.add_manual, True).pack(side="right")
+
+    def _entry_row(self, parent, caption, var):
+        row = tk.Frame(parent, bg=PANEL)
+        row.pack(fill="x", pady=3)
+        label = self.studio.label(row, caption, color=MUTED)
+        label.configure(width=25)
+        label.pack(side="left", padx=(0, 8))
+        ttk.Entry(row, textvariable=var).pack(fill="x")
+
+    def build_review_card(self, focus_review):
+        card = self.studio.card(self, "Under review · activity.wtf/review")
+        card.pack(fill="both", expand=True)
+        bar = tk.Frame(card, bg=PANEL)
+        bar.pack(fill="x", pady=(0, 8))
+        self.filter_var = tk.StringVar()
+        self.studio.label(bar, "Filter", 10, MUTED, True).pack(side="left", padx=(0, 8))
+        filter_entry = ttk.Entry(bar, textvariable=self.filter_var, width=26)
+        filter_entry.pack(side="left")
+        self.studio.button(bar, "Open activity.wtf/review ↗",
+                           lambda: webbrowser.open(core.ACTIVITY_REVIEW_URL)).pack(side="right")
+        self.studio.button(bar, "Refresh", self.refresh_review).pack(side="right", padx=7)
+        self.review_status = self.studio.label(card, "Loading repos from activity.wtf/review…", 9, MUTED)
+        self.review_status.pack(anchor="w", pady=(0, 6))
+        self.review_tree = self.studio.tree(
+            card, [("#", 48), ("Repository", 260), ("Opened", 145), ("Status", 115)],
+            height=9, select="extended",
+        )
+        self.review_tree.bind("<Double-1>", lambda _: self.studio.safely(self.add_selected))
+        self.filter_var.trace_add("write", lambda *_: self.render_review())
+        actions = tk.Frame(card, bg=PANEL)
+        actions.pack(fill="x", pady=(8, 0))
+        self.studio.button(actions, "Add selected to builds", self.add_selected, True).pack(side="left")
+        self.studio.button(actions, "Open on GitHub ↗", self.open_selected_github).pack(side="left", padx=7)
+        self.studio.button(actions, "Close", self.destroy).pack(side="right")
+        if focus_review:
+            filter_entry.focus_set()
+
+    def add_manual(self):
+        url = self.url_var.get().strip()
+        if core.is_activity_review_url(url):
+            self.url_var.set("")
+            self.refresh_review()
+            return
+        slug = core.add_catalog_source(
+            self.studio.project, url, self.ref_var.get(), expected_sha=self.sha_var.get(),
+        )
+        self._finish_add(slug)
+
+    def _finish_add(self, slug):
+        self.studio.save()
+        self.studio.find_build = slug
+        self.studio.status.set(f"Source added · {slug}")
+        self.destroy()
+        self.studio.show("Builds")
+
+    def refresh_review(self):
+        if self.fetching:
+            return
+        self.fetching = True
+        self.review_status.configure(text="Loading repos from activity.wtf/review…", fg=MUTED)
+
+        def worker():
+            try:
+                self.queue.put((True, core.fetch_activity_review()))
+            except Exception as error:
+                self.queue.put((False, str(error)))
+
+        threading.Thread(target=worker, daemon=True).start()
+        self.after(100, self.poll_review)
+
+    def poll_review(self):
+        if not self.winfo_exists():
+            return
+        done = False
+        for _ in range(MAX_QUEUE_BATCH):
+            try:
+                ok, payload = self.queue.get_nowait()
+            except queue.Empty:
+                break
+            self.fetching = False
+            done = True
+            if ok:
+                self.repos = payload.get("repos", [])
+                synced = (payload.get("synced_at") or "").replace("T", " ").replace("Z", " UTC")
+                note = f"{len(self.repos)} repos in review"
+                self.review_status.configure(text=f"{note} · synced {synced}" if synced else note, fg=MUTED)
+                self.render_review()
+            else:
+                self.review_status.configure(text=payload, fg=DANGER)
+        if not done and self.fetching:
+            self.after(100, self.poll_review)
+
+    def _catalog_urls(self):
+        urls = set()
+        for row in core.catalog(self.studio.kit):
+            urls.add(row[2].rstrip("/").removesuffix(".git").casefold())
+        return urls
+
+    def render_review(self):
+        existing = self.review_tree.get_children()
+        if existing:
+            self.review_tree.delete(*existing)
+        query = self.filter_var.get().casefold().strip()
+        urls = self._catalog_urls()
+        row_idx = 0
+        for item in self.repos[:core.MAX_REVIEW_REPOS]:
+            if query and query not in item["name"].casefold():
+                continue
+            status = "In catalog" if item["url"].casefold() in urls else "Available"
+            pos = "" if item.get("position") is None else str(item["position"])
+            opened = item.get("opened_at", "")[:16].replace("T", " ")
+            tag = "odd" if row_idx % 2 else "even"
+            self.review_tree.insert("", "end", iid=item["url"],
+                                    values=(pos, item["name"], opened, status), tags=(tag,))
+            row_idx += 1
+
+    def add_selected(self):
+        selection = self.review_tree.selection()
+        if not selection:
+            raise ValueError("Select at least one repository from the review list.")
+        by_url = {item["url"]: item for item in self.repos}
+        last_slug = ""
+        for url in selection[:core.MAX_REVIEW_REPOS]:
+            item = by_url.get(url)
+            if item:
+                last_slug = core.add_catalog_source(
+                    self.studio.project, item["url"], display_name=item["repo"],
+                )
+        if last_slug:
+            self._finish_add(last_slug)
+
+    def open_selected_github(self):
+        selection = self.review_tree.selection()
+        if not selection:
+            raise ValueError("Select a repository to open on GitHub.")
+        webbrowser.open(selection[0])
+
+
+class IntegrityDialog(tk.Toplevel):
+    """Modal dialog for SHA-256 verification, hash pinning, VirusTotal lookup, and Defender scans."""
+
+    def __init__(self, studio):
+        assert studio is not None
+        super().__init__(studio, bg=BG, padx=20, pady=16)
+        self.studio = studio
+        self.title("SHA-256 & Malware Scan")
+        self.geometry("900x620")
+        self.minsize(740, 520)
+        self.transient(studio)
+        self.grab_set()
+        self.queue = queue.Queue()
+        self.records = []
+        self.defender_results = {}
+        self.scanning_sha = False
+        self.scanning_defender = False
+        self.meter_started = time.monotonic()
+        self.build_ui()
+        self.start_sha_scan()
+
+    def build_ui(self):
+        top = tk.Frame(self, bg=BG)
+        top.pack(fill="x", pady=(0, 8))
+        self.studio.label(top, "SHA-256 & Malware Scan", 17, TEXT, True).pack(side="left")
+        self.summary_label = self.studio.label(top, "Scanning SHA-256 hashes…", 10, MUTED)
+        self.summary_label.pack(side="right")
+        self.meter = self.studio.make_meter(self)
+        self.meter.pack(fill="x", pady=(0, 8))
+        box = self.studio.card(self)
+        box.pack(fill="both", expand=True)
+        self.result_tree = self.studio.tree(
+            box, [("Item", 220), ("Category", 95), ("SHA Status", 100),
+                  ("SHA-256", 165), ("Defender", 110), ("Details", 175)],
+            height=13, select="browse",
+        )
+        self.result_tree.tag_configure("ok", foreground="#83dbc5")
+        self.result_tree.tag_configure("bad", foreground=DANGER)
+        self.result_tree.tag_configure("warn", foreground="#e6ba87")
+        self.result_tree.tag_configure("muted", foreground=MUTED)
+        self.result_tree.bind("<<TreeviewSelect>>", lambda _: self.update_inspector())
+        self.build_inspector(box)
+        self.build_actions()
+
+    def build_inspector(self, parent):
+        info = tk.Frame(parent, bg=PANEL, pady=8)
+        info.pack(fill="x")
+        self.path_var = tk.StringVar()
+        self.actual_var = tk.StringVar()
+        self.expected_var = tk.StringVar()
+        for caption, var in (("Path", self.path_var), ("Actual SHA-256", self.actual_var),
+                             ("Expected SHA-256", self.expected_var)):
+            row = tk.Frame(info, bg=PANEL)
+            row.pack(fill="x", pady=2)
+            lbl = self.studio.label(row, caption, 9, MUTED)
+            lbl.configure(width=16)
+            lbl.pack(side="left", padx=(0, 6))
+            ttk.Entry(row, textvariable=var, state="readonly").pack(fill="x")
+
+    def build_actions(self):
+        bar = tk.Frame(self, bg=BG)
+        bar.pack(fill="x", pady=(10, 0))
+        self.rescan_btn = self.studio.button(bar, "Rescan SHA", self.start_sha_scan, True)
+        self.rescan_btn.pack(side="left")
+        self.studio.button(bar, "Pin selected SHA", self.pin_selected).pack(side="left", padx=6)
+        self.studio.button(bar, "Set expected SHA…", self.set_expected).pack(side="left")
+        self.studio.button(bar, "Copy SHA-256", self.copy_sha).pack(side="left", padx=6)
+        self.studio.button(bar, "VirusTotal ↗", self.open_virustotal).pack(side="left")
+        self.defender_btn = self.studio.button(bar, "Malware scan (Defender)", self.start_defender_scan)
+        self.defender_btn.pack(side="right")
+
+    def start_sha_scan(self):
+        if self.scanning_sha or self.scanning_defender:
+            return
+        self.scanning_sha = True
+        self.rescan_btn.configure(state="disabled")
+        self.defender_btn.configure(state="disabled")
+        self.summary_label.configure(text="Scanning SHA-256 hashes…", fg=MUTED)
+        project = dict(self.studio.project)
+
+        def worker():
+            try:
+                self.queue.put(("sha", True, core.verify_project_shas(project)))
+            except Exception as error:
+                self.queue.put(("sha", False, str(error)))
+
+        threading.Thread(target=worker, daemon=True).start()
+        self.after(60, self.poll_worker)
+
+    def start_defender_scan(self):
+        if self.scanning_sha or self.scanning_defender:
+            return
+        targets = []
+        seen = set()
+        for rec in self.records[:core.MAX_SCAN_ITEMS]:
+            path = rec.get("path", "")
+            if path and path not in seen and Path(path).is_file():
+                seen.add(path)
+                targets.append(path)
+            if len(targets) >= core.MAX_DEFENDER_TARGETS:
+                break
+        if not targets:
+            raise ValueError("No existing files found to scan with Windows Defender.")
+        self.scanning_defender = True
+        self.rescan_btn.configure(state="disabled")
+        self.defender_btn.configure(state="disabled")
+        self.summary_label.configure(text=f"Running Defender scan (0/{len(targets)})…", fg=BLUE)
+
+        def worker():
+            total = len(targets)
+            for idx, path in enumerate(targets, start=1):
+                res = core.scan_malware_defender(Path(path))
+                self.queue.put(("defender_item", idx, total, res))
+            self.queue.put(("defender_done", total, None, None))
+
+        threading.Thread(target=worker, daemon=True).start()
+        self.after(60, self.poll_worker)
+
+    def poll_worker(self):
+        if not self.winfo_exists():
+            return
+        if self.scanning_sha or self.scanning_defender:
+            slide_meter(self.meter, time.monotonic() - self.meter_started)
+        for _ in range(MAX_QUEUE_BATCH):
+            try:
+                msg = self.queue.get_nowait()
+            except queue.Empty:
+                break
+            self._handle_message(msg)
+        if self.scanning_sha or self.scanning_defender:
+            self.after(60, self.poll_worker)
+
+    def _handle_message(self, msg):
+        kind = msg[0]
+        if kind == "sha":
+            _, ok, payload = msg
+            self.scanning_sha = False
+            self.rescan_btn.configure(state="normal")
+            self.defender_btn.configure(state="normal")
+            if ok:
+                self.records = payload
+                self.render_rows()
+            else:
+                self.summary_label.configure(text=payload, fg=DANGER)
+        elif kind == "defender_item":
+            _, idx, total, res = msg
+            self.defender_results[res["path"]] = res
+            self.summary_label.configure(text=f"Running Defender scan ({idx}/{total})…", fg=BLUE)
+            self.render_rows()
+        elif kind == "defender_done":
+            self.scanning_defender = False
+            self.rescan_btn.configure(state="normal")
+            self.defender_btn.configure(state="normal")
+            self.render_rows()
+
+    def render_rows(self):
+        selected = self.result_tree.selection()
+        existing = self.result_tree.get_children()
+        if existing:
+            self.result_tree.delete(*existing)
+        labels = {"verified": "Verified", "mismatch": "Mismatch", "modified": "Modified",
+                  "unpinned": "Unpinned", "missing": "Missing"}
+        tags = {"verified": "ok", "mismatch": "bad", "modified": "bad", "unpinned": "warn", "missing": "muted"}
+        for idx, rec in enumerate(self.records[:core.MAX_SCAN_ITEMS]):
+            dres = self.defender_results.get(rec.get("path", ""))
+            d_label = dres["status"].capitalize() if dres else "—"
+            tag = "bad" if dres and dres["status"] == "threat" else tags[rec["status"]]
+            sha_short = rec["actual"][:16] + "…" if rec["actual"] else "—"
+            self.result_tree.insert(
+                "", "end", iid=str(idx),
+                values=(rec["name"], rec["category"], labels[rec["status"]], sha_short, d_label, rec["detail"]),
+                tags=(tag,),
+            )
+        if selected and selected[0] in self.result_tree.get_children():
+            self.result_tree.selection_set(selected[0])
+        self._update_summary()
+        self.update_inspector()
+
+    def _update_summary(self):
+        counts = {s: 0 for s in core.SHA_STATUSES}
+        for rec in self.records[:core.MAX_SCAN_ITEMS]:
+            counts[rec["status"]] += 1
+        bad = counts["mismatch"] + counts["modified"]
+        threats = sum(1 for r in self.defender_results.values() if r["status"] == "threat")
+        parts = [f"{counts['verified']} verified", f"{bad} mismatch", f"{counts['unpinned']} unpinned",
+                 f"{counts['missing']} missing"]
+        if self.defender_results:
+            parts.append(f"{threats} threats" if threats else "Defender clean")
+        color = DANGER if (bad or threats) else "#83dbc5" if counts["verified"] else MUTED
+        self.summary_label.configure(text=" · ".join(parts), fg=color)
+
+    def _selected_record(self):
+        sel = self.result_tree.selection()
+        if not sel:
+            raise ValueError("Select an item first.")
+        idx = int(sel[0])
+        if idx < 0 or idx >= len(self.records):
+            raise ValueError("Selected item is out of range.")
+        return self.records[idx]
+
+    def update_inspector(self):
+        sel = self.result_tree.selection()
+        if not sel:
+            for var in (self.path_var, self.actual_var, self.expected_var):
+                var.set("")
+            return
+        idx = int(sel[0])
+        if 0 <= idx < len(self.records):
+            rec = self.records[idx]
+            self.path_var.set(rec.get("path", ""))
+            self.actual_var.set(rec.get("actual", ""))
+            self.expected_var.set(rec.get("expected", ""))
+
+    def pin_selected(self):
+        rec = self._selected_record()
+        actual = core.normalize_sha256(rec.get("actual", ""))
+        if not actual:
+            raise ValueError("Selected item has no computed SHA-256 to pin.")
+        self.studio.project.setdefault("expected_sha256", {})[rec["key"]] = actual
+        self.studio.save()
+        self.start_sha_scan()
+
+    def set_expected(self):
+        rec = self._selected_record()
+        entered = simpledialog.askstring(
+            "Set expected SHA-256",
+            f"Enter expected 64-character SHA-256 for {rec['name']} (leave blank to clear):",
+            initialvalue=rec.get("expected", ""),
+            parent=self,
+        )
+        if entered is None:
+            return
+        normalized = core.normalize_sha256(entered)
+        pins = self.studio.project.setdefault("expected_sha256", {})
+        if normalized:
+            pins[rec["key"]] = normalized
+        else:
+            pins.pop(rec["key"], None)
+        self.studio.save()
+        self.start_sha_scan()
+
+    def copy_sha(self):
+        rec = self._selected_record()
+        actual = rec.get("actual", "")
+        if not actual:
+            raise ValueError("Selected item has no computed SHA-256.")
+        self.clipboard_clear()
+        self.clipboard_append(actual)
+        self.summary_label.configure(text=f"Copied SHA-256 for {rec['name']}", fg=BLUE)
+
+    def open_virustotal(self):
+        rec = self._selected_record()
+        webbrowser.open(core.virustotal_hash_url(rec.get("actual", "")))
 
 
 def collect(runner, config, log_path):
