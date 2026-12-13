@@ -206,6 +206,19 @@ def queue(root):
             if row.strip() and not row.lstrip().startswith("#") and len(row.split("|")) >= 6]
 
 
+def batch_catalog_rows(root, slugs):
+    """Catalog rows for the given slugs, in slug order, de-duplicated and batch-bounded."""
+    wanted = []
+    for slug in (slugs or [])[:MAX_BATCH_BUILDS]:
+        text = str(slug or "").strip()
+        if text and text not in wanted:
+            wanted.append(text)
+    by_slug = {row[0]: row for row in catalog(root)[:MAX_REVIEW_REPOS]}
+    rows = [by_slug[slug] for slug in wanted if slug in by_slug]
+    assert len(rows) <= MAX_BATCH_BUILDS
+    return rows
+
+
 def validate_paths(project, game_required=True, check_game=True):
     work = Path(project["build_dir"])
     if not work.is_absolute():
@@ -493,19 +506,26 @@ def _parse_review_repo(item, vendor_map):
 
 
 def validate_review_api_url(api_url):
-    """Return a review API URL stripped, or raise ValueError if it is not a usable HTTPS URL."""
+    """Return a review API URL stripped, or raise ValueError if it is not a usable HTTPS URL.
+
+    A pasted activity.wtf/review page link is normalised to its JSON API URL;
+    no API is assumed when the user has not entered one.
+    """
     text = (api_url or "").strip()
+    if is_activity_review_url(text):
+        return ACTIVITY_REVIEW_API
     parsed = urlsplit(text)
     if parsed.scheme != "https" or not parsed.hostname or parsed.username:
         raise ValueError("Enter an HTTPS review API URL.")
     return text
 
 
-def fetch_activity_review(timeout=10, api_url=ACTIVITY_REVIEW_API):
-    """Load a review list from any HTTPS JSON API: {"repos": [...]} or a bare array.
+def fetch_activity_review(timeout=10, api_url=None):
+    """Load a review list from an HTTPS JSON API the caller opted into: {"repos": [...]} or a bare array.
 
     Entries may be {"owner", "repo"}, {"url"} / {"repoUrl"}, or "owner/repo" strings.
-    The activity.wtf list is only one possible API; callers pass the URL they opted into.
+    There is no default API: api_url is required, so nothing is fetched until the
+    user enters a link (the activity.wtf list is only one possible API).
     """
     if timeout <= 0:
         raise ValueError("Timeout must be positive.")

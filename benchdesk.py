@@ -652,7 +652,8 @@ class Studio(tk.Tk):
     def add_source(self):
         self.available()
         self.save()
-        if core.is_activity_review_url(self.project.get("source", "")):
+        source_text = (self.project.get("source", "") or "").strip()
+        if core.is_activity_review_url(source_text) or source_text.rstrip("/") == core.ACTIVITY_REVIEW_API:
             self.open_add_source_dialog(focus_review=True, review_api=core.ACTIVITY_REVIEW_API)
             return
         name = core.add_source(self.project)
@@ -1046,6 +1047,23 @@ class Studio(tk.Tk):
                 parent=self):
             return
         self._start_batch_build(targets)
+
+    def queue_added_builds(self, slugs):
+        """Offer to download, compile, and queue builds just added from a review list API."""
+        if not slugs:
+            return
+        self.available()
+        self.save()
+        core.validate_paths(self.project, game_required=False, check_game=False)
+        targets = core.batch_catalog_rows(self.kit, slugs)
+        if not targets:
+            return
+        if messagebox.askyesno(
+                "Download & queue builds",
+                f"Download, compile, and queue {len(targets)} build(s) added from the review list?\n"
+                "Any build that fails to compile will be skipped.",
+                parent=self):
+            self._start_batch_build(targets)
 
     def _start_batch_build(self, targets):
         assert targets
@@ -1756,8 +1774,12 @@ class AddSourceDialog(tk.Toplevel):
         self.review_api_var = tk.StringVar(value=review_api or studio.state.get("review_api", ""))
         self.build_manual_card(focus_review)
         self.build_review_card(focus_review)
-        if self.review_api_var.get().strip():
+        if review_api:
+            # The caller handed us a link the user explicitly pasted; load that list now.
             self.refresh_review()
+        elif self.review_api_var.get().strip():
+            self.review_status.configure(
+                text="Saved review API URL — click Load to fetch the list.", fg=MUTED)
         else:
             self.review_status.configure(
                 text="Optional: enter a review list API URL above and click Load.", fg=MUTED)
@@ -1816,8 +1838,6 @@ class AddSourceDialog(tk.Toplevel):
         self.studio.label(source_row, "Review API URL", 10, MUTED, True).pack(side="left", padx=(0, 6))
         ttk.Entry(source_row, textvariable=self.review_api_var).pack(side="left", fill="x", expand=True)
         self.studio.button(source_row, "Load", self.refresh_review).pack(side="left", padx=(6, 0))
-        self.studio.button(source_row, "Use activity.wtf",
-                           self.use_activity_review_api).pack(side="left", padx=(6, 0))
         self._build_review_toolbar(card, focus_review)
         self.review_status = self.studio.label(card, "", 9, MUTED)
         self.review_status.pack(anchor="w", pady=(0, 6))
@@ -1836,7 +1856,7 @@ class AddSourceDialog(tk.Toplevel):
 
     def add_manual(self):
         url = self.url_var.get().strip()
-        if core.is_activity_review_url(url):
+        if core.is_activity_review_url(url) or url.rstrip("/") == core.ACTIVITY_REVIEW_API:
             self.url_var.set("")
             self.review_api_var.set(core.ACTIVITY_REVIEW_API)
             self.refresh_review()
@@ -1846,16 +1866,14 @@ class AddSourceDialog(tk.Toplevel):
         )
         self._finish_add(slug)
 
-    def _finish_add(self, slug, status_text=None):
+    def _finish_add(self, slug, status_text=None, queue_slugs=None):
         self.studio.save()
         self.studio.find_build = slug
         self.studio.status.set(status_text or f"Source added · {slug}")
         self.destroy()
         self.studio.show("Builds")
-
-    def use_activity_review_api(self):
-        self.review_api_var.set(core.ACTIVITY_REVIEW_API)
-        self.refresh_review()
+        if queue_slugs:
+            self.studio.queue_added_builds(queue_slugs)
 
     def refresh_review(self):
         if self.fetching:
@@ -1973,30 +1991,35 @@ class AddSourceDialog(tk.Toplevel):
             raise ValueError("Select at least one repository from the review list.")
         by_url = {item["url"]: item for item in self.repos}
         last_slug = ""
+        added_slugs = []
         for url in selection[:core.MAX_REVIEW_REPOS]:
             item = by_url.get(url)
             if item:
                 last_slug = core.add_catalog_source(
                     self.studio.project, item["url"], display_name=item["repo"], gpu=item.get("gpu", "?"),
                 )
+                if last_slug not in added_slugs:
+                    added_slugs.append(last_slug)
         if last_slug:
-            self._finish_add(last_slug)
+            self._finish_add(last_slug, queue_slugs=added_slugs)
 
     def add_all_visible(self):
         visible_urls = self.review_tree.get_children()
         if not visible_urls:
             raise ValueError("No visible repositories match the current filter.")
         by_url = {item["url"]: item for item in self.repos}
-        added = 0
+        added_slugs = []
         for url in visible_urls[:core.MAX_REVIEW_REPOS]:
             item = by_url.get(url)
             if item and item.get("gpu") != "Unavailable":
-                core.add_catalog_source(
+                slug = core.add_catalog_source(
                     self.studio.project, item["url"], display_name=item["repo"], gpu=item.get("gpu", "?"),
                 )
-                added += 1
+                if slug not in added_slugs:
+                    added_slugs.append(slug)
         self.studio.gpu_choice = self.gpu_var.get()
-        self._finish_add("", status_text=f"Added {added} review source(s)")
+        self._finish_add("", status_text=f"Added {len(added_slugs)} review source(s)",
+                         queue_slugs=added_slugs)
 
     def open_selected_github(self):
         selection = self.review_tree.selection()

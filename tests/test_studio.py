@@ -68,7 +68,7 @@ class StudioTests(unittest.TestCase):
             return FakeResponse(builds_raw if "api/builds" in url else raw)
 
         with mock.patch("urllib.request.urlopen", side_effect=fake_open):
-            result = core.fetch_activity_review()
+            result = core.fetch_activity_review(api_url=core.ACTIVITY_REVIEW_API)
         self.assertEqual(result["synced_at"], "2026-12-13T01:44:15Z")
         self.assertEqual(len(result["repos"]), 1)
         self.assertEqual(result["repos"][0]["name"], "good-owner/good.repo_1")
@@ -79,7 +79,7 @@ class StudioTests(unittest.TestCase):
         oversized = b"x" * (core.MAX_REVIEW_BYTES + 10)
         with mock.patch("urllib.request.urlopen", return_value=FakeResponse(oversized)):
             with self.assertRaisesRegex(RuntimeError, "size limit"):
-                core.fetch_activity_review()
+                core.fetch_activity_review(api_url=core.ACTIVITY_REVIEW_API)
 
     def test_activity_sha_manifest_from_bundled_zip(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -273,6 +273,20 @@ class StudioTests(unittest.TestCase):
             core.fetch_activity_review(api_url="http://example.org/list.json")
         with self.assertRaises(ValueError):
             core.validate_review_api_url("")
+        # No API is used by default: omitting the URL must not fetch anything.
+        with mock.patch("urllib.request.urlopen") as opener:
+            with self.assertRaises(ValueError):
+                core.fetch_activity_review()
+            opener.assert_not_called()
+        # Pasting the activity.wtf page link (explicitly) normalises to its API URL.
+        self.assertEqual(core.validate_review_api_url("https://activity.wtf/review"),
+                         core.ACTIVITY_REVIEW_API)
+        self.assertEqual(core.validate_review_api_url("activity.wtf/review"),
+                         core.ACTIVITY_REVIEW_API)
+        seen.clear()
+        with mock.patch("urllib.request.urlopen", side_effect=fake_open):
+            core.fetch_activity_review(api_url="https://activity.wtf/review")
+        self.assertEqual(seen[0], core.ACTIVITY_REVIEW_API)
 
         missing = urllib.error.HTTPError("u", 404, "nf", None, None)
         with mock.patch("urllib.request.urlopen", side_effect=missing):
@@ -303,6 +317,22 @@ class StudioTests(unittest.TestCase):
             (src / "README.md").write_text("Runs on AMD Radeon and NVIDIA RTX", encoding="utf-8")
             self.assertEqual(core.detect_local_source_gpu(work, slug), "NVIDIA, AMD")
 
+    def test_batch_catalog_rows_for_added_review_sources(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            project = import_bundled_kit(Path(tmp))
+            root = Path(project["root"])
+            first = core.add_catalog_source(
+                project, "https://github.com/test-org/one-port", display_name="One Port", gpu="AMD",
+            )
+            second = core.add_catalog_source(
+                project, "https://github.com/test-org/two-port", display_name="Two Port", gpu="NVIDIA",
+            )
+            rows = core.batch_catalog_rows(root, [second, first, second, "missing-slug", ""])
+            self.assertEqual([row[0] for row in rows], [second, first])
+            self.assertEqual(rows[0][4], "NVIDIA")
+            self.assertEqual(core.batch_catalog_rows(root, []), [])
+            self.assertEqual(core.batch_catalog_rows(root, None), [])
+
     def test_p10_static_compliance_on_new_functions(self):
         core_targets = {
             "is_activity_review_url", "fetch_activity_review", "normalize_sha256",
@@ -314,7 +344,8 @@ class StudioTests(unittest.TestCase):
             "find_defender", "_classify_defender_result", "scan_malware_defender",
             "detect_gpu_vendors", "infer_gpu_support", "gpu_matches_filter",
             "fetch_activity_builds_vendors", "probe_github_readme_gpu", "_parse_review_repo",
-            "update_catalog_gpu", "detect_local_source_gpu",
+            "update_catalog_gpu", "detect_local_source_gpu", "validate_review_api_url",
+            "batch_catalog_rows",
         }
         core_tree = ast.parse(core.read_text(ROOT / "bench_core.py"))
         checked = set()
@@ -332,7 +363,7 @@ class StudioTests(unittest.TestCase):
         studio_targets = {
             "confirm_run_integrity", "detected_gpu_vendor", "gpu_filter_options",
             "parse_gpu_filter", "visible_build_records", "queue_visible_builds",
-            "_start_batch_build", "_run_batch_build",
+            "queue_added_builds", "_start_batch_build", "_run_batch_build",
         }
         desk_tree = ast.parse(core.read_text(ROOT / "benchdesk.py"))
         desk_checked = set()
