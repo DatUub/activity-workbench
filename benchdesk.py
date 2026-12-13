@@ -1,0 +1,1120 @@
+"""Benchmark Studio desktop application."""
+import csv
+import importlib.util
+import json
+import os
+import queue
+import runpy
+import subprocess
+import sys
+import tempfile
+import threading
+import tkinter as tk
+import zipfile
+from datetime import datetime
+from pathlib import Path
+from tkinter import filedialog, messagebox, simpledialog, ttk
+
+import bench_core as core
+from bench_art import AssetSheet
+
+BG, SIDE, PANEL, LINE = "#101820", "#141e28", "#1a2632", "#334455"
+TEXT, MUTED, BLUE = "#edf3f8", "#acbed0", "#83d6f4"
+FIELD, ALT, SELECT = "#111c26", "#192733", "#244153"
+BUTTON, DANGER = "#263847", "#ffc2b9"
+COLORS = (BLUE, "#a9a0ff", "#6fdfb3", "#ffc585", "#fd8fb2")
+
+
+class Studio(tk.Tk):
+    def __init__(self):
+        super().__init__()
+        self.title("Benchmark Studio")
+        self.configure(bg=BG)
+        self.geometry("1210x790")
+        self.minsize(980, 720)
+        style = ttk.Style(self)
+        style.theme_use("clam")
+        style.configure(".", font=("Segoe UI", 10), background=PANEL, foreground=TEXT, fieldbackground=FIELD,
+                        bordercolor=LINE, lightcolor=LINE, darkcolor=LINE, selectbackground=SELECT,
+                        selectforeground=TEXT)
+        style.configure("TEntry", padding=5, insertcolor=TEXT)
+        style.configure("TCombobox", padding=6, arrowsize=13, arrowcolor=BLUE)
+        style.map("TCombobox", fieldbackground=[("readonly", FIELD)], background=[("readonly", PANEL)],
+                  foreground=[("readonly", TEXT), ("disabled", MUTED)])
+        style.configure("Treeview", rowheight=33, background=FIELD, fieldbackground=FIELD, foreground=TEXT)
+        style.map("Treeview", background=[("selected", SELECT)], foreground=[("selected", TEXT)])
+        style.configure("Treeview.Heading", font=("Segoe UI", 10, "bold"), padding=(10, 8),
+                        background=PANEL, foreground=TEXT)
+        style.map("Treeview.Heading", background=[("active", SELECT)])
+        style.configure("Vertical.TScrollbar", background=SELECT, troughcolor=FIELD, arrowcolor=MUTED)
+        self.option_add("*TCombobox*Listbox.background", FIELD)
+        self.option_add("*TCombobox*Listbox.foreground", TEXT)
+        self.option_add("*TCombobox*Listbox.selectBackground", SELECT)
+        self.option_add("*TCombobox*Listbox.selectForeground", TEXT)
+        self.art = AssetSheet(core.APP / "assets" / "luna-asset-sheet.png")
+        self.window_icon = self.art.photo("desktop", (64, 64))
+        self.iconphoto(True, self.window_icon)
+        self.state = self.load_library()
+        self.job = None
+        self.activity_zip_project = None
+        self.messages = queue.Queue()
+        self.update_messages = queue.Queue()
+        self.update_cache = {}
+        self.update_scan = None
+        self.build_log = None
+        self.build_job = ""
+        self.find_build = ""
+        self.fields = {}
+        self.field_values = {}
+        self.page = ""
+        self.hardware = None
+        self.nav_art = {}
+        self.protocol("WM_DELETE_WINDOW", self.close)
+        self.sidebar = tk.Frame(self, bg=SIDE, width=194, padx=15, pady=20,
+                                highlightbackground=LINE, highlightthickness=1)
+        self.sidebar.pack(side="left", fill="y")
+        self.sidebar.pack_propagate(False)
+        self.logo_image = self.logo()
+        tk.Label(self.sidebar, image=self.logo_image, bg=SIDE, bd=0).pack(pady=(1, 14))
+        self.separator(self.sidebar).pack(fill="x", pady=(0, 15))
+        self.nav = {}
+        for name, caption, glyph in (("Workspace", "Home", "home"), ("Builds", "Builds", "builds"),
+                                     ("Results", "Results", "results_icon"), ("Settings", "Settings", "settings")):
+            row = tk.Frame(self.sidebar, bg=SIDE)
+            row.pack(fill="x", pady=2)
+            indicator = tk.Frame(row, width=3, bg=SIDE)
+            indicator.pack(side="left", fill="y")
+            button = self.button(row, f"  {caption}", lambda name=name: self.show(name))
+            self.nav_art[name] = self.art.photo(glyph, (17, 17), tint=BLUE)
+            button.configure(anchor="w", image=self.nav_art[name], compound="left")
+            button.pack(side="left", fill="x", expand=True)
+            self.nav[name] = (button, indicator)
+        self.separator(self.sidebar).pack(fill="x", pady=(18, 12))
+        self.label(self.sidebar, "Bench kit", 10, MUTED, True).pack(anchor="w", pady=(0, 7))
+        self.project_picker = ttk.Combobox(self.sidebar, state="readonly", width=15)
+        self.project_picker.pack(fill="x")
+        self.project_picker.bind("<<ComboboxSelected>>", self.switch_project)
+        self.button(self.sidebar, "+ Add bench kit", self.choose_kit).pack(fill="x", pady=(8, 0))
+        self.status = tk.StringVar(value="Ready")
+        tk.Label(self.sidebar, textvariable=self.status, bg=SIDE, fg=MUTED, wraplength=165,
+                 justify="left", anchor="sw").pack(side="bottom", fill="x")
+        self.main = tk.Frame(self, bg=BG, padx=25, pady=20)
+        self.main.pack(side="left", fill="both", expand=True)
+        self.update_projects()
+        self.show("Workspace")
+        self.bind("<MouseWheel>", self.scroll_builds, add="+")
+        self.after(250, self.poll)
+        self.hardware_queue = queue.Queue()
+        threading.Thread(target=self.read_hardware, daemon=True).start()
+        self.after(200, self.poll_hardware)
+
+    def load_library(self):
+        if (core.DATA / "projects.json").is_file():
+            return core.initial_state()
+        self.withdraw()
+        splash = tk.Toplevel(self, bg=PANEL, highlightbackground=LINE, highlightthickness=1)
+        splash.overrideredirect(True)
+        picture = self.art.photo("splash", (407, 210))
+        splash_width = picture.width()
+        x = (self.winfo_screenwidth() - splash_width) // 2
+        y = (self.winfo_screenheight() - picture.height()) // 2
+        splash.geometry(f"+{x}+{y}")
+        tk.Label(splash, image=picture, bg=PANEL, bd=0).pack(fill="x")
+        self.label(splash, "Loading bench kits…", 11, TEXT).pack(anchor="w", padx=14, pady=9)
+        try:
+            splash.update()
+            return core.initial_state()
+        finally:
+            splash.destroy()
+            self.deiconify()
+
+    def logo(self):
+        # The supplied artwork is monochrome. Render its luminance as opacity so the
+        # original mark, including its antialiased edges, sits directly on the sidebar.
+        asset = core.APP / "assets" / "luna-logo.png"
+        try:
+            from PIL import Image, ImageTk
+        except ImportError:
+            source = tk.PhotoImage(file=asset)
+            icon = source.subsample(max(1, round(max(source.width(), source.height()) / 140)))
+            for y in range(icon.height()):
+                for x in range(icon.width()):
+                    if max(icon.get(x, y)) < 30:
+                        icon.transparency_set(x, y, True)
+            return icon
+        with Image.open(asset) as original:
+            opacity = original.convert("L")
+            opacity.thumbnail((140, 140), Image.Resampling.LANCZOS)
+        artwork = Image.new("RGBA", opacity.size, TEXT)
+        artwork.putalpha(opacity.point(lambda value: 0 if value <= 12 else value))
+        return ImageTk.PhotoImage(artwork)
+
+    @staticmethod
+    def separator(parent):
+        return tk.Frame(parent, height=1, bg=LINE)
+
+    @property
+    def project(self):
+        return self.state["projects"][self.state["active"]]
+
+    @property
+    def activity(self):
+        return self.project["mode"] == "activity"
+
+    @property
+    def kit(self):
+        return Path(self.project["root"])
+
+    def label(self, parent, text, size=10, color=TEXT, bold=False):
+        return tk.Label(parent, text=text, bg=parent.cget("bg"), fg=color,
+                        font=("Segoe UI", size, "bold" if bold else "normal"), anchor="w", justify="left")
+
+    def button(self, parent, text, action, primary=False, danger=False):
+        return tk.Button(parent, text=text, command=lambda: self.safely(action), cursor="hand2",
+                         bg=BLUE if primary else BUTTON, fg="#10212a" if primary else DANGER if danger else TEXT,
+                         activebackground="#abe9fa" if primary else SELECT,
+                         activeforeground="#10212a" if primary else DANGER if danger else TEXT,
+                         disabledforeground="#658095", relief="flat", bd=0, highlightthickness=1,
+                         highlightbackground=BLUE if primary else LINE, highlightcolor=BLUE,
+                         takefocus=True, font=("Segoe UI", 10, "bold" if primary else "normal"), padx=12, pady=7)
+
+    def safely(self, callback):
+        try:
+            callback()
+        except (OSError, ValueError, TypeError, RuntimeError, zipfile.BadZipFile, tk.TclError) as error:
+            messagebox.showerror("Benchmark Studio", str(error), parent=self)
+
+    def save(self):
+        for key, variable in self.fields.items():
+            value = variable.get().strip()
+            self.project[key] = self.field_values.get(key, {}).get(value, value)
+        core.write_json(core.DATA / "projects.json", self.state)
+
+    def update_projects(self):
+        self.project_picker.configure(values=[p["name"] for p in self.state["projects"]])
+        self.project_picker.current(self.state["active"])
+
+    def switch_project(self, _event):
+        self.safely(self.activate_selection)
+
+    def activate_selection(self):
+        self.save()
+        self.state["active"] = self.project_picker.current()
+        self.fields.clear()
+        self.field_values.clear()
+        self.show("Workspace")
+
+    def close(self):
+        if self.job:
+            messagebox.showinfo("Job in progress", "Leave the studio open until the active job finishes.", parent=self)
+            return
+        self.safely(self.save)
+        self.destroy()
+
+    def show(self, page):
+        self.save()
+        self.fields.clear()
+        self.field_values.clear()
+        for child in self.main.winfo_children():
+            child.destroy()
+        self.page = page
+        for name, (button, indicator) in self.nav.items():
+            color = SELECT if page == name else SIDE
+            button.configure(bg=color, fg=BLUE if page == name else TEXT, highlightbackground=color)
+            indicator.configure(bg=BLUE if page == name else SIDE)
+        if page != "Workspace":
+            header = tk.Frame(self.main, bg=BG)
+            header.pack(fill="x", pady=(0, 14))
+            self.label(header, page, 27, TEXT, True).pack(side="left")
+            kit = tk.Frame(header, bg=PANEL, padx=10, pady=4, highlightthickness=1, highlightbackground=LINE)
+            kit.pack(side="right")
+            self.label(kit, self.project["name"], 10, MUTED).pack()
+        self.body = tk.Frame(self.main, bg=BG)
+        self.body.pack(fill="both", expand=True)
+        self.safely({"Workspace": self.workspace, "Builds": self.builds,
+                     "Settings": self.settings, "Results": self.result_page}[page])
+
+    def card(self, parent, title=None):
+        panel = tk.Frame(parent, bg=PANEL, padx=15, pady=11, highlightbackground=LINE, highlightthickness=1)
+        if title:
+            self.label(panel, title, 13, TEXT, True).pack(anchor="w", pady=(0, 6))
+        return panel
+
+    def field(self, parent, label, key, picker=None, options=None, label_width=21):
+        row = tk.Frame(parent, bg=PANEL)
+        row.pack(fill="x", pady=3)
+        self.label(row, label, color=MUTED).pack(side="left", padx=(0, 8))
+        row.pack_slaves()[0].configure(width=label_width)
+        value = self.project.get(key, "")
+        if isinstance(options, dict):
+            self.field_values[key] = options
+            value = next((label for label, stored in options.items() if stored == value), value)
+        self.fields[key] = var = tk.StringVar(value=value)
+        if picker:
+            self.button(row, "Browse", lambda: self.pick(var, picker)).pack(side="right", padx=(7, 0))
+        if options is None:
+            widget = ttk.Entry(row, textvariable=var)
+        else:
+            widget = ttk.Combobox(row, textvariable=var, values=list(options), state="readonly")
+        widget.pack(fill="x")
+        return widget
+
+    def pick(self, variable, picker):
+        if picker == "folder":
+            value = filedialog.askdirectory(parent=self, mustexist=False)
+        else:
+            value = filedialog.askopenfilename(parent=self, filetypes=[("Windows executable", "*.exe")])
+        if value:
+            variable.set(value)
+
+    def read_hardware(self):
+        script = (
+            "$c=Get-CimInstance Win32_Processor | Select-Object -First 1; "
+            "$g=@(Get-CimInstance Win32_VideoController | ForEach-Object Name); "
+            "$s=Get-CimInstance Win32_ComputerSystem; $o=Get-CimInstance Win32_OperatingSystem; "
+            "@{cpu=$c.Name;gpu=$g;ram=[Math]::Round($s.TotalPhysicalMemory/1GB);"
+            "os=$o.Caption -replace '^Microsoft ',''} | ConvertTo-Json -Compress"
+        )
+        try:
+            output = subprocess.check_output(
+                [core.POWERSHELL, "-NoProfile", "-NonInteractive", "-Command", script],
+                creationflags=core.HIDDEN, timeout=12, text=True,
+            )
+            info = json.loads(output)
+            gpu = info.get("gpu") or []
+            if isinstance(gpu, str):
+                gpu = [gpu]
+            dedicated = [card for card in gpu if any(word in card.lower() for word in ("geforce", "radeon", "arc"))]
+            self.hardware_queue.put({
+                "Processor": (info.get("cpu") or "Unavailable").strip(),
+                "Graphics": ", ".join(dedicated or gpu) or "Unavailable",
+                "Memory": f"{info['ram']} GB" if info.get("ram") else "Unavailable",
+                "OS": info.get("os") or "Unavailable",
+            })
+        except (OSError, ValueError, subprocess.SubprocessError):
+            self.hardware_queue.put({})
+
+    def poll_hardware(self):
+        try:
+            self.hardware = self.hardware_queue.get_nowait()
+        except queue.Empty:
+            self.after(200, self.poll_hardware)
+            return
+        if self.page == "Workspace":
+            for name, widget in self.hardware_labels.items():
+                widget.configure(text=self.hardware.get(name, "Unavailable"))
+
+    def workspace(self):
+        hero = tk.Canvas(self.body, height=144, bg=FIELD, highlightthickness=1,
+                         highlightbackground=LINE)
+        hero.pack(fill="x", pady=(0, 13))
+
+        def draw_hero(event):
+            hero.delete("all")
+            size = (max(1, round(event.width * .69)), max(1, event.height - 2))
+            if getattr(hero, "art_size", None) != size:
+                hero.art_size = size
+                hero.picture = self.art.photo("hero", size, background=FIELD)
+            hero.create_image(event.width - 1, event.height / 2, image=hero.picture, anchor="e")
+            hero.create_text(26, 57, anchor="w", text="LUNA Benchmark", fill=TEXT,
+                             font=("Segoe UI", 30, "bold"))
+            hero.create_text(28, 92, anchor="w", text=self.project["name"], fill="#c1d5e6",
+                             font=("Segoe UI", 12))
+
+        hero.bind("<Configure>", draw_hero)
+        upper = tk.Frame(self.body, bg=BG)
+        upper.pack(fill="x", pady=(0, 13))
+        upper.grid_columnconfigure(0, weight=2, uniform="overview")
+        upper.grid_columnconfigure(1, weight=3, uniform="overview")
+        specs = self.card(upper, "System specs")
+        specs.grid(row=0, column=0, sticky="nsew", padx=(0, 7))
+        self.hardware_labels = {}
+        for name in ("Processor", "Graphics", "Memory", "OS"):
+            line = tk.Frame(specs, bg=PANEL)
+            line.pack(fill="x", pady=6)
+            category = self.label(line, name, 9, MUTED)
+            category.configure(width=10)
+            category.pack(side="left", anchor="n", padx=(0, 5))
+            value = self.hardware.get(name, "Unavailable") if self.hardware is not None else "Detecting…"
+            widget = self.label(line, value, 10, TEXT, True)
+            widget.pack(side="left", fill="x", expand=True)
+            line.bind("<Configure>", lambda event, label=widget, key=category:
+                      label.configure(wraplength=max(70, event.width - key.winfo_reqwidth() - 5)))
+            self.hardware_labels[name] = widget
+
+        controls = self.card(upper)
+        controls.grid(row=0, column=1, sticky="nsew", padx=(7, 0))
+        primary = self.button(controls, "▶   Run benchmark", lambda: self.run(True), True)
+        primary.configure(font=("Segoe UI", 12, "bold"), pady=9)
+        primary.pack(fill="x", pady=(1, 9))
+        if self.activity:
+            names = core.queue(self.kit)
+            if self.project.get("only") and self.project["only"] not in names:
+                self.project["only"] = ""
+            labels = {row[0]: f"{row[1]} · {row[3]}" if row[3] else row[1] for row in core.catalog(self.kit)}
+            options = {"All queued builds" if names else "No builds queued": ""}
+            for slug in names:
+                name = labels.get(slug, slug)
+                options[name if name not in options else f"{name} ({slug})"] = slug
+            build_field = self.field(controls, "Build scope", "only", options=options, label_width=16)
+            if not names:
+                build_field.configure(state="disabled")
+            self.field(controls, "Run code (optional)", "code", label_width=16)
+            actions = tk.Frame(controls, bg=PANEL)
+            actions.pack(fill="x", pady=(5, 0))
+            self.elevate = tk.BooleanVar(value=self.project.get("elevated", True))
+            ttk.Checkbutton(actions, text="Elevate PresentMon", variable=self.elevate,
+                            command=lambda: self.project.update(elevated=self.elevate.get())).pack(side="left")
+            self.button(actions, "Stop after run", self.stop).pack(side="right")
+            self.button(actions, "Resume", lambda: self.run(False)).pack(side="right", padx=5)
+            self.label(controls, "Series S + Series X  ·  Automated input and screenshots",
+                       9, MUTED).pack(anchor="w", pady=(7, 0))
+        else:
+            self.label(controls, "Edit launch arguments, duration and capture options in Settings.",
+                       10, MUTED).pack(anchor="w", pady=6)
+            self.button(controls, "Open kit settings", lambda: self.show("Settings")).pack(anchor="w")
+
+        inputs = self.card(self.body, "Project setup")
+        inputs.pack(fill="x")
+        self.field(inputs, "Build destination", "build_dir", "folder")
+        self.field(inputs, "Game executable", "game", "exe")
+        self.field(inputs, "Git or release URL" if self.activity else "URL or source folder", "source",
+                   None if self.activity else "folder")
+        self.field(inputs, "Tag or commit", "ref")
+        actions = tk.Frame(inputs, bg=PANEL)
+        actions.pack(anchor="e", pady=(6, 0))
+        self.button(actions, "Save project", self.save_notice).pack(side="left")
+        if self.activity:
+            self.button(actions, "Add source to builds", self.add_source).pack(side="left", padx=(8, 0))
+
+    def save_notice(self):
+        self.save()
+        self.status.set("Project saved")
+
+    def add_source(self):
+        self.available()
+        self.save()
+        name = core.add_source(self.project)
+        for key in ("source", "ref"):
+            self.fields[key].set(self.project[key])
+        self.find_build = name
+        self.status.set(f"Source selected · {name}")
+        self.show("Builds")
+
+    def tree(self, parent, columns, height=8, select="browse"):
+        frame = tk.Frame(parent, bg=PANEL)
+        frame.pack(fill="both", expand=True)
+        widget = ttk.Treeview(frame, columns=[name for name, _ in columns], show="headings",
+                              height=height, selectmode=select)
+        for name, width in columns:
+            widget.heading(name, text=name, anchor="w")
+            widget.column(name, width=width, minwidth=55, anchor="w")
+        widget.tag_configure("even", background=FIELD)
+        widget.tag_configure("odd", background=ALT)
+        scroll = ttk.Scrollbar(frame, orient="vertical", command=widget.yview)
+        widget.configure(yscrollcommand=scroll.set)
+        scroll.pack(side="right", fill="y")
+        widget.pack(side="left", fill="both", expand=True)
+        return widget
+
+    def builds(self):
+        if not self.activity:
+            box = self.card(self.body, "Custom build")
+            box.pack(fill="both", expand=True)
+            _, manifest = core.custom_fields(self.project)
+            self.label(box, "Build command", color=MUTED, bold=True).pack(anchor="w")
+            self.label(box, json.dumps(manifest.get("build", {}).get("command", []))).pack(anchor="w", pady=5)
+            self.label(box, self.project["build_dir"] or "Choose a build folder on Home.").pack(anchor="w", pady=5)
+            entries = self.tree(box, [("Recent build logs for this kit", 500)])
+            for path in sorted((self.kit / "studio-logs").glob("*build*.log"), reverse=True):
+                entries.insert("", "end", values=(path.name,))
+            actions = tk.Frame(self.body, bg=BG)
+            actions.pack(fill="x", pady=9)
+            self.button(actions, "Build project", lambda: self.custom_job("build"), True).pack(side="left")
+            self.button(actions, "Open build folder", self.open_build_folder).pack(side="left", padx=7)
+            self.button(actions, "Open job log", self.open_log).pack(side="left")
+            return
+
+        toolbar = tk.Frame(self.body, bg=BG)
+        toolbar.pack(fill="x", pady=(0, 11))
+        self.build_filter = tk.StringVar(value=self.find_build)
+        self.find_build = ""
+        self.label(toolbar, "Find a build", 10, MUTED, True).pack(side="left", padx=(0, 9))
+        ttk.Entry(toolbar, textvariable=self.build_filter, width=28).pack(side="left")
+        self.button(toolbar, "Check updates", lambda: self.scan_updates(force=True)).pack(side="right")
+        self.button(toolbar, "Open build folder", self.open_build_folder).pack(side="right", padx=7)
+
+        box = self.card(self.body)
+        box.pack(fill="both", expand=True)
+        header = tk.Frame(box, bg=PANEL, height=34)
+        header.pack(fill="x")
+        header.pack_propagate(False)
+        self.label(header, "Build", 10, MUTED, True).pack(side="left", padx=14)
+        header_actions = tk.Frame(header, bg=PANEL, width=197)
+        header_actions.pack(side="right", fill="y", padx=(0, 28))
+        header_actions.pack_propagate(False)
+        self.label(header_actions, "Actions", 9, MUTED, True).pack(side="right", fill="y")
+        column = self.label(header, "Status", 9, MUTED, True)
+        column.configure(width=21)
+        column.pack(side="right", fill="y", padx=(5, 7))
+        list_box = tk.Frame(box, bg=FIELD)
+        list_box.pack(fill="both", expand=True)
+        self.build_canvas = canvas = tk.Canvas(list_box, bg=FIELD, highlightthickness=0)
+        scrollbar = ttk.Scrollbar(list_box, orient="vertical", command=canvas.yview)
+        scrollbar.pack(side="right", fill="y")
+        canvas.pack(side="left", fill="both", expand=True)
+        canvas.configure(yscrollcommand=scrollbar.set)
+        self.build_list = rows = tk.Frame(canvas, bg=FIELD)
+        window = canvas.create_window(0, 0, window=rows, anchor="nw")
+        canvas.bind("<Configure>", lambda event: canvas.itemconfigure(window, width=event.width))
+        rows.bind("<Configure>", lambda _: canvas.configure(scrollregion=canvas.bbox("all")))
+        self.build_filter.trace_add("write", lambda *_: self.safely(self.render_build_rows))
+
+        footer = tk.Frame(self.body, bg=BG)
+        footer.pack(fill="x", pady=(10, 0))
+        self.button(footer, "Open job log", self.open_log).pack(side="right")
+        self.build_status = self.label(footer, "", 10, MUTED)
+        self.build_status.pack(side="left", fill="x", expand=True)
+        self.render_build_rows()
+        self.scan_updates()
+
+    def scroll_builds(self, event):
+        if self.page == "Builds" and self.activity and hasattr(self, "build_list"):
+            widget = str(event.widget)
+            if widget == str(self.build_canvas) or widget.startswith(str(self.build_list)):
+                self.build_canvas.yview_scroll(-int(event.delta / 120) * 3, "units")
+                return "break"
+
+    def build_records(self):
+        work = Path(self.project["build_dir"]) if self.project["build_dir"] else None
+        if work and not work.is_absolute():
+            work = None
+        rows = []
+        for row in core.catalog(self.kit):
+            slug = row[0]
+            info = core.installed_build(work, slug)
+            cache_key = (str(work), slug, row[2], info.get("commit")) if info else None
+            partial = bool(work and slug.replace("-", "").isalnum() and (work / f"{slug}-src" / ".git").is_dir())
+            rows.append((row, info, cache_key, partial))
+        return rows
+
+    def render_build_rows(self):
+        if self.page != "Builds" or not self.activity:
+            return
+        canvas = self.build_canvas
+        start = canvas.yview()[0]
+        for child in self.build_list.winfo_children():
+            child.destroy()
+        query = self.build_filter.get().casefold().strip()
+        records = self.build_records()
+        shown = [entry for entry in records if not query or query in " ".join(entry[0][:5]).casefold()
+                 or (entry[1] and query in str(entry[1].get("version", "")).casefold())]
+        queued = set(core.queue(self.kit))
+        for index, (row, info, key, partial) in enumerate(shown):
+            slug, name, source, ref, gpu, _ = row
+            revision = info.get("version") if info else ref
+            if "/releases/tag/" in (revision or ""):
+                revision = core.release_link(revision)[1]
+            if revision and len(revision) in (40, 64) and all(char in "0123456789abcdef" for char in revision.lower()):
+                revision = revision[:12]
+            remote = self.update_cache.get(key)
+            frame = tk.Frame(self.build_list, bg=FIELD if index % 2 == 0 else ALT, padx=13, pady=7)
+            frame.pack(fill="x")
+            title = tk.Frame(frame, bg=frame.cget("bg"))
+            self.label(title, f"{name}   ·   {revision or 'Latest'}", 11, TEXT, True).pack(anchor="w")
+            repo = source.split("://", 1)[-1]
+            self.label(title, f"{repo}   ·   {gpu if gpu != '?' else 'GPU support unspecified'}", 9, MUTED).pack(anchor="w")
+            actions = tk.Frame(frame, bg=frame.cget("bg"), width=197)
+            actions.pack(side="right", fill="y")
+            actions.pack_propagate(False)
+            busy = bool(self.job)
+            current_job = self.build_job == slug
+            if current_job:
+                status, color = "Working…", BLUE
+            elif remote:
+                status, color = f"Update · {remote}", BLUE
+            elif info:
+                status, color = ("Ready to run" if slug in queued else "Installed"), "#83dbc5"
+            elif partial:
+                status, color = "Partial download", "#e6ba87"
+            else:
+                status, color = "Available", MUTED
+            if info or partial:
+                delete = self.button(actions, "Delete", lambda row=row: self.delete_build(row), danger=True)
+                delete.configure(state="disabled" if busy else "normal")
+                delete.pack(side="right", padx=(6, 0))
+            if not info or remote or slug not in queued:
+                caption = "Update" if remote else "Finish setup" if info else "Download"
+                button = self.button(actions, caption, lambda row=row, remote=remote: self.download_build(row, remote),
+                                     primary=bool(remote))
+                button.configure(state="disabled" if busy else "normal")
+                button.pack(side="right")
+            state = self.label(frame, status if len(status) < 25 else status[:23] + "…", 9, color, True)
+            state.configure(width=21)
+            state.pack(side="right", padx=(5, 7))
+            title.pack(side="left", fill="x", expand=True)
+        if not shown:
+            self.label(self.build_list, "No builds match the search.", color=MUTED).pack(anchor="w", padx=12, pady=14)
+        installed = sum(bool(record[1]) for record in records)
+        available = sum(bool(self.update_cache.get(record[2])) for record in records)
+        self.build_status.configure(text=f"{installed} installed   ·   {available} updates available")
+        canvas.update_idletasks()
+        canvas.yview_moveto(start)
+
+    def scan_updates(self, force=False):
+        if self.update_scan:
+            if force:
+                self.status.set("Already checking for updates")
+            return
+        pending = [(row, info, key) for row, info, key, _ in self.build_records()
+                   if info and (force or key not in self.update_cache)]
+        if not pending:
+            if force:
+                self.status.set("No installed builds to check")
+            return
+        origin = self.kit
+        self.status.set("Checking for build updates")
+
+        def worker():
+            errors = 0
+            for row, info, key in pending:
+                try:
+                    revision = core.check_build_update(row, info)
+                except (OSError, ValueError, subprocess.SubprocessError, RuntimeError):
+                    errors += 1
+                else:
+                    self.update_messages.put((origin, key, revision))
+            self.update_messages.put((origin, None, errors))
+
+        self.update_scan = threading.Thread(target=worker, daemon=True)
+        self.update_scan.start()
+
+    def poll_updates(self):
+        changed = False
+        while True:
+            try:
+                origin, key, value = self.update_messages.get_nowait()
+            except queue.Empty:
+                break
+            if key is None:
+                self.update_scan = None
+                if origin == self.kit and not self.job:
+                    self.status.set(f"Could not check {value} source(s)" if value else "Update check complete")
+                elif self.page == "Builds" and self.activity and origin != self.kit:
+                    self.scan_updates()
+            else:
+                self.update_cache[key] = value
+                changed |= origin == self.kit
+        if changed:
+            self.render_build_rows()
+
+    def download_build(self, row, revision=None):
+        self.available()
+        self.save()
+        core.validate_paths(self.project, game_required=False, check_game=False)
+        label = ("Updating " if revision else "Downloading ") + row[1]
+        self.build_action(row, label, revision)
+
+    def delete_build(self, row):
+        self.available()
+        self.save()
+        if not messagebox.askyesno("Delete build", f"Delete the downloaded files for {row[1]}? "
+                                   "Saved benchmark results and shared runtimes will be kept.", parent=self):
+            return
+        self.build_action(row, f"Deleting {row[1]}", deleting=True)
+
+    def build_action(self, row, label, revision=None, deleting=False):
+        logs = self.kit / "studio-logs"
+        logs.mkdir(exist_ok=True)
+        self.build_log = logs / f"{datetime.now():%Y-%m-%d_%H%M%S_%f}-{row[0]}.log"
+        project, log_path = dict(self.project), self.build_log
+
+        def worker():
+            try:
+                with log_path.open("wb", buffering=0) as log:
+                    if deleting:
+                        core.delete_activity_build(project, row)
+                    else:
+                        core.install_activity_build(project, row, revision or "", log)
+            except Exception as error:
+                detail = self.log_excerpt(log_path)
+                self.messages.put((False, f"{error}\n\n{detail}" if detail else str(error)))
+            else:
+                self.messages.put((True, f"{row[1]} {'deleted' if deleting else 'ready to run'}"))
+
+        thread = threading.Thread(target=worker, daemon=True)
+        self.job = (thread, label, self.kit)
+        self.build_job = row[0]
+        self.status.set(label)
+        self.render_build_rows()
+        thread.start()
+
+    @staticmethod
+    def log_excerpt(path):
+        if not path or not path.is_file():
+            return ""
+        with path.open("rb") as stream:
+            stream.seek(max(0, path.stat().st_size - 4500))
+            lines = stream.read().decode("utf-8", errors="replace").splitlines()
+        return "\n".join(line.strip() for line in lines if line.strip())
+
+    def settings(self):
+        panel = self.card(self.body, "Kit configuration")
+        panel.pack(fill="x", pady=(0, 10))
+        if self.activity:
+            self.field(panel, "PresentMon executable", "presentmon", "exe")
+            files = {"Queue": "queue.txt", "Controller bindings": "builds/bindings.ini",
+                     "Series S profile": "fair/profiles/series-s.ini", "Series X profile": "fair/profiles/series-x.ini",
+                     "Series S expectations": "fair/profiles/series-s.expect", "Series X expectations": "fair/profiles/series-x.expect",
+                     "Shortcut policy": "fair/switches.json", "Detection rules": "fair/cuts.json",
+                     "Benchmark runner": "scripts/run_bench.ps1"}
+            files = {label: name for label, name in files.items() if (self.kit / name).is_file()}
+        else:
+            files = {"Custom kit settings": "benchkit.json"}
+        self.field(panel, "ZIP output folder", "zip_output", "folder")
+        self.label(panel, "Leave blank to use the kit default. A custom location gets one folder per session.",
+                   9, MUTED).pack(anchor="w", pady=(3, 5))
+        output_actions = tk.Frame(panel, bg=PANEL)
+        output_actions.pack(fill="x", pady=(0, 6))
+        self.button(output_actions, "Open ZIP folder", self.open_zip_folder).pack(side="left")
+        if self.activity:
+            self.button(output_actions, "Copy current ZIPs", self.copy_current_zips).pack(side="left", padx=7)
+        self.button(output_actions, "Save project", self.save_notice).pack(side="right")
+        picker = ttk.Combobox(panel, values=list(files), state="readonly")
+        picker.current(0)
+        picker.pack(fill="x", pady=3)
+        box = self.card(self.body)
+        box.pack(fill="both", expand=True)
+        editor = tk.Text(box, bg=SIDE, fg=TEXT, insertbackground=TEXT, relief="flat", undo=True,
+                         wrap="none", font=("Consolas", 11), padx=10, pady=8)
+        def load():
+            editor.delete("1.0", "end")
+            editor.insert("1.0", core.read_text(self.kit / files[picker.get()]))
+            editor.edit_reset()
+        def save_file():
+            self.available()
+            filename = files[picker.get()]
+            contents = editor.get("1.0", "end-1c")
+            if filename.endswith(".json"):
+                parsed = json.loads(contents)
+                if filename == "benchkit.json" and (not isinstance(parsed, dict) or parsed.get("version") != 1):
+                    raise ValueError("A custom kit must declare version 1.")
+            core.atomic_text(self.kit / filename, contents, "utf-8-sig" if filename.endswith(".ps1") else "utf-8")
+            self.save()
+            self.status.set(f"Saved {filename}")
+        picker.bind("<<ComboboxSelected>>", lambda _: self.safely(load))
+        actions = tk.Frame(box, bg=PANEL)
+        actions.pack(side="bottom", fill="x", pady=(8, 0))
+        self.button(actions, "Save kit settings", save_file, True).pack(side="left")
+        self.button(actions, "Open kit folder", lambda: os.startfile(self.kit)).pack(side="left", padx=8)
+        scroll = ttk.Scrollbar(box, orient="vertical", command=editor.yview)
+        scroll.pack(side="right", fill="y")
+        horizontal = ttk.Scrollbar(box, orient="horizontal", command=editor.xview)
+        horizontal.pack(side="bottom", fill="x")
+        editor.configure(yscrollcommand=scroll.set, xscrollcommand=horizontal.set)
+        editor.pack(fill="both", expand=True)
+        load()
+
+    def choose_kit(self):
+        self.available()
+        dialog = tk.Toplevel(self, bg=BG, padx=20, pady=15)
+        dialog.title("Add bench kit")
+        dialog.transient(self)
+        dialog.grab_set()
+        dialog.cover = self.art.photo("cover", (124, 170))
+        tk.Label(dialog, image=dialog.cover, bg=BG, bd=0).pack(side="left", padx=(0, 18))
+        content = tk.Frame(dialog, bg=BG)
+        content.pack(side="left", fill="both", expand=True)
+        self.label(content, "Add a bench kit", 18, TEXT, True).pack(anchor="w", pady=(11, 9))
+        self.label(content, "Import an actiVIty kit or a custom benchkit.json.", color=MUTED).pack(anchor="w", pady=(0, 14))
+        row = tk.Frame(content, bg=BG)
+        row.pack(fill="x")
+        def finish(path):
+            if path:
+                p = Path(path)
+                self.install_project(core.import_kit(path, p.parent.name if p.name == "benchkit.json" else p.stem))
+                dialog.destroy()
+        def create():
+            name = simpledialog.askstring("New bench kit", "Kit name", parent=dialog)
+            if not name or not name.strip():
+                return
+            with tempfile.TemporaryDirectory() as temp:
+                folder = Path(temp)
+                core.write_json(folder / "benchkit.json", {
+                    "version": 1, "sample_interval_seconds": 1,
+                    "build": {"cwd": "{build}", "command": []},
+                    "run": {"cwd": "{game_dir}", "command": ["{game}"], "duration_seconds": 60,
+                            "frame_csv": "", "capture_tool": "Frame CSV", "gpu_vendor": "auto",
+                            "gpu_index": 0, "input_backend": "none", "screenshot_interval_seconds": 0,
+                            "input_events": [], "environment": {}},
+                })
+                self.install_project(core.import_kit(folder, name.strip()))
+            dialog.destroy()
+            self.show("Settings")
+
+        self.button(row, "Import file", lambda: finish(filedialog.askopenfilename(
+            parent=dialog, filetypes=[("Kit ZIP or manifest", "*.zip *.json")]))).pack(side="left")
+        self.button(row, "Import folder", lambda: finish(filedialog.askdirectory(parent=dialog))).pack(side="left", padx=7)
+        self.button(row, "Create custom kit", create, True).pack(side="left")
+
+    def install_project(self, project):
+        self.save()
+        self.fields.clear()
+        self.state["projects"].append(project)
+        self.state["active"] = len(self.state["projects"]) - 1
+        self.update_projects()
+        self.show("Workspace")
+
+    def available(self):
+        if self.job:
+            raise ValueError("Wait for the current build or benchmark to finish.")
+
+    def run(self, fresh):
+        self.available()
+        self.save()
+        if self.activity:
+            if fresh and (self.kit / "results").exists() and not messagebox.askyesno(
+                    "Start fresh run", "Archive the current results and start a new run?", parent=self):
+                return
+            root, code, only = core.prepare_activity_run(self.project, fresh)
+            destination = core.check_zip_output(self.project)
+            self.job = (core.start_activity(root, code, only, self.elevate.get(), fresh), "Benchmark", root)
+            self.activity_zip_project = dict(self.project) if destination else None
+            self.status.set("Benchmark starting")
+        else:
+            self.custom_job("run")
+
+    def stop(self):
+        if not self.job or not isinstance(self.job[0], subprocess.Popen) or self.job[2] != self.kit:
+            raise ValueError("There is no active actiVIty benchmark for this kit.")
+        (self.kit / "STOP").touch()
+        self.status.set("Stopping after the current run")
+
+    def custom_job(self, operation):
+        self.available()
+        self.save()
+        if operation == "run" and importlib.util.find_spec("psutil") is None:
+            raise ValueError("Install the collector dependencies with Install Collector Support.cmd.")
+        logs = self.kit / "studio-logs"
+        logs.mkdir(exist_ok=True)
+        log_path = logs / f"{datetime.now():%Y-%m-%d_%H%M%S_%f}-{operation}.log"
+        project = dict(self.project)
+        bundled = Path(self.state["projects"][0]["root"])
+        runner = bundled / "universal" / "universal_fairkit.py"
+        label = "Custom build" if operation == "build" else "Custom benchmark"
+        def worker():
+            try:
+                with log_path.open("wb", buffering=0) as log:
+                    core.custom_operation(project, runner, operation, log)
+            except Exception as error:
+                self.messages.put((False, str(error)))
+            else:
+                self.messages.put((True, f"{label} finished"))
+        thread = threading.Thread(target=worker, daemon=True)
+        self.job = (thread, label, self.kit)
+        self.status.set(f"{label} running")
+        thread.start()
+
+    def poll(self):
+        try:
+            self.poll_updates()
+            if not self.job:
+                return
+            proc, label, kit = self.job
+            build_action = bool(self.build_job)
+            if isinstance(proc, subprocess.Popen):
+                code = proc.poll()
+                if code is None:
+                    return
+                if code:
+                    status = f"{label} exited with code {code}"
+                else:
+                    status = "Benchmark stopped" if (kit / "STOP").exists() else "Benchmark finished"
+                export_project, self.activity_zip_project = self.activity_zip_project, None
+                if export_project and not code:
+                    self.start_zip_copy(export_project, status)
+                    if status == "Benchmark finished" and kit == self.kit and self.page == "Workspace":
+                        self.show("Results")
+                    return
+            else:
+                try:
+                    success, status = self.messages.get_nowait()
+                except queue.Empty:
+                    if build_action and self.page == "Builds" and self.kit == kit:
+                        lines = self.log_excerpt(self.build_log).splitlines()
+                        self.build_status.configure(text=(lines[-1][:100] if lines else label))
+                    return
+                if not success:
+                    detail = "\n".join(status.splitlines()[-12:])
+                    messagebox.showerror(label, detail, parent=self)
+                    status = label + " failed"
+            self.job = None
+            self.build_job = ""
+            self.status.set(status)
+            if kit == self.kit:
+                if self.page == "Builds" and self.activity:
+                    self.render_build_rows()
+                    if build_action and success:
+                        self.scan_updates()
+                elif self.page == "Workspace" and label in {"Benchmark", "Custom benchmark"} and status.endswith("finished"):
+                    self.show("Results")
+                elif self.page in {"Builds", "Results", "Workspace"}:
+                    self.show(self.page)
+        finally:
+            self.after(350, self.poll)
+
+    def open_zip_folder(self):
+        self.save()
+        folder = core.zip_output_folder(self.project)
+        if folder:
+            folder.mkdir(parents=True, exist_ok=True)
+        elif self.activity:
+            folder = self.kit / "zips"
+        else:
+            work = core.validate_paths(self.project, game_required=False, check_game=False)
+            folder = work / "benchmark-results" / self.kit.name
+        if not folder.is_dir():
+            raise ValueError("The kit has not produced any ZIPs yet.")
+        os.startfile(folder)
+
+    def copy_current_zips(self):
+        self.available()
+        self.save()
+        if not core.zip_output_folder(self.project):
+            raise ValueError("Choose a custom ZIP output folder first.")
+        self.start_zip_copy(dict(self.project))
+
+    def start_zip_copy(self, project, benchmark_status=""):
+        def worker():
+            try:
+                count = core.export_activity_zips(project)
+            except (OSError, ValueError) as error:
+                self.messages.put((False, str(error)))
+            else:
+                status = f"Copied {count} benchmark ZIPs" if count else "No completed ZIPs to copy"
+                self.messages.put((True, f"{benchmark_status} · {status}" if benchmark_status else status))
+        thread = threading.Thread(target=worker, daemon=True)
+        self.job = (thread, "ZIP export", Path(project["root"]))
+        self.status.set("Copying benchmark ZIPs")
+        thread.start()
+
+    def open_build_folder(self):
+        self.save()
+        path = Path(self.project["build_dir"])
+        if not path.is_absolute() or not path.is_dir():
+            raise ValueError("Choose an existing build destination first.")
+        os.startfile(path)
+
+    def open_log(self):
+        paths = list((self.kit / "studio-logs").glob("*.log"))
+        if self.activity:
+            paths.extend((self.kit / "results").glob("*.log"))
+            if self.project["build_dir"]:
+                paths.extend(path for path in (Path(self.project["build_dir"]) / "logs").glob("*.log*")
+                             if path.is_file() and path.stat().st_size)
+        if not paths:
+            raise ValueError("No build or benchmark logs were found.")
+        path = max(paths, key=lambda p: p.stat().st_mtime)
+        viewer = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "notepad.exe"
+        subprocess.Popen([str(viewer), str(path)])
+
+    def result_page(self):
+        self.records = core.results(self.project)
+        if self.records:
+            latest = self.records[-1]
+            summary = self.card(self.body, latest["label"])
+            summary.pack(fill="x", pady=(0, 12))
+            metrics_row = tk.Frame(summary, bg=PANEL)
+            metrics_row.pack(fill="x")
+            for index, (key, label, unit) in enumerate((
+                    ("capture", "Average FPS · capture", " FPS"), ("game", "Average FPS · game", " FPS"),
+                    ("p99", "P99 frame time", " ms"), ("ram", "Peak process memory", " MiB"))):
+                metrics_row.grid_columnconfigure(index, weight=1, uniform="results")
+                cell = tk.Frame(metrics_row, bg=PANEL)
+                cell.grid(row=0, column=index, sticky="w", padx=(0, 12))
+                value = latest[key]
+                self.label(cell, f"{value:g}{unit}" if value is not None else "—", 18, BLUE, True).pack(anchor="w")
+                self.label(cell, label, 9, MUTED).pack(anchor="w")
+        controls = tk.Frame(self.body, bg=BG)
+        controls.pack(fill="x", pady=(0, 9))
+        self.scope = self.filter_control(controls, "All sessions", "scope", 17)
+        options = [*core.METRICS, "Game FPS over time", "Process memory over time"]
+        self.metric = ttk.Combobox(controls, state="readonly", width=28, values=options)
+        self.metric.current(next((i for i, (key, _) in enumerate(core.METRICS.values())
+                                  if any(r[key] is not None for r in self.records)), 0))
+        self.metric.pack(side="left", padx=(0, 7))
+        self.pass_filter = self.filter_control(controls, "All passes", "pass", 14)
+        self.button(controls, "Import ZIP", self.import_result).pack(side="right")
+        self.button(controls, "Export CSV", self.export_results).pack(side="right", padx=7)
+        graph = self.card(self.body)
+        graph.pack(fill="both", expand=True, pady=(0, 10))
+        self.chart = tk.Canvas(graph, bg=PANEL, highlightthickness=0, height=220)
+        self.chart.pack(fill="both", expand=True)
+        rows = self.card(self.body, "Recorded passes")
+        rows.pack(fill="x")
+        self.result_rows = self.tree(rows, [("Run / pass", 185), ("Session", 110), ("Capture FPS", 79),
+                                           ("Game FPS", 76), ("P99 ms", 63), ("RAM MiB", 71), ("Status", 103)],
+                                     height=4, select="extended")
+        for control in (self.scope, self.metric, self.pass_filter):
+            control.bind("<<ComboboxSelected>>", self.update_results)
+        self.result_rows.bind("<<TreeviewSelect>>", lambda _: self.draw())
+        self.chart.bind("<Configure>", lambda _: self.draw())
+        self.update_results()
+
+    def filter_control(self, parent, label, key, width):
+        widget = ttk.Combobox(parent, state="readonly", width=width,
+                              values=[label, *dict.fromkeys(r[key] for r in self.records)])
+        widget.current(0)
+        widget.pack(side="left", padx=(0, 7))
+        return widget
+
+    def filtered(self, selected=False):
+        data = [r for r in self.records if self.scope.get() in ("All sessions", r["scope"])
+                and self.pass_filter.get() in ("All passes", r["pass"])]
+        rows = self.result_rows.selection() if selected else ()
+        return [data[int(i)] for i in rows if int(i) < len(data)] if rows else data
+
+    def update_results(self, _event=None):
+        existing = self.result_rows.get_children()
+        if existing:
+            self.result_rows.delete(*existing)
+        for index, row in enumerate(self.filtered()):
+            metrics = tuple("—" if row[key] is None else f"{row[key]:g}" for key in ("capture", "game", "p99", "ram"))
+            self.result_rows.insert("", "end", iid=str(index), values=(row["label"], row["scope"], *metrics, row["status"]),
+                                    tags=("odd" if index % 2 else "even",))
+        self.draw()
+
+    def draw(self):
+        c = self.chart
+        c.delete("all")
+        width, height = c.winfo_width(), c.winfo_height()
+        if width < 200 or height < 120:
+            return
+        if not self.records:
+            size = (max(1, round(width * .76)), height)
+            if getattr(c, "art_size", None) != size:
+                c.art_size = size
+                c.picture = self.art.photo("results", size, background=PANEL)
+            c.create_image(width, height / 2, image=c.picture, anchor="e")
+            c.create_text(18, height / 2 - 13, anchor="w", text="No benchmark results yet",
+                          fill=TEXT, font=("Segoe UI", 15, "bold"))
+            c.create_text(18, height / 2 + 15, anchor="w", text="Run a benchmark or import a result ZIP.",
+                          fill=MUTED, font=("Segoe UI", 10))
+            return
+        metric = self.metric.get()
+        timeline = metric not in core.METRICS
+        key, unit = core.METRICS.get(metric, ("game_trace", "FPS") if metric.startswith("Game")
+                                     else ("ram_trace", "MiB"))
+        data = [(r["label"], r[key]) for r in self.filtered(selected=True)
+                if r[key] is not None and (not timeline or r[key])]
+        c.create_text(7, 10, anchor="nw", text=metric, fill=TEXT, font=("Segoe UI", 14, "bold"))
+        if not data:
+            c.create_text(width / 2, height / 2, text="No measurements for this metric in the selected runs.",
+                          fill=MUTED, font=("Segoe UI", 11))
+            return
+        if timeline:
+            self.draw_lines(data, unit, width, height)
+        else:
+            self.draw_bars(data, unit, width, height)
+
+    def draw_bars(self, data, unit, width, height):
+        c = self.chart
+        count = max(1, (height - 46) // 24)
+        maximum = max(value for _, value in data) or 1
+        left, right = min(265, width * .40), width - 105
+        for i, (label, value) in enumerate(data[:count]):
+            y = 47 + 24 * i
+            end = left + (right - left) * value / maximum
+            c.create_text(7, y, text=label if len(label) < 37 else label[:33] + "…", anchor="w", fill=TEXT)
+            c.create_rectangle(left, y - 6, right, y + 6, fill=LINE, outline="")
+            if value:
+                c.create_rectangle(left, y - 6, end, y + 6, fill=COLORS[i % len(COLORS)], outline="")
+            c.create_text(end + 8, y, text=f"{value:g} {unit}", anchor="w", fill=MUTED)
+        if len(data) > count:
+            c.create_text(width - 7, 12, anchor="ne", fill=MUTED,
+                          text=f"{count} of {len(data)} · Select rows to compare")
+
+    def draw_lines(self, data, unit, width, height):
+        c = self.chart
+        shown = data[:len(COLORS)]
+        left, right, top, bottom = 66, width - 30, 48, height - 50
+        xmax = max(t for _, trace in shown for t, _ in trace) or 1
+        ymax = max(v for _, trace in shown for _, v in trace) or 1
+        for i in range(5):
+            y = bottom - (bottom - top) * i / 4
+            x = left + (right - left) * i / 4
+            c.create_line(left, y, right, y, fill=LINE)
+            c.create_text(left - 8, y, text=f"{ymax*i/4:.3g} {unit}", anchor="e", fill=MUTED)
+            c.create_text(x, bottom + 13, text=f"{xmax*i/4:.3g}s", fill=MUTED)
+        for i, (label, trace) in enumerate(shown):
+            color = COLORS[i]
+            coords = [(left + (right-left)*t/xmax, bottom - (bottom-top)*v/ymax) for t, v in trace]
+            if len(coords) > 1:
+                c.create_line(coords, fill=color, width=2)
+            else:
+                x, y = coords[0]
+                c.create_oval(x-3, y-3, x+3, y+3, fill=color, outline="")
+            position = left + i * (right - left) / len(shown)
+            c.create_text(position, height - 12, text=label[:19], anchor="w", fill=color)
+        if len(data) > len(shown):
+            c.create_text(width - 7, 12, anchor="ne", fill=MUTED,
+                          text=f"{len(shown)} of {len(data)} · Select rows to compare")
+
+    def import_result(self):
+        path = filedialog.askopenfilename(parent=self, filetypes=[("Benchmark result ZIP", "*.zip")])
+        if path:
+            if not core.zip_results(Path(path)):
+                raise ValueError("No supported result summaries were found in this ZIP.")
+            self.project["imports"] = list(dict.fromkeys([*self.project.get("imports", []), path]))
+            self.show("Results")
+
+    def export_results(self):
+        records = self.filtered(selected=True)
+        if not records:
+            raise ValueError("There are no results to export.")
+        path = filedialog.asksaveasfilename(parent=self, defaultextension=".csv", initialfile="benchmark-results.csv",
+                                           filetypes=[("CSV", "*.csv")])
+        if not path:
+            return
+        keys = ("label", "scope", "pass", "capture", "game", "p99", "ram", "status")
+        def spreadsheet_safe(value):
+            if isinstance(value, str) and value.lstrip().startswith(("=", "+", "-", "@")):
+                return "'" + value
+            return value
+        with open(path, "w", newline="", encoding="utf-8-sig") as file:
+            writer = csv.writer(file)
+            writer.writerow(("Run", "Session", "Pass", "Capture average FPS", "Game average FPS",
+                             "P99 frame time (ms)", "Peak process RAM (MiB)", "Status"))
+            writer.writerows([spreadsheet_safe(record[key]) for key in keys] for record in records)
+        self.status.set("Results exported")
+
+
+def collect(runner, config, log_path):
+    # UniversalFAIRkit expects normal CLI arguments and writable console streams.
+    from contextlib import redirect_stderr, redirect_stdout
+    import traceback
+
+    sys.argv = [runner, "--config", config]
+    with open(log_path, "a", encoding="utf-8", buffering=1) as log:
+        with redirect_stdout(log), redirect_stderr(log):
+            try:
+                runpy.run_path(runner, run_name="__main__")
+            except SystemExit as exit_request:
+                if isinstance(exit_request.code, str):
+                    print(exit_request.code, file=sys.stderr)
+                    return 1
+                return exit_request.code or 0
+            except Exception:
+                traceback.print_exc()
+                return 1
+    return 0
+
+
+if __name__ == "__main__":
+    if len(sys.argv) == 5 and sys.argv[1] == "--collect":
+        raise SystemExit(collect(*sys.argv[2:]))
+    try:
+        Studio().mainloop()
+    except (OSError, ValueError, zipfile.BadZipFile) as error:
+        messagebox.showerror("Benchmark Studio", str(error))
+        raise SystemExit(1)
