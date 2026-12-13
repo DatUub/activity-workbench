@@ -288,10 +288,20 @@ def source_revision(source, ref):
 
 def release_link(source):
     parsed = urlsplit(source)
-    match = re.fullmatch(r"/([^/]+)/([^/]+)/releases/tag/(.+)", parsed.path)
-    if parsed.netloc.lower() == "github.com" and parsed.scheme == "https" and match:
-        owner, repo, tag = match.groups()
-        return f"https://github.com/{owner}/{repo}", unquote(tag)
+    if parsed.netloc.lower() == "github.com" and parsed.scheme == "https":
+        path = parsed.path.rstrip("/")
+        match = re.fullmatch(r"/([^/]+)/([^/]+)/releases/tag/(.+)", path)
+        if match:
+            owner, repo, tag = match.groups()
+            return f"https://github.com/{owner}/{repo}", unquote(tag)
+        match = re.fullmatch(r"/([^/]+)/([^/]+)/(?:tree|commit)/([^/]+)", path)
+        if match:
+            owner, repo, ref = match.groups()
+            return f"https://github.com/{owner}/{repo}", unquote(ref)
+        match = re.fullmatch(r"/([^/]+)/([^/]+)/(?:releases(?:/latest)?|tags|commits(?:/.*)?)", path)
+        if match:
+            owner, repo = match.groups()
+            return f"https://github.com/{owner}/{repo}", ""
     return source, ""
 
 

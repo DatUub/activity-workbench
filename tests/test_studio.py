@@ -303,6 +303,24 @@ class StudioTests(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     core.download_app_update(bad_info, dest_dir=Path(tmp))
 
+    def test_release_link_normalizes_github_subpaths(self):
+        self.assertEqual(
+            core.source_revision("https://github.com/motherforge/mothercore/releases", "v0.2.3"),
+            ("https://github.com/motherforge/mothercore", "v0.2.3"),
+        )
+        self.assertEqual(
+            core.source_revision("https://github.com/motherforge/mothercore/releases/latest", ""),
+            ("https://github.com/motherforge/mothercore", ""),
+        )
+        self.assertEqual(
+            core.source_revision("https://github.com/motherforge/mothercore/releases/tag/v0.2.3", ""),
+            ("https://github.com/motherforge/mothercore", "v0.2.3"),
+        )
+        self.assertEqual(
+            core.source_revision("https://github.com/motherforge/mothercore/tree/main", ""),
+            ("https://github.com/motherforge/mothercore", "main"),
+        )
+
     def test_windows_updater_script_is_plain_cmd(self):
         with tempfile.TemporaryDirectory() as tmp:
             script = core._write_windows_updater(Path(tmp) / "new.exe", Path(tmp) / "app.exe", 12345)
