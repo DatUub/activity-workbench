@@ -1978,11 +1978,29 @@ def scan_malware_defender(target, timeout=180):
 # ---------------------------------------------------------------------------
 
 def parse_semver(value):
-    match = re.fullmatch(r"v?(\d+(?:\.\d+){1,3})", str(value or "").strip())
+    match = re.fullmatch(r"v?(\d+(?:\.\d+){1,3})(?:-([0-9A-Za-z][0-9A-Za-z.-]*))?", str(value or "").strip())
     if not match:
         return None
     parts = tuple(int(p) for p in match.group(1).split("."))
     return parts + (0,) * (4 - len(parts))
+
+
+def version_key(value):
+    base = parse_semver(value)
+    if base is None:
+        return None
+    match = re.fullmatch(r"v?(\d+(?:\.\d+){1,3})(?:-([0-9A-Za-z][0-9A-Za-z.-]*))?", str(value or "").strip())
+    suffix = match.group(2)
+    if not suffix:
+        return base + (1, ())
+    pre = tuple((0, int(part), "") if part.isdigit() else (1, 0, part)
+                for part in re.split(r"[.-]", suffix))
+    return base + (0, pre)
+
+
+def is_prerelease_version(value):
+    match = re.fullmatch(r"v?(\d+(?:\.\d+){1,3})(?:-([0-9A-Za-z][0-9A-Za-z.-]*))?", str(value or "").strip())
+    return bool(match and match.group(2))
 
 
 def parse_sha256sums(text):
@@ -2058,7 +2076,9 @@ def check_app_update(current_version=APP_VERSION, repo=APP_REPO, timeout=12, loc
     tag = unquote(match.group(1))
     remote_ver = parse_semver(tag)
     local_ver = parse_semver(current_version)
-    if not remote_ver or not local_ver or remote_ver < local_ver:
+    remote_key = version_key(tag)
+    local_key = version_key(current_version)
+    if not remote_ver or not local_ver or remote_key < local_key:
         return None
     version = tag.lstrip("vV")
     asset_name = _platform_release_asset(version)
@@ -2073,7 +2093,7 @@ def check_app_update(current_version=APP_VERSION, repo=APP_REPO, timeout=12, loc
         except (OSError, urllib.error.URLError):
             expected_sha = ""
     hotfix = False
-    if remote_ver == local_ver:
+    if remote_key == local_key and not is_prerelease_version(current_version):
         if not getattr(sys, "frozen", False) and local_sha is None:
             return _check_git_source_update(repo=repo, timeout=timeout)
         installed = (local_sha if local_sha is not None else _installed_app_sha()).lower()
@@ -2141,20 +2161,38 @@ def _write_windows_updater(staged, target_exe, pid):
         f"set \"PID={int(pid)}\"\r\n"
         f"set \"SRC={staged}\"\r\n"
         f"set \"DST={target_exe}\"\r\n"
+        f"set \"OLD=%DST%.old-{token}\"\r\n"
+        f"set \"LOG=%TEMP%\\luna-update-{token}.log\"\r\n"
+        "echo [%date% %time%] updater start >> \"%LOG%\"\r\n"
         "for /L %%i in (1,1,30) do (\r\n"
         "  tasklist /FI \"PID eq %PID%\" 2>nul | find \"%PID%\" >nul\r\n"
         "  if errorlevel 1 goto :apply\r\n"
         "  ping -n 2 127.0.0.1 >nul\r\n"
         ")\r\n"
         ":apply\r\n"
-        "for /L %%i in (1,1,10) do (\r\n"
-        "  move /Y \"%SRC%\" \"%DST%\" >nul 2>&1\r\n"
+        "for %%F in (\"%DST%\") do set \"DSTNAME=%%~nxF\"\r\n"
+        "for %%F in (\"%OLD%\") do set \"OLDNAME=%%~nxF\"\r\n"
+        "ren \"%DST%\" \"%OLDNAME%\" >> \"%LOG%\" 2>&1\r\n"
+        "for /L %%i in (1,1,30) do (\r\n"
+        "  move /Y \"%SRC%\" \"%DST%\" >> \"%LOG%\" 2>&1\r\n"
         "  if not errorlevel 1 goto :launch\r\n"
         "  ping -n 2 127.0.0.1 >nul\r\n"
         ")\r\n"
+        "echo [%date% %time%] updater FAILED >> \"%LOG%\"\r\n"
+        "if exist \"%OLD%\" ren \"%OLD%\" \"%DSTNAME%\"\r\n"
+        "del \"%~f0\" >nul 2>&1\r\n"
         "exit /b 1\r\n"
         ":launch\r\n"
+        "echo [%date% %time%] updater launch >> \"%LOG%\"\r\n"
         "start \"\" \"%DST%\"\r\n"
+        "if not exist \"%OLD%\" goto :done\r\n"
+        "for /L %%i in (1,1,10) do (\r\n"
+        "  del \"%OLD%\" >> \"%LOG%\" 2>&1\r\n"
+        "  if not errorlevel 1 goto :done\r\n"
+        "  ping -n 2 127.0.0.1 >nul\r\n"
+        ")\r\n"
+        ":done\r\n"
+        "echo [%date% %time%] updater done >> \"%LOG%\"\r\n"
         "del \"%~f0\" >nul 2>&1\r\n"
     )
     atomic_text(script, body, "ascii")
