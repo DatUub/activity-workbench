@@ -91,25 +91,57 @@ class AssetSheet:
         return ImageTk.PhotoImage(photo)
 
     def tk_lunar_photo(self, size, background):
-        # No-Pillow fallback: the original photo, ungraded, with the left veil applied.
+        # No-Pillow fallback: approximate grade_lunar_orbit in pure Tk so the
+        # sunset grading and left veil still apply without Pillow. Tk 8.6 only
+        # offers per-pixel PhotoImage.get, so grade at half resolution (the
+        # AssetSheet cache then reuses this result for this size).
         width, height = size
         source = self.lunar_source
         scale = max(1, round(max(source.width() / width, source.height() / height)))
         photo = source.subsample(scale)
-        if background:
-            # Match the left-edge veil even when Pillow is unavailable.
-            bg = tuple(int(background[i:i + 2], 16) for i in (1, 3, 5))
-            opacity = [value / 255 for value in fade_opacity(photo.width()) if value]
-            left = []
-            for y in range(photo.height()):
-                row = []
-                for x, amount in enumerate(opacity):
-                    pixel = photo.get(x, y)
-                    row.append("#" + "".join(f"{round(a * amount + b * (1 - amount)):02x}"
-                                             for a, b in zip(bg, pixel)))
-                left.append("{" + " ".join(row) + "}")
-            photo.put(" ".join(left))
-        return photo
+        zoomed = min(photo.width(), photo.height()) > 100
+        if zoomed:
+            photo = photo.subsample(2)
+        w, h = photo.width(), photo.height()
+        bg = tuple(int(background[i:i + 2], 16) for i in (1, 3, 5)) if background else (0, 0, 0)
+        fade = fade_opacity(w)
+        sky_stops = ((0, "#12092B"), (.37, "#30134D"), (.67, "#9F295C"), (.85, "#ED704B"), (1, "#391537"))
+        sky_rows = []
+        for y in range(h):
+            hex_color = color_at(sky_stops, y / max(1, h - 1))
+            sky_rows.append(tuple(int(hex_color[i:i + 2], 16) for i in (1, 3, 5)))
+        black, mid, white = (22, 12, 49), (191, 80, 127), (169, 247, 255)
+        moon_table = []
+        for lum in range(256):
+            if lum <= 99:
+                mix = lum / 99
+                moon_table.append(tuple(round(black[c] + (mid[c] - black[c]) * mix) for c in range(3)))
+            else:
+                mix = (lum - 99) / 156
+                moon_table.append(tuple(round(mid[c] + (white[c] - mid[c]) * mix) for c in range(3)))
+        rows = []
+        get_pixel = photo.get
+        for y in range(h):
+            sky = sky_rows[y]
+            row = []
+            for x in range(w):
+                pixel = get_pixel(x, y)
+                r, g, b = pixel[:3]
+                lum = (r * 299 + g * 587 + b * 114) // 1000
+                moon = moon_table[lum]
+                detail = min(255, max(0, (lum - 9) * 4)) / 255
+                graded = []
+                for c, original in enumerate(pixel[:3]):
+                    blended = 0.87 * moon[c] + 0.13 * original
+                    graded.append(round(blended * detail + sky[c] * (1 - detail)))
+                amount = fade[x] / 255 if x < len(fade) else 0
+                if amount:
+                    graded = [round(bg[c] * amount + graded[c] * (1 - amount)) for c in range(3)]
+                row.append("#%02x%02x%02x" % tuple(graded))
+            rows.append("{" + " ".join(row) + "}")
+        output = tk.PhotoImage(width=w, height=h)
+        output.put(" ".join(rows))
+        return output.zoom(2, 2) if zoomed else output
 
     def tk_photo(self, name, size, background, tint, recolor=False):
         left, top, right, bottom = REGIONS[name]

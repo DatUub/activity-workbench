@@ -245,6 +245,8 @@ class Studio(tk.Tk):
         return self.theme.layout.home_layout == "stacked"
 
     def font(self, size, weight="normal", family="Segoe UI"):
+        if core.PLATFORM == "linux":
+            family = {"Segoe UI": "DejaVu Sans", "Consolas": "DejaVu Sans Mono"}.get(family, family)
         return family, size + self.theme.layout.font_delta, weight
 
     def configure_theme(self):
@@ -557,8 +559,11 @@ class Studio(tk.Tk):
         try:
             editor = getattr(self, "kit_editor", None)
             if self.page == "Settings" and alive(editor) and alive(getattr(self, "kit_file", None)):
+                self._editor_snapshot(editor)
+                history = getattr(self, "_kit_editor_history", {}) or {}
                 editor_view = (self.kit_file.get(), editor.get("1.0", "end-1c"), editor.index("insert"),
-                               editor.xview()[0], editor.yview()[0])
+                               editor.xview()[0], editor.yview()[0],
+                               list(history.get("states") or []), history.get("pos", 0))
             elif self.page == "Builds" and self.activity:
                 canvas = getattr(self, "build_canvas", None)
                 if alive(canvas) and alive(getattr(self, "build_filter", None)) and alive(getattr(self, "build_status", None)):
@@ -935,9 +940,9 @@ class Studio(tk.Tk):
                     hero.create_image(event.width - 1, event.height / 2, image=hero.picture, anchor="e", tags="art")
                 hero.create_line(0, 0, 0, 0, fill="#77bbd4", state="hidden", tags="glint")
                 hero.create_text(26, 57, anchor="w", text="LUNA Benchmark", fill=self.palette.text,
-                                 font=("Segoe UI", 30, "bold"))
+                                  font=self.font(30, "bold"))
                 hero.create_text(28, 92, anchor="w", text=self.project["name"], fill="#c1d5e6",
-                                 font=("Segoe UI", 12))
+                                  font=self.font(12))
             if self.moving_allowed():
                 self.paint_hero(time.monotonic() - self.hero_started)
             self.sync_motion()
@@ -974,7 +979,7 @@ class Studio(tk.Tk):
             controls.grid(row=0, column=1, sticky="nsew", padx=(7, 0))
         primary = self.button(controls, "▶   Run benchmark", lambda: self.run(True), True, action_style="Run")
         if not self.roomy:
-            primary.configure(font=("Segoe UI", 12, "bold"), pady=9)
+            primary.configure(font=self.font(12, "bold"), pady=9)
         primary.pack(fill="x", pady=(1, 9))
         if self.activity:
             names = core.queue(self.kit)
@@ -1522,6 +1527,98 @@ class Studio(tk.Tk):
             lines = stream.read().decode("utf-8", errors="replace").splitlines()
         return "\n".join(line.strip() for line in lines if line.strip())
 
+    def _editor_history_reset(self, editor):
+        history = getattr(self, "_kit_editor_history", None)
+        if history and history.get("timer"):
+            try:
+                self.after_cancel(history["timer"])
+            except tk.TclError:
+                pass
+        self._kit_editor_history = {
+            "editor": editor,
+            "states": [(editor.get("1.0", "end-1c"), editor.index("insert"))],
+            "pos": 0, "applying": False, "timer": None,
+        }
+
+    def _editor_snapshot(self, editor):
+        history = getattr(self, "_kit_editor_history", None)
+        if not history or history.get("editor") is not editor or history.get("applying"):
+            return
+        if history.get("timer"):
+            try:
+                self.after_cancel(history["timer"])
+            except tk.TclError:
+                pass
+            history["timer"] = None
+        try:
+            state = (editor.get("1.0", "end-1c"), editor.index("insert"))
+        except tk.TclError:
+            return
+        states = history["states"]
+        if states and states[history["pos"]] == state:
+            return
+        del states[history["pos"] + 1:]
+        states.append(state)
+        history["pos"] += 1
+        if len(states) > 100:
+            del states[0]
+            history["pos"] -= 1
+
+    def _editor_modified(self, editor):
+        history = getattr(self, "_kit_editor_history", None)
+        if not history or history.get("editor") is not editor:
+            return
+        try:
+            editor.edit_modified(False)
+        except tk.TclError:
+            return
+        if history.get("applying"):
+            return
+        if history.get("timer"):
+            try:
+                self.after_cancel(history["timer"])
+            except tk.TclError:
+                pass
+        history["timer"] = self.after(250, lambda: self._editor_snapshot(editor))
+
+    def _editor_apply_state(self, editor, state):
+        history = getattr(self, "_kit_editor_history", None)
+        if history:
+            history["applying"] = True
+        try:
+            editor.delete("1.0", "end")
+            editor.insert("1.0", state[0])
+            editor.mark_set("insert", state[1])
+        finally:
+            if history:
+                history["applying"] = False
+            try:
+                editor.edit_modified(False)
+            except tk.TclError:
+                pass
+
+    def _editor_undo(self, editor):
+        history = getattr(self, "_kit_editor_history", None)
+        if not history or history.get("editor") is not editor:
+            return
+        self._editor_snapshot(editor)
+        if history["pos"] <= 0:
+            return
+        history["pos"] -= 1
+        self._editor_apply_state(editor, history["states"][history["pos"]])
+        return "break"
+
+    def _editor_redo(self, editor):
+        history = getattr(self, "_kit_editor_history", None)
+        if not history or history.get("editor") is not editor:
+            return
+        self._editor_snapshot(editor)
+        if history["pos"] >= len(history["states"]) - 1:
+            return
+        history["pos"] += 1
+        self._editor_apply_state(editor, history["states"][history["pos"]])
+        return "break"
+
     def settings(self, editor_view=None):
         panel = self.card(self.body, "Kit configuration")
         panel.pack(fill="x", pady=(0, 10))
@@ -1568,10 +1665,16 @@ class Studio(tk.Tk):
         self.kit_editor = editor = tk.Text(
             box, bg=self.palette.side, fg=self.palette.text, insertbackground=self.palette.text, relief="flat",
             undo=True, wrap="none", font=self.font(11, family="Consolas")[:2], padx=10, pady=8)
+        self._editor_history_reset(editor)
+        editor.bind("<<Modified>>", lambda _: self._editor_modified(editor))
+        editor.bind("<Control-z>", lambda _: self._editor_undo(editor))
+        editor.bind("<Control-y>", lambda _: self._editor_redo(editor))
+        editor.bind("<Control-Shift-Z>", lambda _: self._editor_redo(editor))
         def load():
             editor.delete("1.0", "end")
             editor.insert("1.0", core.read_text(self.kit / files[picker.get()]))
             editor.edit_reset()
+            self._editor_history_reset(editor)
         def save_file():
             self.available()
             filename = files[picker.get()]
@@ -1597,10 +1700,14 @@ class Studio(tk.Tk):
         if editor_view is None:
             load()
         else:
-            filename, contents, cursor, x, y = editor_view
+            filename, contents, cursor, x, y = editor_view[:5]
             picker.set(filename)
             editor.insert("1.0", contents)
             editor.edit_reset()
+            self._editor_history_reset(editor)
+            if len(editor_view) > 5 and editor_view[5]:
+                self._kit_editor_history["states"] = list(editor_view[5])
+                self._kit_editor_history["pos"] = min(max(0, editor_view[6]), len(editor_view[5]) - 1)
             editor.mark_set("insert", cursor)
             editor.update_idletasks()
             editor.xview_moveto(x)
