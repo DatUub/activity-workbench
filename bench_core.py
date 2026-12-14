@@ -2089,18 +2089,22 @@ def parse_sha256sums(text):
 
 def _platform_release_asset(version):
     if WINDOWS:
-        return f"Benchmark-Studio-{version}-win-x64.exe"
+        return f"Benchmark-Studio-{version}-win-x64.zip"
     if PLATFORM == "linux":
         return f"LUNA-Benchmark-Studio-{version}-linux-x86_64.tar.gz"
     return ""
 
 
 def _installed_app_sha():
+    marker = DATA / "updates" / "installed-release-sha.txt"
     if getattr(sys, "frozen", False) and WINDOWS:
         exe = Path(sys.executable)
+        if marker.is_file():
+            return normalize_sha256(read_text(marker)).lower()
+        if (exe.parent / "_internal").is_dir():
+            return ""
         if exe.is_file():
             return file_sha256(exe).lower()
-    marker = DATA / "updates" / "installed-release-sha.txt"
     if marker.is_file():
         return normalize_sha256(read_text(marker)).lower()
     return ""
@@ -2152,7 +2156,9 @@ def check_app_update(current_version=APP_VERSION, repo=APP_REPO, timeout=12, loc
         assets = [a for a in (item.get("assets") or []) if isinstance(a, dict) and a.get("name")]
         chosen = next((a for a in assets if a.get("name") == preferred), None)
         if chosen is None and WINDOWS:
-            chosen = next((a for a in assets if str(a.get("name")).endswith("-win-x64.exe")), None)
+            chosen = next((a for a in assets if str(a.get("name")).endswith("-win-x64.zip")), None)
+            if chosen is None:
+                chosen = next((a for a in assets if str(a.get("name")).endswith("-win-x64.exe")), None)
         elif chosen is None and PLATFORM == "linux":
             chosen = next((a for a in assets if str(a.get("name")).endswith(".tar.gz")), None)
         asset_name = chosen["name"] if chosen else preferred
@@ -2252,17 +2258,23 @@ def download_app_update(update_info, dest_dir=None, progress=None, timeout=60):
     return target
 
 
-def _write_windows_updater(staged, target_exe, pid):
+def _write_windows_updater(staged, target_exe, pid, sha=""):
     token = uuid.uuid4().hex[:8]
     script = Path(tempfile.gettempdir()) / f"luna-update-{token}.cmd"
-    # Plain-text batch script: wait for current PID, replace EXE, relaunch, self-delete.
+    target_exe = Path(target_exe)
+    install_dir = target_exe.parent
+    marker = DATA / "updates" / "installed-release-sha.txt"
+    # Plain-text batch script: wait for current PID, swap install folder, relaunch, self-delete.
     body = (
         "@echo off\r\n"
         "setlocal\r\n"
         f"set \"PID={int(pid)}\"\r\n"
         f"set \"SRC={staged}\"\r\n"
-        f"set \"DST={target_exe}\"\r\n"
+        f"set \"DST={install_dir}\"\r\n"
+        f"set \"DSTEXE={target_exe}\"\r\n"
         f"set \"OLD=%DST%.old-{token}\"\r\n"
+        f"set \"MARKER={marker}\"\r\n"
+        f"set \"SHA={sha}\"\r\n"
         f"set \"LOG=%TEMP%\\luna-update-{token}.log\"\r\n"
         "echo [%date% %time%] updater start >> \"%LOG%\"\r\n"
         "for /L %%i in (1,1,30) do (\r\n"
@@ -2273,31 +2285,56 @@ def _write_windows_updater(staged, target_exe, pid):
         ":apply\r\n"
         "for %%F in (\"%DST%\") do set \"DSTNAME=%%~nxF\"\r\n"
         "for %%F in (\"%OLD%\") do set \"OLDNAME=%%~nxF\"\r\n"
+        "if not exist \"%DSTEXE%\" goto :fail\r\n"
+        "if not exist \"%DST%\\_internal\" goto :fail\r\n"
         "ren \"%DST%\" \"%OLDNAME%\" >> \"%LOG%\" 2>&1\r\n"
-        "for /L %%i in (1,1,30) do (\r\n"
-        "  move /Y \"%SRC%\" \"%DST%\" >> \"%LOG%\" 2>&1\r\n"
-        "  if not errorlevel 1 goto :launch\r\n"
-        "  ping -n 2 127.0.0.1 >nul\r\n"
-        ")\r\n"
-        "echo [%date% %time%] updater FAILED >> \"%LOG%\"\r\n"
-        "if exist \"%OLD%\" ren \"%OLD%\" \"%DSTNAME%\"\r\n"
-        "del \"%~f0\" >nul 2>&1\r\n"
-        "exit /b 1\r\n"
-        ":launch\r\n"
+        "robocopy \"%SRC%\" \"%DST%\" /E /R:3 /W:1 /NFL /NDL /NJH >> \"%LOG%\" 2>&1\r\n"
+        "if errorlevel 8 goto :fail\r\n"
+        "if not \"%SHA%\"==\"\" (>\"%MARKER%\" echo %SHA%)\r\n"
         "echo [%date% %time%] updater launch >> \"%LOG%\"\r\n"
-        "start \"\" \"%DST%\"\r\n"
+        "start \"\" \"%DSTEXE%\"\r\n"
         "if not exist \"%OLD%\" goto :done\r\n"
         "for /L %%i in (1,1,10) do (\r\n"
-        "  del \"%OLD%\" >> \"%LOG%\" 2>&1\r\n"
-        "  if not errorlevel 1 goto :done\r\n"
+        "  rmdir /S /Q \"%OLD%\" >> \"%LOG%\" 2>&1\r\n"
+        "  if not exist \"%OLD%\" goto :done\r\n"
         "  ping -n 2 127.0.0.1 >nul\r\n"
         ")\r\n"
         ":done\r\n"
         "echo [%date% %time%] updater done >> \"%LOG%\"\r\n"
         "del \"%~f0\" >nul 2>&1\r\n"
+        "exit /b 0\r\n"
+        ":fail\r\n"
+        "echo [%date% %time%] updater FAILED >> \"%LOG%\"\r\n"
+        "if not exist \"%DST%\" if exist \"%OLD%\" ren \"%OLD%\" \"%DSTNAME%\"\r\n"
+        "del \"%~f0\" >nul 2>&1\r\n"
+        "exit /b 1\r\n"
     )
     atomic_text(script, body, "ascii")
     return script
+
+
+def _extract_update_zip(zip_path):
+    zip_path = Path(zip_path)
+    updates = DATA / "updates"
+    updates.mkdir(parents=True, exist_ok=True)
+    root = Path(tempfile.mkdtemp(prefix=f"{zip_path.stem}-extracted-", dir=updates))
+    try:
+        with zipfile.ZipFile(zip_path) as archive:
+            archive.extractall(root)
+        appdir = root if (root / "Benchmark Studio.exe").is_file() else None
+        if appdir is None:
+            candidates = [folder for folder in root.iterdir()
+                          if folder.is_dir() and (folder / "Benchmark Studio.exe").is_file()]
+            if len(candidates) == 1:
+                appdir = candidates[0]
+        if appdir is None:
+            raise RuntimeError("Update package does not contain Benchmark Studio.exe.")
+        if not (appdir / "_internal").is_dir():
+            raise RuntimeError("Update package is not a folder build (missing _internal folder).")
+        return appdir
+    except BaseException:
+        shutil.rmtree(root, ignore_errors=True)
+        raise
 
 
 def _apply_linux_update(archive_path, target_exe):
@@ -2336,7 +2373,18 @@ def apply_app_update(downloaded_path=None, *, target_exe=None, pid=None):
             raise RuntimeError("Downloaded update file is missing.")
         exe = Path(target_exe or sys.executable).resolve()
         if WINDOWS:
-            script = _write_windows_updater(Path(downloaded_path).resolve(), exe, pid or os.getpid())
+            if not (exe.parent / "_internal").is_dir():
+                raise RuntimeError(
+                    "This update is a folder build; your current install is a single-file build. "
+                    "Download it manually from the releases page."
+                )
+            appdir = _extract_update_zip(Path(downloaded_path).resolve())
+            try:
+                sha = file_sha256(Path(downloaded_path)).lower()
+                script = _write_windows_updater(appdir, exe, pid or os.getpid(), sha=sha)
+            except BaseException:
+                shutil.rmtree(appdir, ignore_errors=True)
+                raise
             subprocess.Popen(["cmd.exe", "/c", str(script)], creationflags=HIDDEN, close_fds=True)
             return "restarting"
         if PLATFORM == "linux":
