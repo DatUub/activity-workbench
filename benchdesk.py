@@ -343,15 +343,15 @@ class Studio(tk.Tk):
             self.nav[name] = (button, indicator)
         self.separator(self.sidebar).pack(fill="x", pady=(14 if self.roomy else 18, 12))
         caption = self.palette.accent if self.roomy else self.palette.muted
-        self.label(self.sidebar, "Bench kit", 10, caption, True).pack(anchor="w", pady=(0, 7))
-        self.project_picker = ttk.Combobox(self.sidebar, state="readonly", width=15)
-        self.project_picker.pack(fill="x")
-        self.project_picker.bind("<<ComboboxSelected>>", self.switch_project)
-        self.label(self.sidebar, "Theme", 10, caption, True).pack(anchor="w", pady=(10, 7))
+        self.label(self.sidebar, "Theme", 10, caption, True).pack(anchor="w", pady=(0, 7))
         self.theme_picker = ttk.Combobox(self.sidebar, state="readonly", width=15, values=list(THEMES))
         self.theme_picker.set(theme_name(self.state.get("theme")))
         self.theme_picker.pack(fill="x")
         self.theme_picker.bind("<<ComboboxSelected>>", lambda _: self.safely(self.switch_theme))
+        self.label(self.sidebar, "Bench kit", 10, caption, True).pack(anchor="w", pady=(10, 7))
+        self.project_picker = ttk.Combobox(self.sidebar, state="readonly", width=15)
+        self.project_picker.pack(fill="x")
+        self.project_picker.bind("<<ComboboxSelected>>", self.switch_project)
         self.button(self.sidebar, "+ Add bench kit", self.choose_kit).pack(fill="x", pady=(8, 0))
         options = {"font": self.font(10)} if self.roomy else {}
         tk.Label(self.sidebar, textvariable=self.status, bg=self.palette.side, fg=self.palette.muted,
