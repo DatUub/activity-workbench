@@ -12,6 +12,10 @@ To rebuild the executable, install the collector dependencies and PyInstaller in
 
 Use **Settings → Animate launcher** to turn splash, Home, and navigation motion on or off. Launcher motion pauses while a benchmark is running.
 
+## Themes
+
+The sidebar **Theme** picker above the Bench kit selector switches between **Lunar Dark** (default) and **Vice City Nights** live, with no restart. The choice is saved as the `theme` key in `projects.json`; older builds ignore the unknown key. Vice City Nights grades the existing `assets/lunar-orbit.png` artwork at runtime (that asset must ship with the build — the frozen spec includes it — and Pillow gives the graded result; without Pillow the Tk fallback shows the original photo with the same left fade). Switching themes rebuilds the current page; the Settings editor’s undo history starts fresh after a switch.
+
 ## Linux
 
 Extract the Linux x64 archive and run `./luna-benchmark-studio` from a graphical desktop session. The portable build targets Ubuntu 22.04 or newer and compatible x86-64 distributions with glibc 2.35 or newer. The launcher keeps project settings under `${XDG_DATA_HOME:-~/.local/share}/benchmark-studio`.

@@ -17,7 +17,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 import bench_core as core
-from bench_art import fade_opacity
+from bench_art import Image as ArtImage, fade_opacity, grade_lunar_orbit
 from benchdesk import DEFAULT_THEME, THEMES, theme_name
 
 
@@ -47,6 +47,16 @@ class StudioTests(unittest.TestCase):
         opacity = fade_opacity(100)
         self.assertEqual((opacity[0], opacity[29], opacity[58], opacity[-1]), (255, 64, 0, 0))
         self.assertEqual(opacity, sorted(opacity, reverse=True))
+
+    def test_grade_lunar_orbit_tiny_sizes(self):
+        if ArtImage is None:
+            self.skipTest("Pillow unavailable")
+        source = ArtImage.new("RGB", (32, 16), (128, 128, 128))
+        for size in [(1, 1), (16, 1), (100, 50)]:
+            with self.subTest(size=size):
+                graded = grade_lunar_orbit(source, size)
+                self.assertEqual(graded.size, size)
+                self.assertEqual(graded.mode, "RGBA")
 
     def test_theme_registry_keeps_the_legacy_palette_and_layout(self):
         self.assertEqual(list(THEMES), ["Lunar Dark", "Vice City Nights"])

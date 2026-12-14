@@ -34,6 +34,7 @@ class AssetSheet:
     def __init__(self, path):
         self.directory = Path(path).parent
         self.lunar_source = None
+        self._lunar_failed = False
         self._photo_cache = {}
         if Image is None:
             self.source = tk.PhotoImage(file=path)
@@ -44,21 +45,29 @@ class AssetSheet:
     def photo(self, name, size, *, background=None, tint=None, recolor=False):
         key = (name, tuple(size), background, tint, recolor)
         if key not in self._photo_cache:
+            if len(self._photo_cache) >= 64:
+                self._photo_cache.pop(next(iter(self._photo_cache)))
             self._photo_cache[key] = self._make_photo(name, size, background=background, tint=tint, recolor=recolor)
         return self._photo_cache[key]
 
     def _make_photo(self, name, size, *, background=None, tint=None, recolor=False):
         if name == "lunar_orbit":
-            if self.lunar_source is None:
-                path = self.directory / "lunar-orbit.png"
+            try:
+                if self.lunar_source is None and not self._lunar_failed:
+                    path = self.directory / "lunar-orbit.png"
+                    if Image is None:
+                        self.lunar_source = tk.PhotoImage(file=path)
+                    else:
+                        with Image.open(path) as source:
+                            self.lunar_source = source.convert("RGB")
+                if self.lunar_source is None:
+                    raise OSError("lunar-orbit.png unavailable")
                 if Image is None:
-                    self.lunar_source = tk.PhotoImage(file=path)
-                else:
-                    with Image.open(path) as source:
-                        self.lunar_source = source.convert("RGB")
-            if Image is None:
-                return self.tk_lunar_photo(size, background)
-            photo = grade_lunar_orbit(self.lunar_source, size)
+                    return self.tk_lunar_photo(size, background)
+                photo = grade_lunar_orbit(self.lunar_source, size)
+            except Exception:
+                self._lunar_failed = True
+                return self._make_photo("hero", size, background=background)
         elif Image is None:
             return self.tk_photo(name, size, background, tint, recolor)
         elif name == "desktop":
@@ -82,6 +91,7 @@ class AssetSheet:
         return ImageTk.PhotoImage(photo)
 
     def tk_lunar_photo(self, size, background):
+        # No-Pillow fallback: the original photo, ungraded, with the left veil applied.
         width, height = size
         source = self.lunar_source
         scale = max(1, round(max(source.width() / width, source.height() / height)))
@@ -158,22 +168,13 @@ def color_at(stops, fraction):
     return stops[-1][1]
 
 
-def gradient_photo(width, colors, photo=None):
-    stops = tuple((i / max(1, len(colors) - 1), color) for i, color in enumerate(colors))
-    ramp = [color_at(stops, i / max(1, width - 1)) for i in range(width)]
-    photo = photo or tk.PhotoImage()
-    photo.configure(width=width, height=1)
-    photo.put("{" + " ".join(ramp) + "}")
-    return photo
-
-
 def gradient_logo(path, size):
     stops = ((0, "#35E0FF"), (.38, "#FF3E9A"), (.72, "#FF8A3D"), (1, "#FFD166"))
 
     def rows(width, height):
         for y in range(height):
             # The square source has blank margins. Fit the diagonal to the mark.
-            yield [color_at(stops, max(0, 2 * (.55 * x / (width - 1) + .45 * y / (height - 1)) - .5))
+            yield [color_at(stops, max(0, 2 * (.55 * x / max(1, width - 1) + .45 * y / max(1, height - 1)) - .5))
                    for x in range(width)]
 
     if Image is None:

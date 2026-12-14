@@ -177,6 +177,7 @@ class Studio(tk.Tk):
         self.messages = queue.Queue()
         self.hang_queue = queue.Queue()
         self.crash_banner = None
+        self.crash_banner_bar = None
         self.update_messages = queue.Queue()
         self.update_cache = {}
         self.visibility_cache = {}
@@ -272,6 +273,8 @@ class Studio(tk.Tk):
                         background=p.panel, foreground=p.text)
         style.map("Treeview.Heading", background=[("active", p.select)])
         style.configure("Vertical.TScrollbar", background=p.select, troughcolor=p.field, arrowcolor=p.muted)
+        if self.roomy:
+            style.configure("Horizontal.TScrollbar", background=p.select, troughcolor=p.field, arrowcolor=p.muted)
         for option, value in (("background", p.field), ("foreground", p.text),
                               ("selectBackground", p.select), ("selectForeground", p.text)):
             self.option_add(f"*TCombobox*Listbox.{option}", value)
@@ -285,7 +288,11 @@ class Studio(tk.Tk):
             child.destroy()
         self.sidebar.configure(bg=self.palette.side, width=layout.sidebar_width, padx=layout.sidebar_padding,
                                highlightbackground=self.palette.line)
-        self.logo_image = self.logo()
+        try:
+            self.logo_image = self.logo()
+        except Exception:
+            self.logo_image = tk.PhotoImage(width=1, height=1)
+            self.logo_image.transparency_set(0, 0)
         tk.Label(self.sidebar, image=self.logo_image, bg=self.palette.side, bd=0).pack(pady=(1, 14))
         self.separator(self.sidebar).pack(fill="x", pady=(0, 15))
         self.nav = {}
@@ -323,6 +330,8 @@ class Studio(tk.Tk):
 
     def load_library(self):
         saved = core.read_json(core.DATA / "projects.json")
+        if not isinstance(saved, dict):
+            saved = None
         self.theme = THEMES[theme_name((saved or {}).get("theme"))]
         self.animate_launcher = bool((saved or {}).get("animate_launcher", True))
         if saved is not None and not self.animate_launcher:
@@ -458,9 +467,13 @@ class Studio(tk.Tk):
         # original mark, including its antialiased edges, sits directly on the sidebar.
         asset = core.APP / "assets" / "luna-logo.png"
         if self.roomy:
-            if "vice" not in self._logo_cache:
-                self._logo_cache["vice"] = gradient_logo(asset, self.theme.layout.logo_size)
-            return self._logo_cache["vice"]
+            try:
+                key = ("vice", self.theme.layout.logo_size)
+                if key not in self._logo_cache:
+                    self._logo_cache[key] = gradient_logo(asset, self.theme.layout.logo_size)
+                return self._logo_cache[key]
+            except Exception:
+                pass  # fall through to the monochrome rendering below
         try:
             from PIL import Image, ImageTk
         except ImportError:
@@ -497,9 +510,9 @@ class Studio(tk.Tk):
         return tk.Label(parent, text=text, bg=parent.cget("bg"), fg=color or self.palette.text,
                         font=self.font(size, "bold" if bold else "normal"), anchor="w", justify="left")
 
-    def button(self, parent, text, action, primary=False, danger=False, *, gradient=None):
+    def button(self, parent, text, action, primary=False, danger=False, *, action_style=None):
         command = lambda: self.safely(action)
-        if self.roomy and gradient:
+        if self.roomy and action_style:
             # Solid colours only: ttk gradient image elements are re-scaled by Tk on
             # every repaint, which made navigation/switching lag badly at high DPI.
             return tk.Button(parent, text=text, command=command, cursor="hand2",
@@ -507,10 +520,10 @@ class Studio(tk.Tk):
                              activeforeground=self.palette.action_text,
                              activebackground=self.palette.action_pressed,
                              disabledforeground=self.palette.disabled, relief="flat", bd=0,
-                             highlightthickness=1, highlightbackground=self.palette.accent,
+                             highlightthickness=2, highlightbackground=self.palette.accent,
                              highlightcolor=self.palette.accent, takefocus=True,
-                             font=self.font(14 if gradient == "Run" else 10, "bold"),
-                             padx=14, pady=13 if gradient == "Run" else 7 + self.theme.layout.font_delta)
+                             font=self.font(14 if action_style == "Run" else 10, "bold"),
+                             padx=14, pady=13 if action_style == "Run" else 7 + self.theme.layout.font_delta)
         p = self.palette
         fg = p.action_text if primary else p.danger if danger else p.text
         return tk.Button(parent, text=text, command=command, cursor="hand2",
@@ -533,11 +546,68 @@ class Studio(tk.Tk):
             self.project[key] = self.field_values.get(key, {}).get(value, value)
         core.write_json(core.DATA / "projects.json", self.state)
 
+    def _theme_view_capture(self):
+        def alive(widget):
+            try:
+                return widget is not None and widget.winfo_exists()
+            except tk.TclError:
+                return False
+
+        editor_view = build_view = result_view = None
+        try:
+            editor = getattr(self, "kit_editor", None)
+            if self.page == "Settings" and alive(editor) and alive(getattr(self, "kit_file", None)):
+                editor_view = (self.kit_file.get(), editor.get("1.0", "end-1c"), editor.index("insert"),
+                               editor.xview()[0], editor.yview()[0])
+            elif self.page == "Builds" and self.activity:
+                canvas = getattr(self, "build_canvas", None)
+                if alive(canvas) and alive(getattr(self, "build_filter", None)) and alive(getattr(self, "build_status", None)):
+                    self.find_build = self.build_filter.get()
+                    build_view = canvas.yview()[0], self.build_status.cget("text")
+            elif self.page == "Results":
+                rows = getattr(self, "result_rows", None)
+                controls = (getattr(self, "scope", None), getattr(self, "metric", None), getattr(self, "pass_filter", None))
+                if alive(rows) and all(alive(widget) for widget in controls):
+                    result_view = (controls[0].get(), controls[1].get(), controls[2].get(), rows.selection())
+        except (AttributeError, tk.TclError, ValueError):
+            pass
+        return editor_view, build_view, result_view
+
+    def _theme_view_restore(self, build_view, result_view):
+        def alive(widget):
+            try:
+                return widget is not None and widget.winfo_exists()
+            except tk.TclError:
+                return False
+
+        try:
+            canvas = getattr(self, "build_canvas", None)
+            status = getattr(self, "build_status", None)
+            if build_view is not None and alive(canvas) and alive(status):
+                canvas.yview_moveto(build_view[0])
+                status.configure(text=build_view[1])
+        except (AttributeError, tk.TclError, ValueError):
+            pass
+        try:
+            rows = getattr(self, "result_rows", None)
+            controls = (getattr(self, "scope", None), getattr(self, "metric", None), getattr(self, "pass_filter", None))
+            if result_view is not None and alive(rows) and all(alive(widget) for widget in controls):
+                *values, selected = result_view
+                for widget, value in zip(controls, values):
+                    if value in widget.cget("values"):
+                        widget.set(value)
+                self.update_results()
+                rows.selection_set([item for item in selected if rows.exists(item)])
+        except (AttributeError, tk.TclError, ValueError):
+            pass
+
     def switch_theme(self):
         previous = self.state.get("theme")
+        previous_theme = self.theme
         choice = theme_name(self.theme_picker.get())
         if THEMES[choice] is self.theme:
             return
+        editor_view, build_view, result_view = self._theme_view_capture()
         self.state["theme"] = choice
         try:
             self.save()
@@ -549,38 +619,50 @@ class Studio(tk.Tk):
             self.theme_picker.set(theme_name(previous))
             raise
 
-        editor_view = None
-        build_view = None
-        result_view = None
-        editor = getattr(self, "kit_editor", None)
-        if self.page == "Settings" and editor and editor.winfo_exists():
-            editor_view = (self.kit_file.get(), editor.get("1.0", "end-1c"), editor.index("insert"),
-                           editor.xview()[0], editor.yview()[0])
-        elif self.page == "Builds" and self.activity and self.build_canvas.winfo_exists():
-            self.find_build = self.build_filter.get()
-            build_view = self.build_canvas.yview()[0], self.build_status.cget("text")
-        elif self.page == "Results" and self.result_rows.winfo_exists():
-            result_view = (self.scope.get(), self.metric.get(), self.pass_filter.get(),
-                           self.result_rows.selection())
+        def rebuild(theme):
+            self.theme = theme
+            self.configure_theme()
+            cache = getattr(getattr(self, "art", None), "_photo_cache", None)
+            if isinstance(cache, dict):
+                cache.clear()
+            self.build_sidebar()
+            for widget in (self.right, self.main, self.update_banner):
+                widget.configure(bg=self.palette.bg)
+            self._recolor_crash_banner()
+            self.render_app_update_banner()
+            self.show(self.page, restyle=True, editor_view=editor_view)
+            self._theme_view_restore(build_view, result_view)
 
-        self.theme = THEMES[choice]
-        self.configure_theme()
-        self.build_sidebar()
-        for widget in (self.right, self.main, self.update_banner):
-            widget.configure(bg=self.palette.bg)
-        self.render_app_update_banner()
-        self.show(self.page, restyle=True, editor_view=editor_view)
-        if build_view is not None:
-            self.build_canvas.yview_moveto(build_view[0])
-            self.build_status.configure(text=build_view[1])
-        if result_view is not None:
-            *values, selected = result_view
-            for widget, value in zip((self.scope, self.metric, self.pass_filter), values):
-                if value in widget.cget("values"):
-                    widget.set(value)
-            self.update_results()
-            self.result_rows.selection_set([item for item in selected if self.result_rows.exists(item)])
-        self.theme_picker.focus_set()
+        try:
+            rebuild(THEMES[choice])
+        except Exception:
+            self.theme = previous_theme
+            if previous is None:
+                self.state.pop("theme", None)
+            else:
+                self.state["theme"] = previous
+            try:
+                self.save()
+            except Exception:
+                pass
+            try:
+                rebuild(previous_theme)
+            except Exception:
+                pass
+            try:
+                self.theme_picker.set(theme_name(previous))
+            except Exception:
+                pass
+            raise
+
+        editor = getattr(self, "kit_editor", None)
+        if editor_view is not None and editor is not None:
+            try:
+                editor.focus_set()
+            except tk.TclError:
+                self.theme_picker.focus_set()
+        else:
+            self.theme_picker.focus_set()
 
     def update_projects(self):
         self.project_picker.configure(values=[p["name"] for p in self.state["projects"]])
@@ -669,7 +751,7 @@ class Studio(tk.Tk):
             value = next((label for label, stored in options.items() if stored == value), value)
         self.fields[key] = var = tk.StringVar(value=value)
         if picker:
-            self.button(row, "Browse", lambda: self.pick(var, picker), primary=self.roomy).pack(side="right", padx=(7, 0))
+            self.button(row, "Browse", lambda: self.pick(var, picker)).pack(side="right", padx=(7, 0))
         if options is None:
             widget = ttk.Entry(row, textvariable=var)
         else:
@@ -751,11 +833,25 @@ class Studio(tk.Tk):
             return
         bar = tk.Frame(self.right, bg=self.palette.panel, padx=14, pady=8,
                        highlightbackground=self.palette.danger, highlightthickness=1)
+        self.crash_banner_bar = bar
         self.crash_banner = self.label(
             bar, f"Last session ended in a GPU hang (driver reset at {result['hang']}) — check run logs.",
             10, self.palette.danger, True)
         self.crash_banner.pack(anchor="w")
         bar.pack(side="top", fill="x", padx=25, pady=(12, 0), before=self.main)
+
+    def _recolor_crash_banner(self):
+        def alive(widget):
+            try:
+                return widget is not None and widget.winfo_exists()
+            except tk.TclError:
+                return False
+        bar = getattr(self, "crash_banner_bar", None)
+        if alive(bar):
+            bar.configure(bg=self.palette.panel, highlightbackground=self.palette.danger)
+            label = getattr(self, "crash_banner", None)
+            if alive(label):
+                label.configure(bg=self.palette.panel, fg=self.palette.danger)
 
     def poll_hardware(self):
         self.hardware_timer = None
@@ -812,22 +908,31 @@ class Studio(tk.Tk):
             if self.roomy:
                 size = (max(16, round(event.width * .82 / 16) * 16), max(1, event.height))
                 if getattr(hero, "art_size", None) != size:
-                    hero.art_size = size
-                    hero.picture = self.art.photo("lunar_orbit", size, background=self.palette.field)
-                hero.create_image(event.width - 1, event.height / 2, image=hero.picture, anchor="e", tags="art")
+                    try:
+                        hero.picture = self.art.photo("lunar_orbit", size, background=self.palette.field)
+                        hero.art_size = size
+                    except Exception:
+                        hero.picture = None
+                if hero.picture is not None:
+                    hero.create_image(event.width - 1, event.height / 2, image=hero.picture, anchor="e", tags="art")
                 title = hero.create_text(26, 58, anchor="w", text="LUNA Benchmark", fill=self.palette.text,
                                          font=self.font(30, "bold"), tags="caption")
-                edge = hero.bbox(title)[2] + 20
+                title_box = hero.bbox(title)
+                edge = (title_box[2] if title_box else event.width * .6) + 20
                 hero.create_text(28, 103, anchor="w", text=self.project["name"], fill=self.palette.muted,
                                  width=max(1, edge - 28), font=self.font(12), tags="caption")
                 sunset_foreground(hero, event.width, event.height, edge, self.palette.accent)
                 hero.tag_raise("caption")
             else:
-                size = (max(1, round(event.width * .69)), max(1, event.height + 16))
+                size = (max(16, round(event.width * .69 / 16) * 16), max(1, event.height + 16))
                 if getattr(hero, "art_size", None) != size:
-                    hero.art_size = size
-                    hero.picture = self.art.photo("hero", size, background=self.palette.field)
-                hero.create_image(event.width - 1, event.height / 2, image=hero.picture, anchor="e", tags="art")
+                    try:
+                        hero.picture = self.art.photo("hero", size, background=self.palette.field)
+                        hero.art_size = size
+                    except Exception:
+                        hero.picture = None
+                if hero.picture is not None:
+                    hero.create_image(event.width - 1, event.height / 2, image=hero.picture, anchor="e", tags="art")
                 hero.create_line(0, 0, 0, 0, fill="#77bbd4", state="hidden", tags="glint")
                 hero.create_text(26, 57, anchor="w", text="LUNA Benchmark", fill=self.palette.text,
                                  font=("Segoe UI", 30, "bold"))
@@ -867,7 +972,7 @@ class Studio(tk.Tk):
             specs.pack(fill="x")
         else:
             controls.grid(row=0, column=1, sticky="nsew", padx=(7, 0))
-        primary = self.button(controls, "▶   Run benchmark", lambda: self.run(True), True, gradient="Run")
+        primary = self.button(controls, "▶   Run benchmark", lambda: self.run(True), True, action_style="Run")
         if not self.roomy:
             primary.configure(font=("Segoe UI", 12, "bold"), pady=9)
         primary.pack(fill="x", pady=(1, 9))
@@ -917,7 +1022,7 @@ class Studio(tk.Tk):
         self.field(inputs, "Tag or commit", "ref")
         actions = tk.Frame(inputs, bg=self.palette.panel)
         actions.pack(anchor="e", pady=(6, 0))
-        self.button(actions, "Save project", self.save_notice, gradient="Action").pack(side="left")
+        self.button(actions, "Save project", self.save_notice, action_style="Action").pack(side="left")
         if self.activity:
             self.button(actions, "Browse review list",
                         lambda: self.open_add_source_dialog(focus_review=True)).pack(side="left", padx=(8, 0))
@@ -1440,7 +1545,7 @@ class Studio(tk.Tk):
         self.button(output_actions, "Open run logs", self.open_run_logs).pack(side="left", padx=7)
         if self.activity:
             self.button(output_actions, "Copy current ZIPs", self.copy_current_zips).pack(side="left", padx=7)
-        self.button(output_actions, "Save project", self.save_notice, gradient="Action").pack(side="right")
+        self.button(output_actions, "Save project", self.save_notice, action_style="Action").pack(side="right")
         preferences = output_actions
         if self.roomy:
             preferences = tk.Frame(panel, bg=self.palette.panel)
@@ -1450,7 +1555,7 @@ class Studio(tk.Tk):
         ttk.Checkbutton(preferences, text="Auto-update app", variable=auto_upd,
                         command=lambda: self.safely(lambda: self.set_auto_update(auto_upd.get()))).pack(side="right", padx=7)
         pre = tk.BooleanVar(self, value=(self.update_channel == "prerelease"))
-        ttk.Checkbutton(output_actions, text="Include prerelease updates", variable=pre,
+        ttk.Checkbutton(preferences, text="Include prerelease updates", variable=pre,
                         command=lambda: self.safely(lambda: self.set_update_channel("prerelease" if pre.get() else "stable"))).pack(side="right", padx=7)
         motion = tk.BooleanVar(self, value=self.animate_launcher)
         ttk.Checkbutton(preferences, text="Animate launcher", variable=motion,
@@ -1481,7 +1586,7 @@ class Studio(tk.Tk):
         picker.bind("<<ComboboxSelected>>", lambda _: self.safely(load))
         actions = tk.Frame(box, bg=self.palette.panel)
         actions.pack(side="bottom", fill="x", pady=(8, 0))
-        self.button(actions, "Save kit settings", save_file, True, gradient="KitSave").pack(side="left")
+        self.button(actions, "Save kit settings", save_file, True, action_style="KitSave").pack(side="left")
         self.button(actions, "Open kit folder", lambda: core.open_path(self.kit)).pack(side="left", padx=8)
         scroll = ttk.Scrollbar(box, orient="vertical", command=editor.yview)
         scroll.pack(side="right", fill="y")
