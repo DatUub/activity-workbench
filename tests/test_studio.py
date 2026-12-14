@@ -637,6 +637,49 @@ class StudioTests(unittest.TestCase):
         self.assertIn("$ErrorActionPreference = 'Continue'", script)
         self.assertNotIn("'-fSL',", script)
 
+    def test_parse_semver_four_segment(self):
+        self.assertEqual(core.parse_semver("0.1.3.1"), (0, 1, 3, 1))
+        self.assertGreater(core.version_key("0.1.3.1"), core.version_key("0.1.3"))
+        self.assertLess(core.version_key("0.1.3.1"), core.version_key("0.1.4"))
+        self.assertEqual(core.parse_semver("0.1.3.1-beta.1"), (0, 1, 3, 1))
+
+    def test_open_path_stringifies(self):
+        if not core.WINDOWS:
+            self.skipTest("Windows only")
+        target = Path("C:/Users/x/AppData/Local/Benchmark Studio/kits/abc")
+        with mock.patch("os.startfile") as startfile:
+            core.open_path(target)
+        startfile.assert_called_once_with(str(target))
+
+    def test_parse_gpu_hang_events(self):
+        result = core.parse_gpu_hang_events([
+            {"id": 153, "time": "2026-12-14T19:06:52"},
+            {"id": 41, "time": "2026-12-14T19:56:00"},
+        ])
+        self.assertIsNotNone(result)
+        self.assertEqual(result["boot"], "2026-12-14T19:56:00")
+        self.assertEqual(result["hang"], "2026-12-14T19:06:52")
+        self.assertIsNone(core.parse_gpu_hang_events([{"id": 153, "time": "2026-12-14T19:06:52"}]))
+        self.assertIsNone(core.parse_gpu_hang_events([
+            {"id": 41, "time": "2026-12-15T03:00:00"},
+            {"id": 153, "time": "2026-12-14T19:00:00"},
+        ]))
+
+    def test_start_activity_non_elevated_hidden(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with mock.patch("subprocess.Popen") as popen_mock:
+                core.start_activity(root, "", "", elevated=False, fresh=False)
+                popen_mock.assert_called_once()
+                self.assertEqual(popen_mock.call_args.kwargs.get("creationflags"), core.HIDDEN)
+            with mock.patch("subprocess.Popen") as popen_mock:
+                core.start_activity(root, "", "", elevated=True, fresh=False)
+                popen_mock.assert_called_once()
+                self.assertEqual(popen_mock.call_args.kwargs.get("creationflags"), core.HIDDEN)
+            body = core.read_text(root / "scripts" / ".luna-run.ps1")
+            self.assertNotIn("Read-Host", body)
+            self.assertIn("icacls", body)
+
     def test_windows_updater_script_is_plain_cmd(self):
         with tempfile.TemporaryDirectory() as tmp:
             script = core._write_windows_updater(Path(tmp) / "new.exe", Path(tmp) / "app.exe", 12345)

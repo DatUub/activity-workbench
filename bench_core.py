@@ -257,8 +257,13 @@ def native_environment(overrides=None):
 
 def open_path(path):
     if WINDOWS:
-        os.startfile(path)
-        return
+        target = str(path)
+        try:
+            os.startfile(target)
+            return
+        except OSError:
+            subprocess.Popen(["explorer", target], creationflags=HIDDEN)
+            return
     opener = shutil.which("xdg-open")
     if not opener:
         raise ValueError(f"Open this location in your file manager: {path}")
@@ -1434,21 +1439,20 @@ try {
         }
     }
     & '.\Start-Bench.ps1' -Code $d.code -Only $d.only
+    try { foreach ($grantDir in 'results','zips','gamelogs') { if (Test-Path -LiteralPath $grantDir) { icacls $grantDir /grant "$($env.USERNAME):(OI)(CI)R" /T /Q | Out-Null } } } catch {}
     if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) {
         Write-Host "Benchmark exited with code $LASTEXITCODE." -ForegroundColor Red
-        Read-Host 'Press Enter to close'
         exit $LASTEXITCODE
     }
 } catch {
     Write-Host $_ -ForegroundColor Red
-    Read-Host 'Press Enter to close'
     exit 1
 }
 """
     atomic_text(launcher_path, body, "utf-8-sig")
     args = ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(launcher_path)]
     if not elevated:
-        return subprocess.Popen([POWERSHELL, *args], cwd=root, creationflags=CREATE_CONSOLE)
+        return subprocess.Popen([POWERSHELL, *args], cwd=root, creationflags=HIDDEN)
     # Windows PowerShell 5.1 Start-Process joins -ArgumentList without quoting spaces, so quote -File explicitly.
     quoted_file = '"' + str(launcher_path).replace('"', '""') + '"'
     escaped = quoted_file.replace("'", "''")
@@ -1678,15 +1682,19 @@ def result_records(file_names, read, group, run):
         memory_trace = (csv_series(read("samples.csv"), "elapsed_s", "process_rss_mib") if tag == "run"
                         else csv_series(read(tag + ".mem.csv"), "t", "game_ws_mb"))
         memory = [value for _, value in memory_trace]
-        records.append({"label": f"{run} / {tag}", "scope": group, "pass": tag,
-                        "capture": number(frame.get("avg_fps", summary.get("frametime_avg_fps"))),
-                        "game": number(summary.get("avg_fps")),
-                        "p99": number(frame.get("p99_ms", summary.get("p99_ms"))),
-                        "ram": number(summary.get("ram_ws_peak_mb", max(memory, default=None))),
-                        "game_trace": game_trace, "ram_trace": memory_trace,
-                        "status": ("Crashed" if summary.get("crashed") else
-                                   "World not reached" if summary.get("reached_world") is False else
-                                   f"Exit {summary['exit_code']}" if summary.get("exit_code") else "Recorded")})
+        record = {"label": f"{run} / {tag}", "scope": group, "pass": tag,
+                  "capture": number(frame.get("avg_fps", summary.get("frametime_avg_fps"))),
+                  "game": number(summary.get("avg_fps")),
+                  "p99": number(frame.get("p99_ms", summary.get("p99_ms"))),
+                  "ram": number(summary.get("ram_ws_peak_mb", max(memory, default=None))),
+                  "game_trace": game_trace, "ram_trace": memory_trace,
+                  "status": ("Crashed" if summary.get("crashed") else
+                             "World not reached" if summary.get("reached_world") is False else
+                             f"Exit {summary['exit_code']}" if summary.get("exit_code") else "Recorded")}
+        for key in ("watched_pid", "watched_proc", "last_title"):
+            if key in summary:
+                record[key] = summary[key]
+        records.append(record)
     return records
 
 
@@ -2013,6 +2021,63 @@ def is_prerelease_version(value):
     return bool(match and match.group(2))
 
 
+def parse_gpu_hang_events(rows):
+    boots, hangs = [], []
+    for row in rows or []:
+        if not isinstance(row, dict):
+            continue
+        try:
+            event_id = int(row.get("id"))
+        except (TypeError, ValueError):
+            continue
+        stamp = str(row.get("time") or "").strip()
+        if not stamp:
+            continue
+        if event_id == 41:
+            boots.append(stamp)
+        elif event_id == 153:
+            hangs.append(stamp)
+    if not boots:
+        return None
+    boot = max(boots)
+    try:
+        boot_dt = datetime.fromisoformat(boot).replace(tzinfo=None)
+    except ValueError:
+        return None
+    latest = None
+    for stamp in hangs:
+        try:
+            hang_dt = datetime.fromisoformat(stamp).replace(tzinfo=None)
+        except ValueError:
+            continue
+        if hang_dt < boot_dt and (boot_dt - hang_dt).total_seconds() <= 21600:
+            if latest is None or stamp > latest:
+                latest = stamp
+    if latest is None:
+        return None
+    return {"boot": boot, "hang": latest}
+
+
+def last_gpu_hang():
+    if not WINDOWS:
+        return None
+    script = ("Get-WinEvent -FilterHashtable @{LogName='System';Id=41,153} -MaxEvents 8 "
+              "-EA SilentlyContinue | ForEach-Object { [pscustomobject]@{id=$_.Id; "
+              "time=$_.TimeCreated.ToString('o')} } | ConvertTo-Json -Compress")
+    try:
+        proc = subprocess.run([POWERSHELL, "-NoProfile", "-NonInteractive", "-Command", script],
+                              capture_output=True, text=True, timeout=8,
+                              creationflags=HIDDEN, check=False)
+        raw = (proc.stdout or "").strip()
+        if not raw:
+            return None
+        data = json.loads(raw)
+        rows = data if isinstance(data, list) else [data]
+        return parse_gpu_hang_events(row for row in rows if isinstance(row, dict))
+    except Exception:
+        return None
+
+
 def parse_sha256sums(text):
     hashes = {}
     for line in (text or "").splitlines():
@@ -2280,6 +2345,14 @@ def apply_app_update(downloaded_path=None, *, target_exe=None, pid=None):
             raise RuntimeError("Local Git changes detected; commit or stash them before auto-updating.")
         subprocess.run(["git", "-C", str(APP), "pull", "--ff-only"], check=True,
                        creationflags=HIDDEN, env=native_environment())
-        subprocess.Popen([sys.executable, str(APP / "benchdesk.py")], cwd=APP, env=native_environment())
+        if WINDOWS:
+            pythonw = Path(sys.executable).with_name("pythonw.exe")
+            if pythonw.is_file():
+                subprocess.Popen([str(pythonw), str(APP / "benchdesk.py")], cwd=APP, env=native_environment())
+            else:
+                subprocess.Popen([sys.executable, str(APP / "benchdesk.py")], cwd=APP,
+                                 env=native_environment(), creationflags=HIDDEN)
+        else:
+            subprocess.Popen([sys.executable, str(APP / "benchdesk.py")], cwd=APP, env=native_environment())
         return "restarting"
     raise RuntimeError("Auto-update requires a standalone build or a Git checkout.")
