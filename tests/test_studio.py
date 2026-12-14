@@ -181,6 +181,34 @@ class StudioTests(unittest.TestCase):
             )
             self.assertEqual(manifest["presentmon"], manifest["presentmon"].upper())
 
+    def test_configure_activity_rejects_non_intel_presentmon(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            temp_root = Path(tmp)
+            project = import_bundled_kit(temp_root)
+            work = temp_root / "work"
+            work.mkdir()
+            project["build_dir"] = str(work)
+            game_exe = temp_root / "game.exe"
+            game_exe.write_bytes(b"game-data")
+            project["game"] = str(game_exe)
+
+            # FrameView-style pick: pinned hash comes from the kit manifest
+            fake_pm = temp_root / "FrameViewPM.exe"
+            fake_pm.write_bytes(b"frameview-presentmon")
+            project["presentmon"] = str(fake_pm)
+            with self.assertRaisesRegex(ValueError, "pinned Intel PresentMon"):
+                core.configure_activity(project)
+
+            # Exact pinned Intel build passes and is written to config.ps1
+            intel_pm = temp_root / "PresentMon.exe"
+            intel_pm.write_bytes(b"official-intel-presentmon")
+            project["expected_sha256"] = {
+                "presentmon": hashlib.sha256(b"official-intel-presentmon").hexdigest().upper(),
+            }
+            project["presentmon"] = str(intel_pm)
+            root, _work = core.configure_activity(project)
+            self.assertIn(str(intel_pm), (root / "config.ps1").read_text(encoding="utf-8-sig"))
+
     def test_scan_malware_defender_states(self):
         with tempfile.TemporaryDirectory() as tmp:
             sample = Path(tmp) / "test.exe"
@@ -391,6 +419,13 @@ class StudioTests(unittest.TestCase):
         self.assertEqual(core.parse_semver("v0.1.2"), (0, 1, 2, 0))
         self.assertLess(core.parse_semver("0.1.1"), core.parse_semver("v0.1.2"))
         self.assertIsNone(core.parse_semver("not-a-version"))
+        self.assertEqual(core.parse_semver("0.1.3-beta.1"), (0, 1, 3, 0))
+        self.assertLess(core.version_key("0.1.3-beta.1"), core.version_key("0.1.3-beta.2"))
+        self.assertLess(core.version_key("0.1.3-beta.2"), core.version_key("0.1.3"))
+        self.assertLess(core.version_key("0.1.2"), core.version_key("0.1.3-beta.1"))
+        self.assertIs(core.is_prerelease_version("0.1.3-beta.1"), True)
+        self.assertIs(core.is_prerelease_version("0.1.3"), False)
+        self.assertIs(core.is_prerelease_version("not-a-version"), False)
 
         sha = "a" * 64
         parsed = core.parse_sha256sums(f"{sha}  Benchmark-Studio-0.1.2-win-x64.exe\n")
@@ -447,6 +482,13 @@ class StudioTests(unittest.TestCase):
                 self.assertIsNotNone(hotfix)
                 self.assertTrue(hotfix["hotfix"])
                 self.assertIn("new fix", hotfix["version"])
+                # Beta newer than latest stable -> no downgrade offer
+                self.assertIsNone(core.check_app_update(current_version="0.9.10-beta.1"))
+                # Beta of the same version graduates to stable via normal offer, never hotfix
+                grad = core.check_app_update(current_version="0.9.9-beta.1", local_sha="1" * 64)
+                self.assertIsNotNone(grad)
+                self.assertFalse(grad["hotfix"])
+                self.assertEqual(grad["version"], "0.9.9")
 
                 downloaded = core.download_app_update(info, dest_dir=Path(tmp))
                 self.assertEqual(downloaded.read_bytes(), payload)
@@ -455,6 +497,73 @@ class StudioTests(unittest.TestCase):
                 downloaded.unlink()
                 with self.assertRaises(RuntimeError):
                     core.download_app_update(bad_info, dest_dir=Path(tmp))
+
+    def test_app_update_channel_prerelease(self):
+        stable_asset = core._platform_release_asset("0.9.9")
+        beta_asset = core._platform_release_asset("0.9.10-beta.1")
+        beta_url = f"https://example.test/{beta_asset}"
+        stable_url = f"https://example.test/{stable_asset}"
+        beta_sha = "a" * 64
+        stable_sha = "b" * 64
+        releases_body = json.dumps([
+            {"tag_name": "v0.9.10-beta.1", "draft": False, "prerelease": True,
+             "assets": [{"name": beta_asset, "browser_download_url": beta_url}]},
+            {"tag_name": "v0.9.9", "draft": False, "prerelease": False,
+             "assets": [{"name": stable_asset, "browser_download_url": stable_url}]},
+        ]).encode("utf-8")
+        sums_body = f"{beta_sha}  {beta_asset}\n{stable_sha}  {stable_asset}\n".encode("utf-8")
+
+        class FakeResp:
+            def __init__(self, url, data=b""):
+                self._url = url
+                self._data = data
+                self._pos = 0
+                self.headers = {"Content-Length": str(len(data))}
+
+            def geturl(self):
+                return self._url
+
+            def read(self, n=-1):
+                if n < 0:
+                    chunk, self._pos = self._data[self._pos:], len(self._data)
+                    return chunk
+                chunk = self._data[self._pos:self._pos + n]
+                self._pos += len(chunk)
+                return chunk
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        def fake_urlopen(req, timeout=12):
+            url = req.full_url if hasattr(req, "full_url") else str(req)
+            if "api.github.com" in url and "/releases" in url and not url.endswith("/SHA256SUMS.txt"):
+                return FakeResp(url, releases_body)
+            if url.endswith("/SHA256SUMS.txt"):
+                return FakeResp(url, sums_body)
+            if url.endswith("/releases/latest"):
+                return FakeResp("https://github.com/ScikuVRC/luna-benchmark-studio/releases/tag/v0.9.9")
+            return FakeResp(url, b"")
+
+        with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            info = core.check_app_update(current_version="0.9.9", channel="prerelease")
+            self.assertIsNotNone(info)
+            self.assertEqual(info["version"], "0.9.10-beta.1")
+            self.assertFalse(info["hotfix"])
+            self.assertEqual(info["asset_name"], beta_asset)
+            self.assertEqual(info["asset_url"], beta_url)
+            self.assertEqual(info["sha256"], beta_sha)
+            self.assertIsNone(core.check_app_update(current_version="0.9.10-beta.1", local_sha=beta_sha, channel="prerelease"))
+            hot = core.check_app_update(current_version="0.9.10-beta.1", local_sha="1" * 64, channel="prerelease")
+            self.assertIsNotNone(hot)
+            self.assertTrue(hot["hotfix"])
+            self.assertIsNone(core.check_app_update(current_version="0.9.10-beta.2", channel="prerelease"))
+            grad = core.check_app_update(current_version="0.9.9-beta.1", local_sha="1" * 64)
+            self.assertIsNotNone(grad)
+            self.assertEqual(grad["version"], "0.9.9")
+            self.assertFalse(grad["hotfix"])
 
     def test_release_link_normalizes_github_subpaths(self):
         self.assertEqual(
@@ -536,6 +645,9 @@ class StudioTests(unittest.TestCase):
                 self.assertIn('set "PID=12345"', content)
                 self.assertNotIn("EncodedCommand", content)
                 self.assertNotIn("FromBase64String", content)
+                self.assertIn(".old-", content)
+                self.assertIn("luna-update-", content)
+                self.assertIn('ren "%DST%"', content)
             finally:
                 script.unlink(missing_ok=True)
 

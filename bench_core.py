@@ -26,7 +26,7 @@ from datetime import datetime
 from pathlib import Path, PurePosixPath
 from urllib.parse import unquote, urlsplit
 
-APP_VERSION = "0.1.2"
+APP_VERSION = "0.1.3-beta.3"
 APP_REPO = "ScikuVRC/luna-benchmark-studio"
 APP = Path(__file__).resolve().parent
 BUNDLE = APP / "assets" / "activity-bench-kit.zip"
@@ -795,6 +795,16 @@ def configure_activity(project, game_required=True):
     pm = project["presentmon"]
     if pm and (not Path(pm).is_absolute() or not Path(pm).is_file()):
         raise ValueError("Pick an existing PresentMon executable.")
+    if pm:
+        pinned = normalize_sha256((project.get("expected_sha256") or {}).get("presentmon", ""))
+        if not pinned:
+            pinned = activity_sha_manifest(root).get("presentmon", "")
+        if pinned and file_sha256(pm) != pinned:
+            raise ValueError(
+                "Picked PresentMon does not match the pinned Intel PresentMon SHA-256 "
+                f"({pinned}). NVIDIA FrameView PresentMon exits silently and records no "
+                "frames; pick the official Intel PresentMon build instead."
+            )
     config = root / "config.ps1"
     updated = read_text(config)
     for key, value in {"GameExe": project["game"], "BuildsDir": str(work), "BenchPresentMon": pm}.items():
@@ -1978,11 +1988,29 @@ def scan_malware_defender(target, timeout=180):
 # ---------------------------------------------------------------------------
 
 def parse_semver(value):
-    match = re.fullmatch(r"v?(\d+(?:\.\d+){1,3})", str(value or "").strip())
+    match = re.fullmatch(r"v?(\d+(?:\.\d+){1,3})(?:-([0-9A-Za-z][0-9A-Za-z.-]*))?", str(value or "").strip())
     if not match:
         return None
     parts = tuple(int(p) for p in match.group(1).split("."))
     return parts + (0,) * (4 - len(parts))
+
+
+def version_key(value):
+    base = parse_semver(value)
+    if base is None:
+        return None
+    match = re.fullmatch(r"v?(\d+(?:\.\d+){1,3})(?:-([0-9A-Za-z][0-9A-Za-z.-]*))?", str(value or "").strip())
+    suffix = match.group(2)
+    if not suffix:
+        return base + (1, ())
+    pre = tuple((0, int(part), "") if part.isdigit() else (1, 0, part)
+                for part in re.split(r"[.-]", suffix))
+    return base + (0, pre)
+
+
+def is_prerelease_version(value):
+    match = re.fullmatch(r"v?(\d+(?:\.\d+){1,3})(?:-([0-9A-Za-z][0-9A-Za-z.-]*))?", str(value or "").strip())
+    return bool(match and match.group(2))
 
 
 def parse_sha256sums(text):
@@ -2038,30 +2066,57 @@ def _check_git_source_update(repo=APP_REPO, timeout=12):
     return None
 
 
-def check_app_update(current_version=APP_VERSION, repo=APP_REPO, timeout=12, local_sha=None):
-    latest_url = f"https://github.com/{repo}/releases/latest"
+def check_app_update(current_version=APP_VERSION, repo=APP_REPO, timeout=12, local_sha=None, channel="stable"):
     headers = {"User-Agent": f"LUNA-Benchmark-Studio/{current_version}"}
-    req = urllib.request.Request(latest_url, method="HEAD", headers=headers)
-    try:
+    prerelease = str(channel or "").strip().lower() in ("prerelease", "pre-release", "beta", "preview", "all")
+    asset_url_override = ""
+    if prerelease:
+        api_url = f"https://api.github.com/repos/{repo}/releases?per_page=30"
+        api_headers = {**headers, "Accept": "application/vnd.github+json"}
+        req = urllib.request.Request(api_url, headers=api_headers)
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            final_url = resp.geturl()
-    except urllib.error.HTTPError as err:
-        if err.code == 405:
-            req = urllib.request.Request(latest_url, headers=headers)
+            releases = json.loads(resp.read().decode("utf-8", errors="replace"))
+        if not isinstance(releases, list):
+            return None
+        item = next((r for r in releases if isinstance(r, dict) and not r.get("draft") and r.get("tag_name")), None)
+        if not item:
+            return None
+        tag = item["tag_name"]
+        version = tag.lstrip("vV")
+        preferred = _platform_release_asset(version)
+        assets = [a for a in (item.get("assets") or []) if isinstance(a, dict) and a.get("name")]
+        chosen = next((a for a in assets if a.get("name") == preferred), None)
+        if chosen is None and WINDOWS:
+            chosen = next((a for a in assets if str(a.get("name")).endswith("-win-x64.exe")), None)
+        elif chosen is None and PLATFORM == "linux":
+            chosen = next((a for a in assets if str(a.get("name")).endswith(".tar.gz")), None)
+        asset_name = chosen["name"] if chosen else preferred
+        asset_url_override = (chosen.get("browser_download_url") or "") if chosen else ""
+    else:
+        latest_url = f"https://github.com/{repo}/releases/latest"
+        req = urllib.request.Request(latest_url, method="HEAD", headers=headers)
+        try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 final_url = resp.geturl()
-        else:
-            raise
-    match = re.search(r"/releases/tag/([^/?#]+)$", urlsplit(final_url).path)
-    if not match:
-        return _check_git_source_update(repo=repo, timeout=timeout)
-    tag = unquote(match.group(1))
+        except urllib.error.HTTPError as err:
+            if err.code == 405:
+                req = urllib.request.Request(latest_url, headers=headers)
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    final_url = resp.geturl()
+            else:
+                raise
+        match = re.search(r"/releases/tag/([^/?#]+)$", urlsplit(final_url).path)
+        if not match:
+            return _check_git_source_update(repo=repo, timeout=timeout)
+        tag = unquote(match.group(1))
+        version = tag.lstrip("vV")
+        asset_name = _platform_release_asset(version)
     remote_ver = parse_semver(tag)
     local_ver = parse_semver(current_version)
-    if not remote_ver or not local_ver or remote_ver < local_ver:
+    remote_key = version_key(tag)
+    local_key = version_key(current_version)
+    if not remote_ver or not local_ver or remote_key < local_key:
         return None
-    version = tag.lstrip("vV")
-    asset_name = _platform_release_asset(version)
     base = f"https://github.com/{repo}/releases/download/{tag}"
     expected_sha = ""
     if asset_name:
@@ -2069,11 +2124,12 @@ def check_app_update(current_version=APP_VERSION, repo=APP_REPO, timeout=12, loc
             sums_req = urllib.request.Request(f"{base}/SHA256SUMS.txt", headers=headers)
             with urllib.request.urlopen(sums_req, timeout=timeout) as resp:
                 sums_text = resp.read(65536).decode("utf-8", errors="replace")
-            expected_sha = parse_sha256sums(sums_text).get(asset_name, "")
+            sums = parse_sha256sums(sums_text)
+            expected_sha = sums.get(asset_name) or sums.get(_platform_release_asset(version)) or ""
         except (OSError, urllib.error.URLError):
             expected_sha = ""
     hotfix = False
-    if remote_ver == local_ver:
+    if remote_key == local_key:
         if not getattr(sys, "frozen", False) and local_sha is None:
             return _check_git_source_update(repo=repo, timeout=timeout)
         installed = (local_sha if local_sha is not None else _installed_app_sha()).lower()
@@ -2086,7 +2142,7 @@ def check_app_update(current_version=APP_VERSION, repo=APP_REPO, timeout=12, loc
         "hotfix": hotfix,
         "release_url": f"https://github.com/{repo}/releases/tag/{tag}",
         "asset_name": asset_name,
-        "asset_url": f"{base}/{asset_name}" if asset_name else "",
+        "asset_url": asset_url_override or (f"{base}/{asset_name}" if asset_name else ""),
         "sha256": expected_sha,
     }
 
@@ -2141,20 +2197,38 @@ def _write_windows_updater(staged, target_exe, pid):
         f"set \"PID={int(pid)}\"\r\n"
         f"set \"SRC={staged}\"\r\n"
         f"set \"DST={target_exe}\"\r\n"
+        f"set \"OLD=%DST%.old-{token}\"\r\n"
+        f"set \"LOG=%TEMP%\\luna-update-{token}.log\"\r\n"
+        "echo [%date% %time%] updater start >> \"%LOG%\"\r\n"
         "for /L %%i in (1,1,30) do (\r\n"
         "  tasklist /FI \"PID eq %PID%\" 2>nul | find \"%PID%\" >nul\r\n"
         "  if errorlevel 1 goto :apply\r\n"
         "  ping -n 2 127.0.0.1 >nul\r\n"
         ")\r\n"
         ":apply\r\n"
-        "for /L %%i in (1,1,10) do (\r\n"
-        "  move /Y \"%SRC%\" \"%DST%\" >nul 2>&1\r\n"
+        "for %%F in (\"%DST%\") do set \"DSTNAME=%%~nxF\"\r\n"
+        "for %%F in (\"%OLD%\") do set \"OLDNAME=%%~nxF\"\r\n"
+        "ren \"%DST%\" \"%OLDNAME%\" >> \"%LOG%\" 2>&1\r\n"
+        "for /L %%i in (1,1,30) do (\r\n"
+        "  move /Y \"%SRC%\" \"%DST%\" >> \"%LOG%\" 2>&1\r\n"
         "  if not errorlevel 1 goto :launch\r\n"
         "  ping -n 2 127.0.0.1 >nul\r\n"
         ")\r\n"
+        "echo [%date% %time%] updater FAILED >> \"%LOG%\"\r\n"
+        "if exist \"%OLD%\" ren \"%OLD%\" \"%DSTNAME%\"\r\n"
+        "del \"%~f0\" >nul 2>&1\r\n"
         "exit /b 1\r\n"
         ":launch\r\n"
+        "echo [%date% %time%] updater launch >> \"%LOG%\"\r\n"
         "start \"\" \"%DST%\"\r\n"
+        "if not exist \"%OLD%\" goto :done\r\n"
+        "for /L %%i in (1,1,10) do (\r\n"
+        "  del \"%OLD%\" >> \"%LOG%\" 2>&1\r\n"
+        "  if not errorlevel 1 goto :done\r\n"
+        "  ping -n 2 127.0.0.1 >nul\r\n"
+        ")\r\n"
+        ":done\r\n"
+        "echo [%date% %time%] updater done >> \"%LOG%\"\r\n"
         "del \"%~f0\" >nul 2>&1\r\n"
     )
     atomic_text(script, body, "ascii")

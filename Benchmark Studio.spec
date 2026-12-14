@@ -1,5 +1,6 @@
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import re
 import sys
 
 from PIL import Image
@@ -22,7 +23,8 @@ if windows:
         VarStruct,
         VSVersionInfo,
     )
-    parts = tuple(int(p) for p in APP_VERSION.split(".")) + (0,)
+    _vm = re.match(r"(\d+)\.(\d+)\.(\d+)", APP_VERSION)
+    parts = tuple(int(p) for p in _vm.groups()) + (0,) if _vm else (0, 0, 0, 0)
     version_tuple = (parts + (0, 0, 0, 0))[:4]
     version_str = ".".join(str(p) for p in version_tuple)
     version_info = VSVersionInfo(
