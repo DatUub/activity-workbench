@@ -419,6 +419,13 @@ class StudioTests(unittest.TestCase):
         self.assertEqual(core.parse_semver("v0.1.2"), (0, 1, 2, 0))
         self.assertLess(core.parse_semver("0.1.1"), core.parse_semver("v0.1.2"))
         self.assertIsNone(core.parse_semver("not-a-version"))
+        self.assertEqual(core.parse_semver("0.1.3-beta.1"), (0, 1, 3, 0))
+        self.assertLess(core.version_key("0.1.3-beta.1"), core.version_key("0.1.3-beta.2"))
+        self.assertLess(core.version_key("0.1.3-beta.2"), core.version_key("0.1.3"))
+        self.assertLess(core.version_key("0.1.2"), core.version_key("0.1.3-beta.1"))
+        self.assertIs(core.is_prerelease_version("0.1.3-beta.1"), True)
+        self.assertIs(core.is_prerelease_version("0.1.3"), False)
+        self.assertIs(core.is_prerelease_version("not-a-version"), False)
 
         sha = "a" * 64
         parsed = core.parse_sha256sums(f"{sha}  Benchmark-Studio-0.1.2-win-x64.exe\n")
@@ -475,6 +482,13 @@ class StudioTests(unittest.TestCase):
                 self.assertIsNotNone(hotfix)
                 self.assertTrue(hotfix["hotfix"])
                 self.assertIn("new fix", hotfix["version"])
+                # Beta newer than latest stable -> no downgrade offer
+                self.assertIsNone(core.check_app_update(current_version="0.9.10-beta.1"))
+                # Beta of the same version graduates to stable via normal offer, never hotfix
+                grad = core.check_app_update(current_version="0.9.9-beta.1", local_sha="1" * 64)
+                self.assertIsNotNone(grad)
+                self.assertFalse(grad["hotfix"])
+                self.assertEqual(grad["version"], "0.9.9")
 
                 downloaded = core.download_app_update(info, dest_dir=Path(tmp))
                 self.assertEqual(downloaded.read_bytes(), payload)
@@ -564,6 +578,9 @@ class StudioTests(unittest.TestCase):
                 self.assertIn('set "PID=12345"', content)
                 self.assertNotIn("EncodedCommand", content)
                 self.assertNotIn("FromBase64String", content)
+                self.assertIn(".old-", content)
+                self.assertIn("luna-update-", content)
+                self.assertIn('ren "%DST%"', content)
             finally:
                 script.unlink(missing_ok=True)
 
