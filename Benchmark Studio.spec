@@ -75,12 +75,19 @@ with TemporaryDirectory(prefix="luna-icon-") as temporary:
     exe = EXE(
         python_archive,
         analysis.scripts,
-        analysis.binaries,
-        analysis.datas,
+        exclude_binaries=True,
         name="Benchmark Studio" if windows else "luna-benchmark-studio",
         icon=str(icon_path) if windows else None,
         version=version_info,
         uac_admin=False,
         console=False,
+        upx=False,
+    )
+    coll = COLLECT(
+        exe,
+        analysis.binaries,
+        analysis.datas,
+        name="Benchmark Studio" if windows else "luna-benchmark-studio",
+        strip=False,
         upx=False,
     )

@@ -26,7 +26,7 @@ from datetime import datetime
 from pathlib import Path, PurePosixPath
 from urllib.parse import unquote, urlsplit
 
-APP_VERSION = "0.1.3"
+APP_VERSION = '0.1.4'
 APP_REPO = "ScikuVRC/luna-benchmark-studio"
 APP = Path(__file__).resolve().parent
 BUNDLE = APP / "assets" / "activity-bench-kit.zip"
@@ -257,8 +257,13 @@ def native_environment(overrides=None):
 
 def open_path(path):
     if WINDOWS:
-        os.startfile(path)
-        return
+        target = str(path)
+        try:
+            os.startfile(target)
+            return
+        except OSError:
+            subprocess.Popen(["explorer", target], creationflags=HIDDEN)
+            return
     opener = shutil.which("xdg-open")
     if not opener:
         raise ValueError(f"Open this location in your file manager: {path}")
@@ -1434,21 +1439,20 @@ try {
         }
     }
     & '.\Start-Bench.ps1' -Code $d.code -Only $d.only
+    try { foreach ($grantDir in 'results','zips','gamelogs') { if (Test-Path -LiteralPath $grantDir) { icacls $grantDir /grant "$($env.USERNAME):(OI)(CI)R" /T /Q | Out-Null } } } catch {}
     if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) {
         Write-Host "Benchmark exited with code $LASTEXITCODE." -ForegroundColor Red
-        Read-Host 'Press Enter to close'
         exit $LASTEXITCODE
     }
 } catch {
     Write-Host $_ -ForegroundColor Red
-    Read-Host 'Press Enter to close'
     exit 1
 }
 """
     atomic_text(launcher_path, body, "utf-8-sig")
     args = ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(launcher_path)]
     if not elevated:
-        return subprocess.Popen([POWERSHELL, *args], cwd=root, creationflags=CREATE_CONSOLE)
+        return subprocess.Popen([POWERSHELL, *args], cwd=root, creationflags=HIDDEN)
     # Windows PowerShell 5.1 Start-Process joins -ArgumentList without quoting spaces, so quote -File explicitly.
     quoted_file = '"' + str(launcher_path).replace('"', '""') + '"'
     escaped = quoted_file.replace("'", "''")
@@ -1678,15 +1682,19 @@ def result_records(file_names, read, group, run):
         memory_trace = (csv_series(read("samples.csv"), "elapsed_s", "process_rss_mib") if tag == "run"
                         else csv_series(read(tag + ".mem.csv"), "t", "game_ws_mb"))
         memory = [value for _, value in memory_trace]
-        records.append({"label": f"{run} / {tag}", "scope": group, "pass": tag,
-                        "capture": number(frame.get("avg_fps", summary.get("frametime_avg_fps"))),
-                        "game": number(summary.get("avg_fps")),
-                        "p99": number(frame.get("p99_ms", summary.get("p99_ms"))),
-                        "ram": number(summary.get("ram_ws_peak_mb", max(memory, default=None))),
-                        "game_trace": game_trace, "ram_trace": memory_trace,
-                        "status": ("Crashed" if summary.get("crashed") else
-                                   "World not reached" if summary.get("reached_world") is False else
-                                   f"Exit {summary['exit_code']}" if summary.get("exit_code") else "Recorded")})
+        record = {"label": f"{run} / {tag}", "scope": group, "pass": tag,
+                  "capture": number(frame.get("avg_fps", summary.get("frametime_avg_fps"))),
+                  "game": number(summary.get("avg_fps")),
+                  "p99": number(frame.get("p99_ms", summary.get("p99_ms"))),
+                  "ram": number(summary.get("ram_ws_peak_mb", max(memory, default=None))),
+                  "game_trace": game_trace, "ram_trace": memory_trace,
+                  "status": ("Crashed" if summary.get("crashed") else
+                             "World not reached" if summary.get("reached_world") is False else
+                             f"Exit {summary['exit_code']}" if summary.get("exit_code") else "Recorded")}
+        for key in ("watched_pid", "watched_proc", "last_title"):
+            if key in summary:
+                record[key] = summary[key]
+        records.append(record)
     return records
 
 
@@ -2013,6 +2021,63 @@ def is_prerelease_version(value):
     return bool(match and match.group(2))
 
 
+def parse_gpu_hang_events(rows):
+    boots, hangs = [], []
+    for row in rows or []:
+        if not isinstance(row, dict):
+            continue
+        try:
+            event_id = int(row.get("id"))
+        except (TypeError, ValueError):
+            continue
+        stamp = str(row.get("time") or "").strip()
+        if not stamp:
+            continue
+        if event_id == 41:
+            boots.append(stamp)
+        elif event_id == 153:
+            hangs.append(stamp)
+    if not boots:
+        return None
+    boot = max(boots)
+    try:
+        boot_dt = datetime.fromisoformat(boot).replace(tzinfo=None)
+    except ValueError:
+        return None
+    latest = None
+    for stamp in hangs:
+        try:
+            hang_dt = datetime.fromisoformat(stamp).replace(tzinfo=None)
+        except ValueError:
+            continue
+        if hang_dt < boot_dt and (boot_dt - hang_dt).total_seconds() <= 21600:
+            if latest is None or stamp > latest:
+                latest = stamp
+    if latest is None:
+        return None
+    return {"boot": boot, "hang": latest}
+
+
+def last_gpu_hang():
+    if not WINDOWS:
+        return None
+    script = ("Get-WinEvent -FilterHashtable @{LogName='System';Id=41,153} -MaxEvents 8 "
+              "-EA SilentlyContinue | ForEach-Object { [pscustomobject]@{id=$_.Id; "
+              "time=$_.TimeCreated.ToString('o')} } | ConvertTo-Json -Compress")
+    try:
+        proc = subprocess.run([POWERSHELL, "-NoProfile", "-NonInteractive", "-Command", script],
+                              capture_output=True, text=True, timeout=8,
+                              creationflags=HIDDEN, check=False)
+        raw = (proc.stdout or "").strip()
+        if not raw:
+            return None
+        data = json.loads(raw)
+        rows = data if isinstance(data, list) else [data]
+        return parse_gpu_hang_events(row for row in rows if isinstance(row, dict))
+    except Exception:
+        return None
+
+
 def parse_sha256sums(text):
     hashes = {}
     for line in (text or "").splitlines():
@@ -2024,18 +2089,22 @@ def parse_sha256sums(text):
 
 def _platform_release_asset(version):
     if WINDOWS:
-        return f"Benchmark-Studio-{version}-win-x64.exe"
+        return f"Benchmark-Studio-{version}-win-x64.zip"
     if PLATFORM == "linux":
         return f"LUNA-Benchmark-Studio-{version}-linux-x86_64.tar.gz"
     return ""
 
 
 def _installed_app_sha():
+    marker = DATA / "updates" / "installed-release-sha.txt"
     if getattr(sys, "frozen", False) and WINDOWS:
         exe = Path(sys.executable)
+        if marker.is_file():
+            return normalize_sha256(read_text(marker)).lower()
+        if (exe.parent / "_internal").is_dir():
+            return ""
         if exe.is_file():
             return file_sha256(exe).lower()
-    marker = DATA / "updates" / "installed-release-sha.txt"
     if marker.is_file():
         return normalize_sha256(read_text(marker)).lower()
     return ""
@@ -2087,7 +2156,9 @@ def check_app_update(current_version=APP_VERSION, repo=APP_REPO, timeout=12, loc
         assets = [a for a in (item.get("assets") or []) if isinstance(a, dict) and a.get("name")]
         chosen = next((a for a in assets if a.get("name") == preferred), None)
         if chosen is None and WINDOWS:
-            chosen = next((a for a in assets if str(a.get("name")).endswith("-win-x64.exe")), None)
+            chosen = next((a for a in assets if str(a.get("name")).endswith("-win-x64.zip")), None)
+            if chosen is None:
+                chosen = next((a for a in assets if str(a.get("name")).endswith("-win-x64.exe")), None)
         elif chosen is None and PLATFORM == "linux":
             chosen = next((a for a in assets if str(a.get("name")).endswith(".tar.gz")), None)
         asset_name = chosen["name"] if chosen else preferred
@@ -2187,17 +2258,23 @@ def download_app_update(update_info, dest_dir=None, progress=None, timeout=60):
     return target
 
 
-def _write_windows_updater(staged, target_exe, pid):
+def _write_windows_updater(staged, target_exe, pid, sha=""):
     token = uuid.uuid4().hex[:8]
     script = Path(tempfile.gettempdir()) / f"luna-update-{token}.cmd"
-    # Plain-text batch script: wait for current PID, replace EXE, relaunch, self-delete.
+    target_exe = Path(target_exe)
+    install_dir = target_exe.parent
+    marker = DATA / "updates" / "installed-release-sha.txt"
+    # Plain-text batch script: wait for current PID, swap install folder, relaunch, self-delete.
     body = (
         "@echo off\r\n"
         "setlocal\r\n"
         f"set \"PID={int(pid)}\"\r\n"
         f"set \"SRC={staged}\"\r\n"
-        f"set \"DST={target_exe}\"\r\n"
+        f"set \"DST={install_dir}\"\r\n"
+        f"set \"DSTEXE={target_exe}\"\r\n"
         f"set \"OLD=%DST%.old-{token}\"\r\n"
+        f"set \"MARKER={marker}\"\r\n"
+        f"set \"SHA={sha}\"\r\n"
         f"set \"LOG=%TEMP%\\luna-update-{token}.log\"\r\n"
         "echo [%date% %time%] updater start >> \"%LOG%\"\r\n"
         "for /L %%i in (1,1,30) do (\r\n"
@@ -2208,31 +2285,56 @@ def _write_windows_updater(staged, target_exe, pid):
         ":apply\r\n"
         "for %%F in (\"%DST%\") do set \"DSTNAME=%%~nxF\"\r\n"
         "for %%F in (\"%OLD%\") do set \"OLDNAME=%%~nxF\"\r\n"
+        "if not exist \"%DSTEXE%\" goto :fail\r\n"
+        "if not exist \"%DST%\\_internal\" goto :fail\r\n"
         "ren \"%DST%\" \"%OLDNAME%\" >> \"%LOG%\" 2>&1\r\n"
-        "for /L %%i in (1,1,30) do (\r\n"
-        "  move /Y \"%SRC%\" \"%DST%\" >> \"%LOG%\" 2>&1\r\n"
-        "  if not errorlevel 1 goto :launch\r\n"
-        "  ping -n 2 127.0.0.1 >nul\r\n"
-        ")\r\n"
-        "echo [%date% %time%] updater FAILED >> \"%LOG%\"\r\n"
-        "if exist \"%OLD%\" ren \"%OLD%\" \"%DSTNAME%\"\r\n"
-        "del \"%~f0\" >nul 2>&1\r\n"
-        "exit /b 1\r\n"
-        ":launch\r\n"
+        "robocopy \"%SRC%\" \"%DST%\" /E /R:3 /W:1 /NFL /NDL /NJH >> \"%LOG%\" 2>&1\r\n"
+        "if errorlevel 8 goto :fail\r\n"
+        "if not \"%SHA%\"==\"\" (>\"%MARKER%\" echo %SHA%)\r\n"
         "echo [%date% %time%] updater launch >> \"%LOG%\"\r\n"
-        "start \"\" \"%DST%\"\r\n"
+        "start \"\" \"%DSTEXE%\"\r\n"
         "if not exist \"%OLD%\" goto :done\r\n"
         "for /L %%i in (1,1,10) do (\r\n"
-        "  del \"%OLD%\" >> \"%LOG%\" 2>&1\r\n"
-        "  if not errorlevel 1 goto :done\r\n"
+        "  rmdir /S /Q \"%OLD%\" >> \"%LOG%\" 2>&1\r\n"
+        "  if not exist \"%OLD%\" goto :done\r\n"
         "  ping -n 2 127.0.0.1 >nul\r\n"
         ")\r\n"
         ":done\r\n"
         "echo [%date% %time%] updater done >> \"%LOG%\"\r\n"
         "del \"%~f0\" >nul 2>&1\r\n"
+        "exit /b 0\r\n"
+        ":fail\r\n"
+        "echo [%date% %time%] updater FAILED >> \"%LOG%\"\r\n"
+        "if not exist \"%DST%\" if exist \"%OLD%\" ren \"%OLD%\" \"%DSTNAME%\"\r\n"
+        "del \"%~f0\" >nul 2>&1\r\n"
+        "exit /b 1\r\n"
     )
     atomic_text(script, body, "ascii")
     return script
+
+
+def _extract_update_zip(zip_path):
+    zip_path = Path(zip_path)
+    updates = DATA / "updates"
+    updates.mkdir(parents=True, exist_ok=True)
+    root = Path(tempfile.mkdtemp(prefix=f"{zip_path.stem}-extracted-", dir=updates))
+    try:
+        with zipfile.ZipFile(zip_path) as archive:
+            archive.extractall(root)
+        appdir = root if (root / "Benchmark Studio.exe").is_file() else None
+        if appdir is None:
+            candidates = [folder for folder in root.iterdir()
+                          if folder.is_dir() and (folder / "Benchmark Studio.exe").is_file()]
+            if len(candidates) == 1:
+                appdir = candidates[0]
+        if appdir is None:
+            raise RuntimeError("Update package does not contain Benchmark Studio.exe.")
+        if not (appdir / "_internal").is_dir():
+            raise RuntimeError("Update package is not a folder build (missing _internal folder).")
+        return appdir
+    except BaseException:
+        shutil.rmtree(root, ignore_errors=True)
+        raise
 
 
 def _apply_linux_update(archive_path, target_exe):
@@ -2261,25 +2363,48 @@ def _apply_linux_update(archive_path, target_exe):
     return "restarting"
 
 
+def _git_status_dirty(status_text):
+    return any(line and not line.startswith("??") for line in (status_text or "").splitlines())
+
+
 def apply_app_update(downloaded_path=None, *, target_exe=None, pid=None):
     if getattr(sys, "frozen", False):
         if not downloaded_path or not Path(downloaded_path).is_file():
             raise RuntimeError("Downloaded update file is missing.")
         exe = Path(target_exe or sys.executable).resolve()
         if WINDOWS:
-            script = _write_windows_updater(Path(downloaded_path).resolve(), exe, pid or os.getpid())
+            if not (exe.parent / "_internal").is_dir():
+                raise RuntimeError(
+                    "This update is a folder build; your current install is a single-file build. "
+                    "Download it manually from the releases page."
+                )
+            appdir = _extract_update_zip(Path(downloaded_path).resolve())
+            try:
+                sha = file_sha256(Path(downloaded_path)).lower()
+                script = _write_windows_updater(appdir, exe, pid or os.getpid(), sha=sha)
+            except BaseException:
+                shutil.rmtree(appdir, ignore_errors=True)
+                raise
             subprocess.Popen(["cmd.exe", "/c", str(script)], creationflags=HIDDEN, close_fds=True)
             return "restarting"
         if PLATFORM == "linux":
             return _apply_linux_update(Path(downloaded_path), exe)
         raise RuntimeError("Self-update is supported on Windows and Linux builds.")
     if (APP / ".git").exists() and shutil.which("git"):
-        status = subprocess.check_output(["git", "-C", str(APP), "status", "--porcelain"],
+        status = subprocess.check_output(["git", "-C", str(APP), "status", "--porcelain", "--untracked-files=no"],
                                          text=True, creationflags=HIDDEN, env=native_environment()).strip()
-        if status:
+        if _git_status_dirty(status):
             raise RuntimeError("Local Git changes detected; commit or stash them before auto-updating.")
         subprocess.run(["git", "-C", str(APP), "pull", "--ff-only"], check=True,
                        creationflags=HIDDEN, env=native_environment())
-        subprocess.Popen([sys.executable, str(APP / "benchdesk.py")], cwd=APP, env=native_environment())
+        if WINDOWS:
+            pythonw = Path(sys.executable).with_name("pythonw.exe")
+            if pythonw.is_file():
+                subprocess.Popen([str(pythonw), str(APP / "benchdesk.py")], cwd=APP, env=native_environment())
+            else:
+                subprocess.Popen([sys.executable, str(APP / "benchdesk.py")], cwd=APP,
+                                 env=native_environment(), creationflags=HIDDEN)
+        else:
+            subprocess.Popen([sys.executable, str(APP / "benchdesk.py")], cwd=APP, env=native_environment())
         return "restarting"
     raise RuntimeError("Auto-update requires a standalone build or a Git checkout.")

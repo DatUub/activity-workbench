@@ -435,6 +435,10 @@ class StudioTests(unittest.TestCase):
         payload = b"fake-binary-payload-for-test"
         expected_sha = hashlib.sha256(payload).hexdigest()
         asset = core._platform_release_asset("0.9.9")
+        if core.WINDOWS:
+            self.assertEqual(asset, "Benchmark-Studio-0.9.9-win-x64.zip")
+        elif core.PLATFORM == "linux":
+            self.assertEqual(asset, "LUNA-Benchmark-Studio-0.9.9-linux-x86_64.tar.gz")
         sums_body = f"{expected_sha}  {asset}\n".encode("utf-8")
 
         class FakeResp:
@@ -552,6 +556,8 @@ class StudioTests(unittest.TestCase):
             self.assertIsNotNone(info)
             self.assertEqual(info["version"], "0.9.10-beta.1")
             self.assertFalse(info["hotfix"])
+            if core.WINDOWS:
+                self.assertEqual(beta_asset, "Benchmark-Studio-0.9.10-beta.1-win-x64.zip")
             self.assertEqual(info["asset_name"], beta_asset)
             self.assertEqual(info["asset_url"], beta_url)
             self.assertEqual(info["sha256"], beta_sha)
@@ -564,6 +570,93 @@ class StudioTests(unittest.TestCase):
             self.assertIsNotNone(grad)
             self.assertEqual(grad["version"], "0.9.9")
             self.assertFalse(grad["hotfix"])
+
+    def test_app_update_prerelease_windows_asset_fallback(self):
+        if not core.WINDOWS:
+            self.skipTest("Windows only")
+
+        class FakeResp:
+            def __init__(self, url, data=b""):
+                self._url = url
+                self._data = data
+                self._pos = 0
+                self.headers = {"Content-Length": str(len(data))}
+
+            def geturl(self):
+                return self._url
+
+            def read(self, n=-1):
+                if n < 0:
+                    chunk, self._pos = self._data[self._pos:], len(self._data)
+                    return chunk
+                chunk = self._data[self._pos:self._pos + n]
+                self._pos += len(chunk)
+                return chunk
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        legacy = "Benchmark-Studio-0.9.10-beta.1-win-x64.exe"
+        zipped = "Benchmark-Studio-0.9.10-beta.1-win-x64.zip"
+        sha = "c" * 64
+        sums_body = f"{sha}  {legacy}\n{sha}  {zipped}\n".encode("utf-8")
+
+        def run_with(asset_names):
+            assets = [{"name": name, "browser_download_url": f"https://example.test/{name}"}
+                      for name in asset_names]
+            releases_body = json.dumps([
+                {"tag_name": "v0.9.10-beta.1", "draft": False, "prerelease": True, "assets": assets},
+            ]).encode("utf-8")
+
+            def fake_urlopen(req, timeout=12):
+                url = req.full_url if hasattr(req, "full_url") else str(req)
+                if "api.github.com" in url:
+                    return FakeResp(url, releases_body)
+                if url.endswith("/SHA256SUMS.txt"):
+                    return FakeResp(url, sums_body)
+                return FakeResp(url, b"")
+
+            with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+                return core.check_app_update(current_version="0.9.9", channel="prerelease")
+
+        legacy_only = run_with([legacy])
+        self.assertIsNotNone(legacy_only)
+        self.assertEqual(legacy_only["asset_name"], legacy)
+        self.assertEqual(legacy_only["asset_url"], f"https://example.test/{legacy}")
+        both = run_with([legacy, zipped])
+        self.assertIsNotNone(both)
+        self.assertEqual(both["asset_name"], zipped)
+        self.assertEqual(both["asset_url"], f"https://example.test/{zipped}")
+
+    def test_installed_app_sha_marker_onedir_and_legacy_onefile(self):
+        if not core.WINDOWS:
+            self.skipTest("Windows only")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data = root / "data"
+            marker = data / "updates" / "installed-release-sha.txt"
+            marker.parent.mkdir(parents=True)
+            install = root / "app"
+            install.mkdir()
+            exe = install / "Benchmark Studio.exe"
+            exe.write_bytes(b"fake-onefile-exe")
+            marker_sha = "ab" * 32
+            marker.write_text(marker_sha + "\n", encoding="utf-8")
+            with mock.patch.object(core, "DATA", data), \
+                    mock.patch.object(sys, "frozen", True, create=True), \
+                    mock.patch.object(sys, "executable", str(exe)):
+                # (a) Marker wins when present.
+                self.assertEqual(core._installed_app_sha(), marker_sha)
+                # (b) Onedir without marker -> "" (never compare inner exe to zip sums).
+                marker.unlink()
+                (install / "_internal").mkdir()
+                self.assertEqual(core._installed_app_sha(), "")
+                # (c) Legacy onefile (no _internal) -> exe sha.
+                (install / "_internal").rmdir()
+                self.assertEqual(core._installed_app_sha(), core.file_sha256(exe).lower())
 
     def test_release_link_normalizes_github_subpaths(self):
         self.assertEqual(
@@ -637,6 +730,56 @@ class StudioTests(unittest.TestCase):
         self.assertIn("$ErrorActionPreference = 'Continue'", script)
         self.assertNotIn("'-fSL',", script)
 
+    def test_parse_semver_four_segment(self):
+        self.assertEqual(core.parse_semver("0.1.3.1"), (0, 1, 3, 1))
+        self.assertGreater(core.version_key("0.1.3.1"), core.version_key("0.1.3"))
+        self.assertLess(core.version_key("0.1.3.1"), core.version_key("0.1.4"))
+        self.assertEqual(core.parse_semver("0.1.3.1-beta.1"), (0, 1, 3, 1))
+
+    def test_open_path_stringifies(self):
+        if not core.WINDOWS:
+            self.skipTest("Windows only")
+        target = Path("C:/Users/x/AppData/Local/Benchmark Studio/kits/abc")
+        with mock.patch("os.startfile") as startfile:
+            core.open_path(target)
+        startfile.assert_called_once_with(str(target))
+
+    def test_parse_gpu_hang_events(self):
+        result = core.parse_gpu_hang_events([
+            {"id": 153, "time": "2026-12-14T19:06:52"},
+            {"id": 41, "time": "2026-12-14T19:56:00"},
+        ])
+        self.assertIsNotNone(result)
+        self.assertEqual(result["boot"], "2026-12-14T19:56:00")
+        self.assertEqual(result["hang"], "2026-12-14T19:06:52")
+        self.assertIsNone(core.parse_gpu_hang_events([{"id": 153, "time": "2026-12-14T19:06:52"}]))
+        self.assertIsNone(core.parse_gpu_hang_events([
+            {"id": 41, "time": "2026-12-15T03:00:00"},
+            {"id": 153, "time": "2026-12-14T19:00:00"},
+        ]))
+
+    def test_start_activity_non_elevated_hidden(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with mock.patch("subprocess.Popen") as popen_mock:
+                core.start_activity(root, "", "", elevated=False, fresh=False)
+                popen_mock.assert_called_once()
+                self.assertEqual(popen_mock.call_args.kwargs.get("creationflags"), core.HIDDEN)
+            with mock.patch("subprocess.Popen") as popen_mock:
+                core.start_activity(root, "", "", elevated=True, fresh=False)
+                popen_mock.assert_called_once()
+                self.assertEqual(popen_mock.call_args.kwargs.get("creationflags"), core.HIDDEN)
+            body = core.read_text(root / "scripts" / ".luna-run.ps1")
+            self.assertNotIn("Read-Host", body)
+            self.assertIn("icacls", body)
+
+    def test_git_status_dirty_ignores_untracked(self):
+        self.assertFalse(core._git_status_dirty(""))
+        self.assertFalse(core._git_status_dirty("?? build-beta4/\n?? dist-beta4/\n"))
+        self.assertTrue(core._git_status_dirty(" M bench_core.py\n"))
+        self.assertTrue(core._git_status_dirty("?? new.txt\n M bench_core.py\n"))
+        self.assertFalse(core._git_status_dirty(None))
+
     def test_windows_updater_script_is_plain_cmd(self):
         with tempfile.TemporaryDirectory() as tmp:
             script = core._write_windows_updater(Path(tmp) / "new.exe", Path(tmp) / "app.exe", 12345)
@@ -650,6 +793,53 @@ class StudioTests(unittest.TestCase):
                 self.assertIn('ren "%DST%"', content)
             finally:
                 script.unlink(missing_ok=True)
+
+    def test_windows_updater_folder_swap_script(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            install = Path(tmp) / "Benchmark Studio"
+            staged = Path(tmp) / "staged"
+            script = core._write_windows_updater(
+                staged, install / "Benchmark Studio.exe", 12345, sha="ab" * 32
+            )
+            try:
+                content = script.read_text(encoding="ascii")
+                self.assertIn("robocopy", content)
+                self.assertIn("_internal", content)
+                self.assertIn("echo %SHA%", content)
+                self.assertIn(".old-", content)
+                self.assertIn("luna-update-", content)
+                self.assertIn('ren "%DST%"', content)
+                self.assertIn(f'set "DST={install}"', content)
+                self.assertIn(f'set "SHA={"ab" * 32}"', content)
+            finally:
+                script.unlink(missing_ok=True)
+
+    def test_extract_update_zip_folder_build(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data = root / "data"
+            data.mkdir()
+            good_zip = root / "good.zip"
+            with zipfile.ZipFile(good_zip, "w") as archive:
+                archive.writestr("Benchmark Studio/Benchmark Studio.exe", b"exe")
+                archive.writestr("Benchmark Studio/_internal/x.bin", b"bin")
+            with mock.patch.object(core, "DATA", data):
+                appdir = core._extract_update_zip(good_zip)
+                self.assertEqual(appdir.name, "Benchmark Studio")
+                self.assertTrue((appdir / "Benchmark Studio.exe").is_file())
+                self.assertTrue((appdir / "_internal").is_dir())
+            bad_zip = root / "bad.zip"
+            with zipfile.ZipFile(bad_zip, "w") as archive:
+                archive.writestr("readme.txt", b"nope")
+            with mock.patch.object(core, "DATA", data):
+                with self.assertRaises(RuntimeError):
+                    core._extract_update_zip(bad_zip)
+            no_internal = root / "no_internal.zip"
+            with zipfile.ZipFile(no_internal, "w") as archive:
+                archive.writestr("Benchmark Studio.exe", b"exe")
+            with mock.patch.object(core, "DATA", data):
+                with self.assertRaises(RuntimeError):
+                    core._extract_update_zip(no_internal)
 
 
 if __name__ == "__main__":
