@@ -17,6 +17,8 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 import bench_core as core
+from bench_art import fade_opacity
+from benchdesk import DEFAULT_THEME, THEMES, theme_name
 
 
 def import_bundled_kit(temp_root):
@@ -41,6 +43,57 @@ class FakeResponse:
 
 
 class StudioTests(unittest.TestCase):
+    def test_hero_veil_keeps_the_legacy_left_edge_blend(self):
+        opacity = fade_opacity(100)
+        self.assertEqual((opacity[0], opacity[29], opacity[58], opacity[-1]), (255, 64, 0, 0))
+        self.assertEqual(opacity, sorted(opacity, reverse=True))
+
+    def test_theme_registry_keeps_the_legacy_palette_and_layout(self):
+        self.assertEqual(list(THEMES), ["Lunar Dark", "Vice City Nights"])
+        legacy = THEMES[DEFAULT_THEME]
+        self.assertEqual(vars(legacy.palette), {
+            "bg": "#101820", "side": "#141e28", "panel": "#1a2632", "line": "#334455",
+            "text": "#edf3f8", "muted": "#acbed0", "accent": "#83d6f4", "field": "#111c26",
+            "alt": "#192733", "select": "#244153", "button": "#263847", "danger": "#ffc2b9",
+            "chart": ("#83d6f4", "#a9a0ff", "#6fdfb3", "#ffc585", "#fd8fb2"),
+            "action_text": "#10212a", "action_hover": "#abe9fa", "disabled": "#658095",
+            "success": "#83dbc5", "warning": "#e6ba87",
+        })
+        self.assertEqual(vars(legacy.layout), {
+            "sidebar_width": 194, "sidebar_padding": 15, "logo_size": 140, "hero_height": 144,
+            "font_delta": 0, "card_padding": (15, 11), "row_height": 33, "field_gap": 3,
+            "home_layout": "split",
+        })
+        self.assertEqual(legacy.action_gradient, ())
+
+    def test_unknown_or_corrupt_saved_theme_falls_back(self):
+        for value in ("Old theme", "vice city nights", "", None, 5, [], {"theme": "Vice City Nights"}):
+            with self.subTest(value=value):
+                self.assertEqual(theme_name(value), DEFAULT_THEME)
+        for value in THEMES:
+            self.assertEqual(theme_name(value), value)
+
+    def test_theme_palette_and_layout_tokens_are_complete(self):
+        legacy, vice = THEMES.values()
+        for name, theme in THEMES.items():
+            with self.subTest(theme=name):
+                for value in vars(theme.palette).values():
+                    for color in value if isinstance(value, tuple) else (value,):
+                        self.assertRegex(color, r"^#[\da-fA-F]{6}$")
+                for key in ("sidebar_width", "sidebar_padding", "logo_size", "hero_height", "row_height", "field_gap"):
+                    self.assertGreater(getattr(theme.layout, key), 0)
+                self.assertEqual(len(theme.layout.card_padding), 2)
+                self.assertTrue(all(amount > 0 for amount in theme.layout.card_padding))
+                self.assertIn(theme.layout.home_layout, {"split", "stacked"})
+        self.assertEqual(vice.layout.home_layout, "stacked")
+        self.assertGreater(vice.layout.font_delta, legacy.layout.font_delta)
+        self.assertGreater(vice.layout.sidebar_width, legacy.layout.sidebar_width)
+        self.assertGreater(vice.layout.hero_height, legacy.layout.hero_height)
+        self.assertGreater(vice.layout.row_height, legacy.layout.row_height)
+        self.assertEqual((vice.palette.bg, vice.palette.panel, vice.palette.accent),
+                         ("#150A2E", "#221142", "#35E0FF"))
+        self.assertEqual(vice.action_gradient, ("#FF3E9A", "#FF8A3D"))
+
     def test_is_activity_review_url(self):
         self.assertTrue(core.is_activity_review_url("https://activity.wtf/review"))
         self.assertTrue(core.is_activity_review_url("https://activity.wtf/review/"))
