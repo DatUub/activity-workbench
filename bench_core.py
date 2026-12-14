@@ -2326,6 +2326,10 @@ def _apply_linux_update(archive_path, target_exe):
     return "restarting"
 
 
+def _git_status_dirty(status_text):
+    return any(line and not line.startswith("??") for line in (status_text or "").splitlines())
+
+
 def apply_app_update(downloaded_path=None, *, target_exe=None, pid=None):
     if getattr(sys, "frozen", False):
         if not downloaded_path or not Path(downloaded_path).is_file():
@@ -2339,9 +2343,9 @@ def apply_app_update(downloaded_path=None, *, target_exe=None, pid=None):
             return _apply_linux_update(Path(downloaded_path), exe)
         raise RuntimeError("Self-update is supported on Windows and Linux builds.")
     if (APP / ".git").exists() and shutil.which("git"):
-        status = subprocess.check_output(["git", "-C", str(APP), "status", "--porcelain"],
+        status = subprocess.check_output(["git", "-C", str(APP), "status", "--porcelain", "--untracked-files=no"],
                                          text=True, creationflags=HIDDEN, env=native_environment()).strip()
-        if status:
+        if _git_status_dirty(status):
             raise RuntimeError("Local Git changes detected; commit or stash them before auto-updating.")
         subprocess.run(["git", "-C", str(APP), "pull", "--ff-only"], check=True,
                        creationflags=HIDDEN, env=native_environment())

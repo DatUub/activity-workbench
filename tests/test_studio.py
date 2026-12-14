@@ -680,6 +680,13 @@ class StudioTests(unittest.TestCase):
             self.assertNotIn("Read-Host", body)
             self.assertIn("icacls", body)
 
+    def test_git_status_dirty_ignores_untracked(self):
+        self.assertFalse(core._git_status_dirty(""))
+        self.assertFalse(core._git_status_dirty("?? build-beta4/\n?? dist-beta4/\n"))
+        self.assertTrue(core._git_status_dirty(" M bench_core.py\n"))
+        self.assertTrue(core._git_status_dirty("?? new.txt\n M bench_core.py\n"))
+        self.assertFalse(core._git_status_dirty(None))
+
     def test_windows_updater_script_is_plain_cmd(self):
         with tempfile.TemporaryDirectory() as tmp:
             script = core._write_windows_updater(Path(tmp) / "new.exe", Path(tmp) / "app.exe", 12345)
