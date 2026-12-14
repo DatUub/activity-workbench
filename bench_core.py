@@ -795,6 +795,16 @@ def configure_activity(project, game_required=True):
     pm = project["presentmon"]
     if pm and (not Path(pm).is_absolute() or not Path(pm).is_file()):
         raise ValueError("Pick an existing PresentMon executable.")
+    if pm:
+        pinned = normalize_sha256((project.get("expected_sha256") or {}).get("presentmon", ""))
+        if not pinned:
+            pinned = activity_sha_manifest(root).get("presentmon", "")
+        if pinned and file_sha256(pm) != pinned:
+            raise ValueError(
+                "Picked PresentMon does not match the pinned Intel PresentMon SHA-256 "
+                f"({pinned}). NVIDIA FrameView PresentMon exits silently and records no "
+                "frames; pick the official Intel PresentMon build instead."
+            )
     config = root / "config.ps1"
     updated = read_text(config)
     for key, value in {"GameExe": project["game"], "BuildsDir": str(work), "BenchPresentMon": pm}.items():
