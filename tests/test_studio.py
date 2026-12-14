@@ -181,6 +181,34 @@ class StudioTests(unittest.TestCase):
             )
             self.assertEqual(manifest["presentmon"], manifest["presentmon"].upper())
 
+    def test_configure_activity_rejects_non_intel_presentmon(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            temp_root = Path(tmp)
+            project = import_bundled_kit(temp_root)
+            work = temp_root / "work"
+            work.mkdir()
+            project["build_dir"] = str(work)
+            game_exe = temp_root / "game.exe"
+            game_exe.write_bytes(b"game-data")
+            project["game"] = str(game_exe)
+
+            # FrameView-style pick: pinned hash comes from the kit manifest
+            fake_pm = temp_root / "FrameViewPM.exe"
+            fake_pm.write_bytes(b"frameview-presentmon")
+            project["presentmon"] = str(fake_pm)
+            with self.assertRaisesRegex(ValueError, "pinned Intel PresentMon"):
+                core.configure_activity(project)
+
+            # Exact pinned Intel build passes and is written to config.ps1
+            intel_pm = temp_root / "PresentMon.exe"
+            intel_pm.write_bytes(b"official-intel-presentmon")
+            project["expected_sha256"] = {
+                "presentmon": hashlib.sha256(b"official-intel-presentmon").hexdigest().upper(),
+            }
+            project["presentmon"] = str(intel_pm)
+            root, _work = core.configure_activity(project)
+            self.assertIn(str(intel_pm), (root / "config.ps1").read_text(encoding="utf-8-sig"))
+
     def test_scan_malware_defender_states(self):
         with tempfile.TemporaryDirectory() as tmp:
             sample = Path(tmp) / "test.exe"
