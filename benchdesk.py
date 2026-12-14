@@ -21,7 +21,7 @@ from tkinter import filedialog, messagebox, simpledialog, ttk
 from typing import NamedTuple
 
 import bench_core as core
-from bench_art import AssetSheet, gradient_logo, gradient_photo, sunset_foreground, sway_palms
+from bench_art import AssetSheet, gradient_logo, sunset_foreground, sway_palms
 
 @dataclass(frozen=True)
 class Palette:
@@ -40,6 +40,8 @@ class Palette:
     chart: tuple
     action_text: str
     action_hover: str
+    action_solid: str
+    action_pressed: str
     disabled: str
     success: str
     warning: str
@@ -62,7 +64,6 @@ class Layout:
 class Theme:
     palette: Palette
     layout: Layout
-    action_gradient: tuple = ()
 
 
 DEFAULT_THEME = "Lunar Dark"
@@ -73,7 +74,8 @@ THEMES = {
             text="#edf3f8", muted="#acbed0", accent="#83d6f4", field="#111c26",
             alt="#192733", select="#244153", button="#263847", danger="#ffc2b9",
             chart=("#83d6f4", "#a9a0ff", "#6fdfb3", "#ffc585", "#fd8fb2"),
-            action_text="#10212a", action_hover="#abe9fa", disabled="#658095",
+            action_text="#10212a", action_hover="#abe9fa", action_solid="#83d6f4",
+            action_pressed="#abe9fa", disabled="#658095",
             success="#83dbc5", warning="#e6ba87",
         ),
         Layout(194, 15, 140, 144, 0, (15, 11), 33, 3, "split"),
@@ -84,11 +86,11 @@ THEMES = {
             text="#FFF3E0", muted="#C9B8E8", accent="#35E0FF", field="#150A2E",
             alt="#1B1035", select="#442D69", button="#301B50", danger="#FFACC5",
             chart=("#35E0FF", "#FF3E9A", "#FF8A3D", "#C9B8E8", "#FFD166"),
-            action_text="#150A2E", action_hover="#9AEEFF", disabled="#A391BE",
+            action_text="#150A2E", action_hover="#9AEEFF", action_solid="#FF3E9A",
+            action_pressed="#FF8A3D", disabled="#A391BE",
             success="#8CE6C2", warning="#FFD166",
         ),
         Layout(272, 22, 176, 188, 2, (22, 16), 39, 5, "stacked"),
-        ("#FF3E9A", "#FF8A3D"),
     ),
 }
 
@@ -168,7 +170,7 @@ class Studio(tk.Tk):
         self.default_trough = self.style.lookup(".", "troughcolor")
         self.default_check = self.style.lookup("TCheckbutton", "indicatorbackground")
         self.default_check_map = self.style.map("TCheckbutton", "indicatorbackground")
-        self.gradient_images = {}
+        self._logo_cache = {}
         self.configure_theme()
         self.job = None
         self.activity_zip_project = None
@@ -276,39 +278,6 @@ class Studio(tk.Tk):
         field_font = self.font(10)[:2] if self.roomy else "TkTextFont"
         for widget in ("TEntry", "TCombobox", "TCombobox*Listbox"):
             self.option_add(f"*{widget}.font", field_font)
-        if self.roomy and not self.gradient_images:
-            self.configure_gradient_buttons()
-
-    def configure_gradient_buttons(self):
-        p = self.palette
-        for name, size, padding, anchor in (("Action", 10, (14, 9), "center"),
-                                            ("KitSave", 10, (14, 9), "center"),
-                                            ("Run", 14, (14, 14), "center"),
-                                            ("Selected", 11, (12, 11), "w"),
-                                            ("Nav", 11, (12, 11), "w")):
-            solid = name == "Nav"
-            stops = (p.side,) if solid else self.theme.action_gradient
-            active = (p.select,) if solid else tuple(blend_color(color, p.text, .20) for color in stops)
-            normal, hover = gradient_photo(1, stops), gradient_photo(1, active)
-            self.gradient_images[name] = normal, hover, stops, active
-            element = f"Vice{name}.background"
-            self.style.element_create(element, "image", normal, ("active", hover),
-                                      width=1, height=1, sticky="nswe")
-            style = f"Vice{name}.TButton"
-            self.style.layout(style, [(element, {"sticky": "nswe", "children": [
-                ("Button.focus", {"sticky": "nswe", "children": [
-                    ("Button.padding", {"sticky": "nswe", "children": [("Button.label", {"sticky": "nswe"})]})
-                ]})
-            ]})])
-            self.style.configure(style, font=self.font(size, "normal" if solid else "bold"),
-                                 foreground=p.text if solid else p.action_text, focuscolor=p.accent,
-                                 padding=padding, anchor=anchor)
-
-    def size_gradient(self, name, width):
-        normal, hover, stops, active = self.gradient_images[name]
-        if width != normal.width():
-            gradient_photo(width, stops, photo=normal)
-            gradient_photo(width, active, photo=hover)
 
     def build_sidebar(self):
         layout = self.theme.layout
@@ -321,7 +290,6 @@ class Studio(tk.Tk):
         self.separator(self.sidebar).pack(fill="x", pady=(0, 15))
         self.nav = {}
         self.nav_art = {}
-        self.nav_gradient_art = {}
         for name, caption, glyph in (("Workspace", "Home", "home"), ("Builds", "Builds", "builds"),
                                      ("Results", "Results", "results_icon"), ("Settings", "Settings", "settings")):
             row = tk.Frame(self.sidebar, bg=self.palette.side)
@@ -330,15 +298,8 @@ class Studio(tk.Tk):
             indicator.pack(side="left", fill="y")
             size = 17 + layout.font_delta
             self.nav_art[name] = self.art.photo(glyph, (size, size), tint=self.palette.accent, recolor=self.roomy)
-            if self.roomy:
-                self.nav_gradient_art[name] = self.art.photo(glyph, (size, size), tint=self.palette.action_text,
-                                                            recolor=True)
-                button = ttk.Button(row, text=f"  {caption}", compound="left", cursor="hand2",
-                                    command=lambda name=name: self.safely(lambda: self.show(name)))
-                button.bind("<Configure>", lambda event: self.size_gradient("Selected", event.width))
-            else:
-                button = self.button(row, f"  {caption}", lambda name=name: self.show(name))
-                button.configure(anchor="w", image=self.nav_art[name], compound="left")
+            button = self.button(row, f"  {caption}", lambda name=name: self.show(name))
+            button.configure(anchor="w", image=self.nav_art[name], compound="left")
             button.pack(side="left", fill="x", expand=True)
             self.nav[name] = (button, indicator)
         self.separator(self.sidebar).pack(fill="x", pady=(14 if self.roomy else 18, 12))
@@ -497,7 +458,9 @@ class Studio(tk.Tk):
         # original mark, including its antialiased edges, sits directly on the sidebar.
         asset = core.APP / "assets" / "luna-logo.png"
         if self.roomy:
-            return gradient_logo(asset, self.theme.layout.logo_size)
+            if "vice" not in self._logo_cache:
+                self._logo_cache["vice"] = gradient_logo(asset, self.theme.layout.logo_size)
+            return self._logo_cache["vice"]
         try:
             from PIL import Image, ImageTk
         except ImportError:
@@ -537,10 +500,17 @@ class Studio(tk.Tk):
     def button(self, parent, text, action, primary=False, danger=False, *, gradient=None):
         command = lambda: self.safely(action)
         if self.roomy and gradient:
-            button = ttk.Button(parent, text=text, command=command, cursor="hand2",
-                                style=f"Vice{gradient}.TButton")
-            button.bind("<Configure>", lambda event: self.size_gradient(gradient, event.width))
-            return button
+            # Solid colours only: ttk gradient image elements are re-scaled by Tk on
+            # every repaint, which made navigation/switching lag badly at high DPI.
+            return tk.Button(parent, text=text, command=command, cursor="hand2",
+                             bg=self.palette.action_solid, fg=self.palette.action_text,
+                             activeforeground=self.palette.action_text,
+                             activebackground=self.palette.action_pressed,
+                             disabledforeground=self.palette.disabled, relief="flat", bd=0,
+                             highlightthickness=1, highlightbackground=self.palette.accent,
+                             highlightcolor=self.palette.accent, takefocus=True,
+                             font=self.font(14 if gradient == "Run" else 10, "bold"),
+                             padx=14, pady=13 if gradient == "Run" else 7 + self.theme.layout.font_delta)
         p = self.palette
         fg = p.action_text if primary else p.danger if danger else p.text
         return tk.Button(parent, text=text, command=command, cursor="hand2",
@@ -655,8 +625,9 @@ class Studio(tk.Tk):
         for name, (button, indicator) in self.nav.items():
             selected = page == name
             if self.roomy:
-                button.configure(style="ViceSelected.TButton" if selected else "ViceNav.TButton",
-                                 image=self.nav_gradient_art[name] if selected else self.nav_art[name])
+                nav_bg = self.palette.select if selected else self.palette.side
+                button.configure(bg=nav_bg, fg=self.palette.text, highlightbackground=nav_bg,
+                                 activebackground=nav_bg, activeforeground=self.palette.text)
                 continue
             color = self.palette.select if selected and not animate_nav else self.palette.side
             button.configure(bg=color, fg=self.palette.accent if page == name else self.palette.text, highlightbackground=color)
@@ -833,10 +804,13 @@ class Studio(tk.Tk):
         hero.pack(fill="x", pady=(0, 13))
 
         def draw_hero(event):
+            if getattr(hero, "drawn_size", None) == (event.width, event.height) and hero.find_withtag("art"):
+                return
+            hero.drawn_size = (event.width, event.height)
             hero.delete("all")
             hero.motion_active = False
             if self.roomy:
-                size = (max(1, round(event.width * .82)), max(1, event.height))
+                size = (max(16, round(event.width * .82 / 16) * 16), max(1, event.height))
                 if getattr(hero, "art_size", None) != size:
                     hero.art_size = size
                     hero.picture = self.art.photo("lunar_orbit", size, background=self.palette.field)

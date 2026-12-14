@@ -56,15 +56,14 @@ class StudioTests(unittest.TestCase):
             "text": "#edf3f8", "muted": "#acbed0", "accent": "#83d6f4", "field": "#111c26",
             "alt": "#192733", "select": "#244153", "button": "#263847", "danger": "#ffc2b9",
             "chart": ("#83d6f4", "#a9a0ff", "#6fdfb3", "#ffc585", "#fd8fb2"),
-            "action_text": "#10212a", "action_hover": "#abe9fa", "disabled": "#658095",
-            "success": "#83dbc5", "warning": "#e6ba87",
+            "action_text": "#10212a", "action_hover": "#abe9fa", "action_solid": "#83d6f4",
+            "action_pressed": "#abe9fa", "disabled": "#658095", "success": "#83dbc5", "warning": "#e6ba87",
         })
         self.assertEqual(vars(legacy.layout), {
             "sidebar_width": 194, "sidebar_padding": 15, "logo_size": 140, "hero_height": 144,
             "font_delta": 0, "card_padding": (15, 11), "row_height": 33, "field_gap": 3,
             "home_layout": "split",
         })
-        self.assertEqual(legacy.action_gradient, ())
 
     def test_unknown_or_corrupt_saved_theme_falls_back(self):
         for value in ("Old theme", "vice city nights", "", None, 5, [], {"theme": "Vice City Nights"}):
@@ -92,7 +91,7 @@ class StudioTests(unittest.TestCase):
         self.assertGreater(vice.layout.row_height, legacy.layout.row_height)
         self.assertEqual((vice.palette.bg, vice.palette.panel, vice.palette.accent),
                          ("#150A2E", "#221142", "#35E0FF"))
-        self.assertEqual(vice.action_gradient, ("#FF3E9A", "#FF8A3D"))
+        self.assertEqual((vice.palette.action_solid, vice.palette.action_pressed), ("#FF3E9A", "#FF8A3D"))
 
     def test_is_activity_review_url(self):
         self.assertTrue(core.is_activity_review_url("https://activity.wtf/review"))

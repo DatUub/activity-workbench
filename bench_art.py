@@ -34,6 +34,7 @@ class AssetSheet:
     def __init__(self, path):
         self.directory = Path(path).parent
         self.lunar_source = None
+        self._photo_cache = {}
         if Image is None:
             self.source = tk.PhotoImage(file=path)
         else:
@@ -41,6 +42,12 @@ class AssetSheet:
                 self.source = source.convert("RGBA")
 
     def photo(self, name, size, *, background=None, tint=None, recolor=False):
+        key = (name, tuple(size), background, tint, recolor)
+        if key not in self._photo_cache:
+            self._photo_cache[key] = self._make_photo(name, size, background=background, tint=tint, recolor=recolor)
+        return self._photo_cache[key]
+
+    def _make_photo(self, name, size, *, background=None, tint=None, recolor=False):
         if name == "lunar_orbit":
             if self.lunar_source is None:
                 path = self.directory / "lunar-orbit.png"
