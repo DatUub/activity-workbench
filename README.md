@@ -14,7 +14,7 @@ Use **Settings → Animate launcher** to turn splash, Home, and navigation motio
 
 ## Themes
 
-The sidebar **Theme** picker above the Bench kit selector switches between **Lunar Dark** (default) and **Vice City Nights** live, with no restart. The choice is saved as the `theme` key in `projects.json`; older builds ignore the unknown key. Vice City Nights grades the existing `assets/lunar-orbit.png` artwork at runtime (that asset must ship with the build — the frozen spec includes it; without Pillow a Tk-native approximation of the same grading and left fade is used). Switching themes rebuilds the current page; the Settings editor’s undo history starts fresh after a switch.
+The sidebar **Theme** picker above the Bench kit selector switches between **Lunar Dark** (default) and **Vice City Nights** live, with no restart. The choice is saved as the `theme` key in `projects.json`; older builds ignore the unknown key. Vice City Nights grades the existing `assets/lunar-orbit.png` artwork at runtime (that asset must ship with the build — the frozen spec includes it; without Pillow a Tk-native approximation of the same grading and left fade is used). Switching themes rebuilds the current page and preserves the Settings editor’s undo history.
 
 ## Linux
 

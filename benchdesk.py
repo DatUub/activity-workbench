@@ -240,6 +240,10 @@ class Studio(tk.Tk):
     def palette(self):
         return self.theme.palette
 
+    # NOTE: palette and layout are deliberately coupled in `roomy`: Vice City
+    # Nights is currently the only stacked/roomy theme, so this also selects
+    # its hero art, logo and solid action buttons. A theme mixing layouts
+    # would need separate flags here.
     @property
     def roomy(self):
         return self.theme.layout.home_layout == "stacked"
@@ -275,8 +279,7 @@ class Studio(tk.Tk):
                         background=p.panel, foreground=p.text)
         style.map("Treeview.Heading", background=[("active", p.select)])
         style.configure("Vertical.TScrollbar", background=p.select, troughcolor=p.field, arrowcolor=p.muted)
-        if self.roomy:
-            style.configure("Horizontal.TScrollbar", background=p.select, troughcolor=p.field, arrowcolor=p.muted)
+        style.configure("Horizontal.TScrollbar", background=p.select, troughcolor=p.field, arrowcolor=p.muted)
         for option, value in (("background", p.field), ("foreground", p.text),
                               ("selectBackground", p.select), ("selectForeground", p.text)):
             self.option_add(f"*TCombobox*Listbox.{option}", value)
@@ -574,7 +577,7 @@ class Studio(tk.Tk):
                 controls = (getattr(self, "scope", None), getattr(self, "metric", None), getattr(self, "pass_filter", None))
                 if alive(rows) and all(alive(widget) for widget in controls):
                     result_view = (controls[0].get(), controls[1].get(), controls[2].get(), rows.selection())
-        except (AttributeError, tk.TclError, ValueError):
+        except (AttributeError, KeyError, TypeError, tk.TclError, ValueError):
             pass
         return editor_view, build_view, result_view
 
@@ -591,7 +594,7 @@ class Studio(tk.Tk):
             if build_view is not None and alive(canvas) and alive(status):
                 canvas.yview_moveto(build_view[0])
                 status.configure(text=build_view[1])
-        except (AttributeError, tk.TclError, ValueError):
+        except (AttributeError, KeyError, TypeError, tk.TclError, ValueError):
             pass
         try:
             rows = getattr(self, "result_rows", None)
@@ -603,7 +606,7 @@ class Studio(tk.Tk):
                         widget.set(value)
                 self.update_results()
                 rows.selection_set([item for item in selected if rows.exists(item)])
-        except (AttributeError, tk.TclError, ValueError):
+        except (AttributeError, KeyError, TypeError, tk.TclError, ValueError):
             pass
 
     def switch_theme(self):
@@ -1600,10 +1603,10 @@ class Studio(tk.Tk):
     def _editor_undo(self, editor):
         history = getattr(self, "_kit_editor_history", None)
         if not history or history.get("editor") is not editor:
-            return
+            return "break"
         self._editor_snapshot(editor)
         if history["pos"] <= 0:
-            return
+            return "break"
         history["pos"] -= 1
         self._editor_apply_state(editor, history["states"][history["pos"]])
         return "break"
@@ -1611,10 +1614,10 @@ class Studio(tk.Tk):
     def _editor_redo(self, editor):
         history = getattr(self, "_kit_editor_history", None)
         if not history or history.get("editor") is not editor:
-            return
+            return "break"
         self._editor_snapshot(editor)
         if history["pos"] >= len(history["states"]) - 1:
-            return
+            return "break"
         history["pos"] += 1
         self._editor_apply_state(editor, history["states"][history["pos"]])
         return "break"
@@ -1664,7 +1667,7 @@ class Studio(tk.Tk):
         box.pack(fill="both", expand=True)
         self.kit_editor = editor = tk.Text(
             box, bg=self.palette.side, fg=self.palette.text, insertbackground=self.palette.text, relief="flat",
-            undo=True, wrap="none", font=self.font(11, family="Consolas")[:2], padx=10, pady=8)
+            undo=False, wrap="none", font=self.font(11, family="Consolas")[:2], padx=10, pady=8)
         self._editor_history_reset(editor)
         editor.bind("<<Modified>>", lambda _: self._editor_modified(editor))
         editor.bind("<Control-z>", lambda _: self._editor_undo(editor))
