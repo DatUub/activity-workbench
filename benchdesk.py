@@ -113,6 +113,8 @@ class Studio(tk.Tk):
         self.job = None
         self.activity_zip_project = None
         self.messages = queue.Queue()
+        self.hang_queue = queue.Queue()
+        self.crash_banner = None
         self.update_messages = queue.Queue()
         self.update_cache = {}
         self.visibility_cache = {}
@@ -189,6 +191,7 @@ class Studio(tk.Tk):
         self.poll_timer = self.after(250, self.poll)
         self.hardware_queue = queue.Queue()
         threading.Thread(target=self.read_hardware, args=(self.hardware_queue,), daemon=True).start()
+        threading.Thread(target=self.watch_gpu_hang, daemon=True).start()
         self.hardware_timer = self.after(200, self.poll_hardware)
         self.app_update_timer = self.after(1500, self.maybe_check_app_update)
         self.deiconify()
@@ -505,6 +508,26 @@ class Studio(tk.Tk):
             })
         except (OSError, ValueError, subprocess.SubprocessError):
             result_queue.put({})
+
+    def watch_gpu_hang(self):
+        result = core.last_gpu_hang()
+        if result:
+            self.hang_queue.put(result)
+
+    def poll_gpu_hang(self):
+        try:
+            result = self.hang_queue.get_nowait()
+        except queue.Empty:
+            return
+        if self.crash_banner is not None or not result.get("hang"):
+            return
+        bar = tk.Frame(self.right, bg=PANEL, padx=14, pady=8,
+                       highlightbackground=DANGER, highlightthickness=1)
+        self.crash_banner = self.label(
+            bar, f"Last session ended in a GPU hang (driver reset at {result['hang']}) — check run logs.",
+            10, DANGER, True)
+        self.crash_banner.pack(anchor="w")
+        bar.pack(side="top", fill="x", padx=25, pady=(12, 0), before=self.main)
 
     def poll_hardware(self):
         self.hardware_timer = None
@@ -1136,6 +1159,7 @@ class Studio(tk.Tk):
         output_actions = tk.Frame(panel, bg=PANEL)
         output_actions.pack(fill="x", pady=(0, 6))
         self.button(output_actions, "Open ZIP folder", self.open_zip_folder).pack(side="left")
+        self.button(output_actions, "Open run logs", self.open_run_logs).pack(side="left", padx=7)
         if self.activity:
             self.button(output_actions, "Copy current ZIPs", self.copy_current_zips).pack(side="left", padx=7)
         self.button(output_actions, "Save project", self.save_notice).pack(side="right")
@@ -1457,6 +1481,7 @@ class Studio(tk.Tk):
     def poll(self):
         self.poll_timer = None
         try:
+            self.poll_gpu_hang()
             self.poll_updates()
             self.poll_visibility()
             self.poll_app_update()
@@ -1527,6 +1552,14 @@ class Studio(tk.Tk):
             raise ValueError("The kit has not produced any ZIPs yet.")
         core.open_path(folder)
 
+    def open_run_logs(self):
+        target = self.kit / "studio-logs"
+        try:
+            target.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+        core.open_path(target if target.is_dir() else self.kit)
+
     def copy_current_zips(self):
         self.available()
         self.save()
@@ -1577,7 +1610,7 @@ class Studio(tk.Tk):
             core.open_path(path)
             return
         viewer = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "notepad.exe"
-        subprocess.Popen([str(viewer), str(path)])
+        subprocess.Popen([str(viewer), str(path)], creationflags=core.HIDDEN)
 
     def show_build_failure(self, label, failure):
         dialog = tk.Toplevel(self, bg=PANEL, padx=21, pady=17)
@@ -1613,6 +1646,10 @@ class Studio(tk.Tk):
                 value = latest[key]
                 self.label(cell, f"{value:g}{unit}" if value is not None else "—", 18, BLUE, True).pack(anchor="w")
                 self.label(cell, label, 9, MUTED).pack(anchor="w")
+            if any(key in latest for key in ("watched_pid", "last_title")):
+                proc = latest.get("watched_proc") or "unknown"
+                self.label(summary, f"Watched pid {latest.get('watched_pid', '—')} ({proc}) — {latest.get('last_title', '')}",
+                           9, MUTED).pack(anchor="w", pady=(4, 0))
         controls = tk.Frame(self.body, bg=BG)
         controls.pack(fill="x", pady=(0, 9))
         self.scope = self.filter_control(controls, "All sessions", "scope", 17)
