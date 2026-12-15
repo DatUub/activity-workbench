@@ -832,9 +832,11 @@ class Studio(tk.Tk):
             result_queue.put({})
 
     def watch_gpu_hang(self):
-        result = core.last_gpu_hang()
-        if result:
-            self.hang_queue.put(result)
+        result = core.last_gpu_hang() or {}
+        if not result.get("hang"):
+            # Baseline only: a reset predating this session must not banner later.
+            result["reset"] = core.latest_gpu_reset()
+        self.hang_queue.put(result)
 
     def poll_gpu_hang(self):
         try:
@@ -843,6 +845,9 @@ class Studio(tk.Tk):
             return
         if result.get("hang"):
             self.hang_seen_stamp = result["hang"]
+        elif result.get("reset") and self.hang_seen_stamp is None:
+            self.hang_seen_stamp = result["reset"]
+            return
         if self.crash_banner is not None or not result.get("hang"):
             return
         self.show_crash_banner(
@@ -2054,6 +2059,11 @@ class Studio(tk.Tk):
                     status = f"{label} exited with code {code}"
                 else:
                     status = "Benchmark stopped" if (kit / "STOP").exists() else "Benchmark finished"
+                if label == "Benchmark":
+                    try:
+                        core.finish_run_marker()
+                    except Exception:
+                        pass
                 export_project, self.activity_zip_project = self.activity_zip_project, None
                 if export_project and not code:
                     self.start_zip_copy(export_project, status)

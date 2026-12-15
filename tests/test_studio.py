@@ -864,6 +864,66 @@ class StudioTests(unittest.TestCase):
             {"id": 153, "time": "2026-12-14T19:00:00"},
         ]))
 
+    def test_parse_gpu_hang_events_window(self):
+        rows = [
+            {"id": 153, "time": "2026-12-14T19:06:52"},
+            {"id": 41, "time": "2026-12-14T19:56:00"},
+        ]
+        # Hang predates the recorded run window: not attributed to the session.
+        self.assertIsNone(core.parse_gpu_hang_events(
+            rows, since=core.datetime.fromisoformat("2026-12-14T20:00:00")))
+        # Hang after the run finished: excluded too.
+        self.assertIsNone(core.parse_gpu_hang_events(
+            rows, since=core.datetime.fromisoformat("2026-12-14T18:00:00"),
+            until=core.datetime.fromisoformat("2026-12-14T19:00:00")))
+        # Hang inside the window: reported.
+        result = core.parse_gpu_hang_events(
+            rows, since=core.datetime.fromisoformat("2026-12-14T18:00:00"),
+            until=core.datetime.fromisoformat("2026-12-14T20:00:00"))
+        self.assertIsNotNone(result)
+        self.assertEqual(result["hang"], "2026-12-14T19:06:52")
+
+    def test_run_marker_window(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(core, "DATA", Path(tmp)):
+                self.assertIsNone(core._run_marker_window())
+                core._record_run_marker(Path(tmp))
+                window = core._run_marker_window()
+                self.assertIsNotNone(window)
+                since, until = window
+                self.assertIsNone(until)
+                self.assertTrue(str(since).startswith(str(core.datetime.now().date())))
+                core.finish_run_marker()
+                since2, until2 = core._run_marker_window()
+                self.assertEqual(since, since2)
+                self.assertIsNotNone(until2)
+                self.assertGreaterEqual(until2, since2)
+
+    def test_start_activity_elevated_preserves_working_directory(self):
+        with tempfile.TemporaryDirectory(prefix="Benchmark Studio ") as tmp:
+            root = Path(tmp)
+            with mock.patch("subprocess.Popen") as popen_mock:
+                core.start_activity(root, "", "mothercore", elevated=True, fresh=False)
+                broker = popen_mock.call_args[0][0][-1]
+                self.assertIn("-WorkingDirectory", broker)
+                self.assertIn(str(root), broker)
+
+    def test_start_launcher_repair_working_directory_and_loud_game_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / "Start-Bench.ps1"
+            path.write_text(
+                "try { Start-Process powershell -Verb RunAs -ArgumentList $argList -ErrorAction Stop | Out-Null }\n"
+                "if (-not ($GameExe -and (Test-Path $GameExe))) { \"Game not found ('$GameExe'): run '1 - Setup.cmd' first.\"; return }\n",
+                encoding="utf-8")
+            core.repair_activity_start_launcher(root)
+            fixed = core.read_text(path)
+            self.assertIn("-WorkingDirectory $dir", fixed)
+            self.assertIn("STOP: Game not found", fixed)
+            self.assertIn("exit 1", fixed)
+            core.repair_activity_start_launcher(root)
+            self.assertEqual(core.read_text(path), fixed)
+
     def test_parse_gpu_reset_events(self):
         self.assertEqual(core.parse_gpu_reset_events([
             {"id": 153, "time": "2026-12-14T22:13:00"},

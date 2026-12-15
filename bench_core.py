@@ -26,7 +26,7 @@ from datetime import datetime
 from pathlib import Path, PurePosixPath
 from urllib.parse import unquote, urlsplit
 
-APP_VERSION = '0.1.5'
+APP_VERSION = '0.1.5.1'
 APP_REPO = "ScikuVRC/luna-benchmark-studio"
 APP = Path(__file__).resolve().parent
 BUNDLE = APP / "assets" / "activity-bench-kit.zip"
@@ -1418,9 +1418,31 @@ def repair_activity_pass_launcher(root):
     atomic_text(path, repaired, "utf-8-sig")
 
 
+def repair_activity_start_launcher(root):
+    """Kit Start-Bench.ps1: preserve the kit dir across its self-elevation relaunch
+    (Start-Process -Verb RunAs otherwise starts in C:\\Windows\\System32) and fail
+    loudly (not silently return) when the configured game exe is missing."""
+    path = root / "Start-Bench.ps1"
+    if not path.is_file():
+        return
+    source = read_text(path)
+    repaired = source
+    old_relaunch = "Start-Process powershell -Verb RunAs -ArgumentList $argList"
+    if old_relaunch in repaired and "-WorkingDirectory $dir" not in repaired:
+        repaired = repaired.replace(old_relaunch,
+                                     "Start-Process powershell -Verb RunAs -WorkingDirectory $dir -ArgumentList $argList", 1)
+    old_game = """if (-not ($GameExe -and (Test-Path $GameExe))) { "Game not found ('$GameExe'): run '1 - Setup.cmd' first."; return }"""
+    new_game = """if (-not ($GameExe -and (Test-Path $GameExe))) { Write-Host "STOP: Game not found ('$GameExe'): run '1 - Setup.cmd' first." -ForegroundColor Red; exit 1 }"""
+    if old_game in repaired:
+        repaired = repaired.replace(old_game, new_game, 1)
+    if repaired != source:
+        atomic_text(path, repaired, "utf-8-sig")
+
+
 def start_activity(root, code, only, elevated, fresh):
     # Launch via a plain-text script + JSON payload instead of -EncodedCommand to avoid AV false positives.
     repair_activity_pass_launcher(root)
+    repair_activity_start_launcher(root)
     (root / "STOP").unlink(missing_ok=True)
     scripts_dir = root / "scripts"
     scripts_dir.mkdir(parents=True, exist_ok=True)
@@ -1438,7 +1460,7 @@ try {
             if (Test-Path -LiteralPath $item) { Move-Item -LiteralPath $item -Destination $archive }
         }
     }
-    & '.\Start-Bench.ps1' -Code $d.code -Only $d.only
+    & '.\Start-Bench.ps1' -Code ([string]$d.code) -Only ([string]$d.only)
     try { foreach ($grantDir in 'results','zips','gamelogs') { if (Test-Path -LiteralPath $grantDir) { icacls $grantDir /grant "$($env.USERNAME):(OI)(CI)R" /T /Q | Out-Null } } } catch {}
     if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) {
         Write-Host "Benchmark exited with code $LASTEXITCODE." -ForegroundColor Red
@@ -1451,14 +1473,17 @@ try {
 """
     atomic_text(launcher_path, body, "utf-8-sig")
     args = ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(launcher_path)]
+    _record_run_marker(root)
     if not elevated:
         return subprocess.Popen([POWERSHELL, *args], cwd=root, creationflags=HIDDEN)
     # Windows PowerShell 5.1 Start-Process joins -ArgumentList without quoting spaces, so quote -File explicitly.
     quoted_file = '"' + str(launcher_path).replace('"', '""') + '"'
     escaped = quoted_file.replace("'", "''")
+    escaped_root = str(root).replace("'", "''")
     broker = (
         "try { $p = Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') "
         f"-ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-File','{escaped}') "
+        f"-WorkingDirectory '{escaped_root}' "
         "-Verb RunAs -Wait -PassThru -ErrorAction Stop; exit $p.ExitCode } catch { exit 1 }"
     )
     return subprocess.Popen([POWERSHELL, "-NoProfile", "-Command", broker],
@@ -2021,7 +2046,48 @@ def is_prerelease_version(value):
     return bool(match and match.group(2))
 
 
-def parse_gpu_hang_events(rows):
+def _run_marker_path():
+    return DATA / ".last-run.json"
+
+
+def _record_run_marker(root):
+    """Mark that a Studio benchmark launch actually started now. GPU-hang
+    attribution only counts hangs inside [started, finished] of this marker,
+    so a pre-launch exit (nothing initialized) can never record a hang."""
+    try:
+        write_json(_run_marker_path(), {"started": datetime.now().isoformat(), "root": str(root)})
+    except OSError:
+        pass
+
+
+def finish_run_marker():
+    try:
+        marker = read_json(_run_marker_path(), {}) or {}
+        if isinstance(marker, dict) and marker.get("started") and not marker.get("finished"):
+            marker["finished"] = datetime.now().isoformat()
+            write_json(_run_marker_path(), marker)
+    except OSError:
+        pass
+
+
+def _run_marker_window():
+    marker = read_json(_run_marker_path(), None)
+    if not isinstance(marker, dict) or not marker.get("started"):
+        return None
+    try:
+        since = datetime.fromisoformat(str(marker["started"])).replace(tzinfo=None)
+    except ValueError:
+        return None
+    until = None
+    if marker.get("finished"):
+        try:
+            until = datetime.fromisoformat(str(marker["finished"])).replace(tzinfo=None)
+        except ValueError:
+            until = None
+    return since, until
+
+
+def parse_gpu_hang_events(rows, since=None, until=None):
     boots, hangs = [], []
     for row in rows or []:
         if not isinstance(row, dict):
@@ -2050,6 +2116,10 @@ def parse_gpu_hang_events(rows):
             hang_dt = datetime.fromisoformat(stamp).replace(tzinfo=None)
         except ValueError:
             continue
+        if since is not None and hang_dt < since:
+            continue
+        if until is not None and hang_dt > until:
+            continue
         if hang_dt < boot_dt and (boot_dt - hang_dt).total_seconds() <= 21600:
             if latest is None or stamp > latest:
                 latest = stamp
@@ -2061,6 +2131,10 @@ def parse_gpu_hang_events(rows):
 def last_gpu_hang():
     if not WINDOWS:
         return None
+    window = _run_marker_window()
+    if window is None:
+        return None
+    since, until = window
     script = ("Get-WinEvent -FilterHashtable @{LogName='System';Id=41,153} -MaxEvents 8 "
               "-EA SilentlyContinue | ForEach-Object { [pscustomobject]@{id=$_.Id; "
               "time=$_.TimeCreated.ToString('o')} } | ConvertTo-Json -Compress")
@@ -2073,7 +2147,7 @@ def last_gpu_hang():
             return None
         data = json.loads(raw)
         rows = data if isinstance(data, list) else [data]
-        return parse_gpu_hang_events(row for row in rows if isinstance(row, dict))
+        return parse_gpu_hang_events((row for row in rows if isinstance(row, dict)), since=since, until=until)
     except Exception:
         return None
 
