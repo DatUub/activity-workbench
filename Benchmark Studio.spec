@@ -60,7 +60,7 @@ if windows:
 analysis = Analysis(
     ["benchdesk.py"],
     datas=[("assets/activity-bench-kit.zip", "assets"), ("assets/luna-asset-sheet.png", "assets"),
-           ("assets/luna-logo.png", "assets")],
+           ("assets/luna-logo.png", "assets"), ("assets/lunar-orbit.png", "assets")],
     hiddenimports=[
         "psutil", "pynput", f"pynput.keyboard.{input_backend}", f"pynput.mouse.{input_backend}",
         "mss", "mss.tools", "PIL.Image", "PIL.ImageTk", "PIL._tkinter_finder",

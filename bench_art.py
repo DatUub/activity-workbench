@@ -1,5 +1,7 @@
 """LUNA artwork regions in the supplied 2000 × 1125 asset sheet."""
+import math
 import tkinter as tk
+from pathlib import Path
 
 try:
     from PIL import Image, ImageDraw, ImageOps, ImageTk
@@ -30,20 +32,50 @@ def desktop_icon(sheet):
 
 class AssetSheet:
     def __init__(self, path):
+        self.directory = Path(path).parent
+        self.lunar_source = None
+        self._lunar_failed = False
+        self._photo_cache = {}
         if Image is None:
             self.source = tk.PhotoImage(file=path)
         else:
             with Image.open(path) as source:
                 self.source = source.convert("RGBA")
 
-    def photo(self, name, size, *, background=None, tint=None):
-        if Image is None:
-            return self.tk_photo(name, size, background, tint)
-        if name == "desktop":
+    def photo(self, name, size, *, background=None, tint=None, recolor=False):
+        key = (name, tuple(size), background, tint, recolor)
+        if key not in self._photo_cache:
+            if len(self._photo_cache) >= 64:
+                self._photo_cache.pop(next(iter(self._photo_cache)))
+            self._photo_cache[key] = self._make_photo(name, size, background=background, tint=tint, recolor=recolor)
+        return self._photo_cache[key]
+
+    def _make_photo(self, name, size, *, background=None, tint=None, recolor=False):
+        if name == "lunar_orbit":
+            try:
+                if self.lunar_source is None and not self._lunar_failed:
+                    path = self.directory / "lunar-orbit.png"
+                    if Image is None:
+                        self.lunar_source = tk.PhotoImage(file=path)
+                    else:
+                        with Image.open(path) as source:
+                            self.lunar_source = source.convert("RGB")
+                if self.lunar_source is None:
+                    raise OSError("lunar-orbit.png unavailable")
+                if Image is None:
+                    return self.tk_lunar_photo(size, background)
+                photo = grade_lunar_orbit(self.lunar_source, size)
+            except Exception:
+                self._lunar_failed = True
+                return self._make_photo("hero", size, background=background)
+        elif Image is None:
+            return self.tk_photo(name, size, background, tint, recolor)
+        elif name == "desktop":
             icon = desktop_icon(self.source)
             return ImageTk.PhotoImage(icon.resize(size, Image.Resampling.LANCZOS))
-        crop = self.source.crop(REGIONS[name])
-        photo = ImageOps.fit(crop, size, Image.Resampling.LANCZOS, centering=(0.55, 0.46))
+        else:
+            crop = self.source.crop(REGIONS[name])
+            photo = ImageOps.fit(crop, size, Image.Resampling.LANCZOS, centering=(0.55, 0.46))
         if tint:
             opacity = photo.convert("L").point(lambda value: max(0, min(255, (value - 35) * 255 // 185)))
             photo = Image.new("RGBA", size, tint)
@@ -53,12 +85,65 @@ class AssetSheet:
             # Blend the left edge into the UI surface so overlay text stays readable.
             width, height = size
             opacity = Image.new("L", (width, 1))
-            opacity.putdata([round(255 * max(0, 1 - x / max(1, width * .58)) ** 2) for x in range(width)])
+            opacity.putdata(fade_opacity(width))
             veil.putalpha(opacity.resize((width, height)))
             photo = Image.alpha_composite(photo, veil)
         return ImageTk.PhotoImage(photo)
 
-    def tk_photo(self, name, size, background, tint):
+    def tk_lunar_photo(self, size, background):
+        # No-Pillow fallback: approximate grade_lunar_orbit in pure Tk so the
+        # sunset grading and left veil still apply without Pillow. Tk 8.6 only
+        # offers per-pixel PhotoImage.get, so grade at half resolution (the
+        # AssetSheet cache then reuses this result for this size).
+        width, height = size
+        source = self.lunar_source
+        scale = max(1, round(max(source.width() / width, source.height() / height)))
+        photo = source.subsample(scale)
+        zoomed = min(photo.width(), photo.height()) > 100
+        if zoomed:
+            photo = photo.subsample(2)
+        w, h = photo.width(), photo.height()
+        bg = tuple(int(background[i:i + 2], 16) for i in (1, 3, 5)) if background else (0, 0, 0)
+        fade = fade_opacity(w)
+        sky_stops = ((0, "#12092B"), (.37, "#30134D"), (.67, "#9F295C"), (.85, "#ED704B"), (1, "#391537"))
+        sky_rows = []
+        for y in range(h):
+            hex_color = color_at(sky_stops, y / max(1, h - 1))
+            sky_rows.append(tuple(int(hex_color[i:i + 2], 16) for i in (1, 3, 5)))
+        black, mid, white = (22, 12, 49), (191, 80, 127), (169, 247, 255)
+        moon_table = []
+        for lum in range(256):
+            if lum <= 99:
+                mix = lum / 99
+                moon_table.append(tuple(round(black[c] + (mid[c] - black[c]) * mix) for c in range(3)))
+            else:
+                mix = (lum - 99) / 156
+                moon_table.append(tuple(round(mid[c] + (white[c] - mid[c]) * mix) for c in range(3)))
+        rows = []
+        get_pixel = photo.get
+        for y in range(h):
+            sky = sky_rows[y]
+            row = []
+            for x in range(w):
+                pixel = get_pixel(x, y)
+                r, g, b = pixel[:3]
+                lum = (r * 299 + g * 587 + b * 114) // 1000
+                moon = moon_table[lum]
+                detail = min(255, max(0, (lum - 9) * 4)) / 255
+                graded = []
+                for c, original in enumerate(pixel[:3]):
+                    blended = 0.87 * moon[c] + 0.13 * original
+                    graded.append(round(blended * detail + sky[c] * (1 - detail)))
+                amount = fade[x] / 255 if x < len(fade) else 0
+                if amount:
+                    graded = [round(bg[c] * amount + graded[c] * (1 - amount)) for c in range(3)]
+                row.append("#%02x%02x%02x" % tuple(graded))
+            rows.append("{" + " ".join(row) + "}")
+        output = tk.PhotoImage(width=w, height=h)
+        output.put(" ".join(rows))
+        return output.zoom(2, 2) if zoomed else output
+
+    def tk_photo(self, name, size, background, tint, recolor=False):
         left, top, right, bottom = REGIONS[name]
         photo = tk.PhotoImage()
         if background:
@@ -68,9 +153,121 @@ class AssetSheet:
             bottom = top + height
         scale = max(1, round(max((right - left) / size[0], (bottom - top) / size[1])))
         photo.tk.call(photo, "copy", self.source, "-from", left, top, right, bottom, "-subsample", scale, scale)
-        if tint:
+        if recolor:
+            mask = [[max(photo.get(x, y)) < 48 for x in range(photo.width())] for y in range(photo.height())]
+            photo.put(tint, to=(0, 0, photo.width(), photo.height()))
+            for y, row in enumerate(mask):
+                for x, transparent in enumerate(row):
+                    if transparent:
+                        photo.transparency_set(x, y, True)
+        elif tint:
             for y in range(photo.height()):
                 for x in range(photo.width()):
                     if max(photo.get(x, y)) < 48:
                         photo.transparency_set(x, y, True)
         return photo
+
+
+def fade_opacity(width):
+    return [round(255 * max(0, 1 - x / max(1, width * .58)) ** 2) for x in range(width)]
+
+
+def grade_lunar_orbit(source, size):
+    """Preserve lunar detail while giving the shadows, sky and lit rim their own tones."""
+    width, height = size
+    photo = ImageOps.fit(source, size, Image.Resampling.LANCZOS, centering=(1, .47))
+    luminance = photo.convert("L")
+    moon = ImageOps.colorize(luminance, "#160C31", "#A9F7FF", "#BF507F", midpoint=99)
+    moon = Image.blend(moon, photo, .13)
+    stops = ((0, "#12092B"), (.37, "#30134D"), (.67, "#9F295C"), (.85, "#ED704B"), (1, "#391537"))
+    ramp = Image.new("RGB", (1, height))
+    colors = [color_at(stops, y / max(1, height - 1)) for y in range(height)]
+    ramp.putdata([tuple(int(color[i:i + 2], 16) for i in (1, 3, 5)) for color in colors])
+    sky = ramp.resize(size)
+    # Let the warmer sky show through the dark parts of the original image.
+    detail = luminance.point(lambda value: min(255, max(0, (value - 9) * 4)))
+    return Image.composite(moon, sky, detail).convert("RGBA")
+
+
+def color_at(stops, fraction):
+    for (start, first), (end, last) in zip(stops, stops[1:]):
+        if fraction <= end:
+            blend = (fraction - start) / (end - start)
+            return "#" + "".join(
+                f"{round(int(first[i:i + 2], 16) * (1 - blend) + int(last[i:i + 2], 16) * blend):02x}"
+                for i in (1, 3, 5)
+            )
+    return stops[-1][1]
+
+
+def gradient_logo(path, size):
+    stops = ((0, "#35E0FF"), (.38, "#FF3E9A"), (.72, "#FF8A3D"), (1, "#FFD166"))
+
+    def rows(width, height):
+        for y in range(height):
+            # The square source has blank margins. Fit the diagonal to the mark.
+            yield [color_at(stops, max(0, 2 * (.55 * x / max(1, width - 1) + .45 * y / max(1, height - 1)) - .5))
+                   for x in range(width)]
+
+    if Image is None:
+        source = tk.PhotoImage(file=path)
+        photo = source.subsample(max(1, math.ceil(max(source.width(), source.height()) / size)))
+        width, height = photo.width(), photo.height()
+        mask = [[max(photo.get(x, y)) < 64 for x in range(width)] for y in range(height)]
+        photo.put(" ".join("{" + " ".join(row) + "}" for row in rows(width, height)))
+        for y, row in enumerate(mask):
+            for x, transparent in enumerate(row):
+                if transparent:
+                    photo.transparency_set(x, y, True)
+        return photo
+    with Image.open(path) as source:
+        opacity = source.convert("L")
+        opacity.thumbnail((size, size), Image.Resampling.LANCZOS)
+    artwork = Image.new("RGB", opacity.size)
+    artwork.putdata([tuple(int(color[i:i + 2], 16) for i in (1, 3, 5))
+                     for row in rows(*opacity.size) for color in row])
+    artwork.putalpha(opacity.point(lambda value: max(0, min(255, (value - 30) * 255 // 165))))
+    return ImageTk.PhotoImage(artwork)
+
+
+PALM_SHAPES = (
+    ((-5, 0), (-8, -34), (-14, -68), (-27, -99), (-22, -102), (-9, -75), (0, -38), (5, 0)),
+    ((-24, -97), (-48, -121), (-75, -118), (-99, -100), (-68, -108), (-44, -107)),
+    ((-24, -97), (-35, -133), (-57, -146), (-81, -140), (-58, -135), (-42, -122)),
+    ((-24, -97), (-16, -131), (5, -147), (37, -148), (12, -135), (-7, -117)),
+    ((-24, -97), (4, -119), (36, -116), (58, -94), (31, -104), (7, -106)),
+    ((-24, -97), (-6, -103), (15, -92), (28, -72), (9, -85), (-9, -89)),
+)
+
+
+def sunset_foreground(canvas, width, height, title_edge, accent):
+    """Keep the foreground away from the title and the lit edge of the moon."""
+    horizon = height - 17
+    edge = max(title_edge, width * .66)
+    room = max(0, width - edge)
+    canvas.create_rectangle(0, horizon, width, height, fill="#0D0524", outline="")
+    canvas.create_line(0, horizon, width, horizon, fill="#39677E")
+    canvas.create_line(edge, horizon + 3, edge + room * .44, horizon + 3, fill=accent)
+    canvas.palms = []
+    for position, scale, mirror in ((.42, .48, -1), (.65, .68, 1)):
+        scale *= min(1, room / 290, height / 177)
+        if scale < .12:
+            continue
+        root = (edge + room * position, height)
+        parts = []
+        for shape in PALM_SHAPES:
+            coords = tuple((x * scale * mirror, y * scale) for x, y in shape)
+            item = canvas.create_polygon(0, 0, 0, 0, fill="#08031A", smooth=True, splinesteps=16)
+            parts.append((item, coords))
+        canvas.palms.append((root, parts))
+    sway_palms(canvas)
+
+
+def sway_palms(canvas, elapsed=None):
+    for index, ((root_x, root_y), parts) in enumerate(canvas.palms):
+        angle = .027 * math.sin(elapsed * (1.4 + .2 * index) + index) if elapsed is not None else 0
+        cosine, sine = math.cos(angle), math.sin(angle)
+        for item, points in parts:
+            canvas.coords(item, *(coordinate for x, y in points
+                                  for coordinate in (root_x + x * cosine - y * sine,
+                                                     root_y + x * sine + y * cosine)))

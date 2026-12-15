@@ -17,6 +17,8 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 import bench_core as core
+from bench_art import Image as ArtImage, fade_opacity, grade_lunar_orbit
+from benchdesk import DEFAULT_THEME, THEMES, Studio, theme_name
 
 
 def import_bundled_kit(temp_root):
@@ -41,6 +43,110 @@ class FakeResponse:
 
 
 class StudioTests(unittest.TestCase):
+    def test_hero_veil_keeps_the_legacy_left_edge_blend(self):
+        opacity = fade_opacity(100)
+        self.assertEqual((opacity[0], opacity[29], opacity[58], opacity[-1]), (255, 64, 0, 0))
+        self.assertEqual(opacity, sorted(opacity, reverse=True))
+
+    def test_grade_lunar_orbit_tiny_sizes(self):
+        if ArtImage is None:
+            self.skipTest("Pillow unavailable")
+        source = ArtImage.new("RGB", (32, 16), (128, 128, 128))
+        for size in [(1, 1), (16, 1), (100, 50)]:
+            with self.subTest(size=size):
+                graded = grade_lunar_orbit(source, size)
+                self.assertEqual(graded.size, size)
+                self.assertEqual(graded.mode, "RGBA")
+
+    def test_theme_registry_keeps_the_legacy_palette_and_layout(self):
+        self.assertEqual(list(THEMES), ["Lunar Dark", "Vice City Nights"])
+        legacy = THEMES[DEFAULT_THEME]
+        self.assertEqual(vars(legacy.palette), {
+            "bg": "#101820", "side": "#141e28", "panel": "#1a2632", "line": "#334455",
+            "text": "#edf3f8", "muted": "#acbed0", "accent": "#83d6f4", "field": "#111c26",
+            "alt": "#192733", "select": "#244153", "button": "#263847", "danger": "#ffc2b9",
+            "chart": ("#83d6f4", "#a9a0ff", "#6fdfb3", "#ffc585", "#fd8fb2"),
+            "action_text": "#10212a", "action_hover": "#abe9fa", "action_solid": "#83d6f4",
+            "action_pressed": "#abe9fa", "disabled": "#658095", "success": "#83dbc5", "warning": "#e6ba87",
+        })
+        self.assertEqual(vars(legacy.layout), {
+            "sidebar_width": 194, "sidebar_padding": 15, "logo_size": 140, "hero_height": 144,
+            "font_delta": 0, "card_padding": (15, 11), "row_height": 33, "field_gap": 3,
+            "home_layout": "split",
+        })
+
+    def test_unknown_or_corrupt_saved_theme_falls_back(self):
+        for value in ("Old theme", "vice city nights", "", None, 5, [], {"theme": "Vice City Nights"}):
+            with self.subTest(value=value):
+                self.assertEqual(theme_name(value), DEFAULT_THEME)
+        for value in THEMES:
+            self.assertEqual(theme_name(value), value)
+
+    def test_theme_palette_and_layout_tokens_are_complete(self):
+        legacy, vice = THEMES.values()
+        for name, theme in THEMES.items():
+            with self.subTest(theme=name):
+                for value in vars(theme.palette).values():
+                    for color in value if isinstance(value, tuple) else (value,):
+                        self.assertRegex(color, r"^#[\da-fA-F]{6}$")
+                for key in ("sidebar_width", "sidebar_padding", "logo_size", "hero_height", "row_height", "field_gap"):
+                    self.assertGreater(getattr(theme.layout, key), 0)
+                self.assertEqual(len(theme.layout.card_padding), 2)
+                self.assertTrue(all(amount > 0 for amount in theme.layout.card_padding))
+                self.assertIn(theme.layout.home_layout, {"split", "stacked"})
+        self.assertEqual(vice.layout.home_layout, "stacked")
+        self.assertGreater(vice.layout.font_delta, legacy.layout.font_delta)
+        self.assertGreater(vice.layout.sidebar_width, legacy.layout.sidebar_width)
+        self.assertGreater(vice.layout.hero_height, legacy.layout.hero_height)
+        self.assertGreater(vice.layout.row_height, legacy.layout.row_height)
+        self.assertEqual((vice.palette.bg, vice.palette.panel, vice.palette.accent),
+                         ("#150A2E", "#221142", "#35E0FF"))
+        self.assertEqual((vice.palette.action_solid, vice.palette.action_pressed), ("#FF3E9A", "#FF8A3D"))
+
+    def test_theme_view_capture_carries_editor_history(self):
+        class FakeWidget:
+            def __init__(self, text=""):
+                self._text = text
+
+            def winfo_exists(self):
+                return 1
+
+            def get(self, *_args):
+                return self._text
+
+            def index(self, *_args):
+                return "1.0"
+
+            def xview(self):
+                return (0, 1)
+
+            def yview(self):
+                return (0, 1)
+
+        studio = object.__new__(Studio)
+        studio.page = "Settings"
+        editor = FakeWidget("edited")
+        studio.kit_editor = editor
+        studio.kit_file = FakeWidget("Queue")
+        studio._kit_editor_history = {
+            "editor": editor, "states": [("old", "1.0"), ("edited", "1.0")], "pos": 1, "applying": False, "timer": None,
+        }
+        editor_view, build_view, result_view = studio._theme_view_capture()
+        self.assertIsNone(build_view)
+        self.assertIsNone(result_view)
+        self.assertEqual(editor_view[0], "Queue")
+        self.assertEqual(editor_view[1], "edited")
+        self.assertEqual(editor_view[5], [("old", "1.0"), ("edited", "1.0")])
+        self.assertEqual(editor_view[6], 1)
+
+    def test_theme_view_capture_tolerates_missing_widgets(self):
+        studio = object.__new__(Studio)
+        studio.tk = None  # a real Studio always has a Tk interpreter; bare instances need this
+        studio.page = "Results"
+        self.assertEqual(studio._theme_view_capture(), (None, None, None))
+        studio.page = "Builds"
+        self.assertEqual(studio._theme_view_capture(), (None, None, None))
+
     def test_is_activity_review_url(self):
         self.assertTrue(core.is_activity_review_url("https://activity.wtf/review"))
         self.assertTrue(core.is_activity_review_url("https://activity.wtf/review/"))
