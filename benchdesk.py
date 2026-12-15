@@ -2067,7 +2067,7 @@ class Studio(tk.Tk):
                 export_project, self.activity_zip_project = self.activity_zip_project, None
                 if export_project and not code:
                     self.start_zip_copy(export_project, status)
-                    if status == "Benchmark finished" and kit == self.kit and self.page == "Workspace":
+                    if status == "Benchmark finished" and kit == self.kit and self.page in ("Workspace", "Results"):
                         self.show("Results")
                     return
             else:

@@ -1,6 +1,6 @@
 # COWORK.md — LUNA Benchmark Studio state
 
-## 2026-12-15 — Elevation cwd loss + false GPU-hang banner (FIXED in 0.1.5.1, tests green)
+## 2026-12-15 — Elevation cwd loss + false GPU-hang banner (FIXED in 0.1.5.1; Results-refresh hardening in 0.1.5.2, tests green)
 
 **Reported (0.1.5, AMD 375 / Radeon 890M):** launch → UAC accepted → prints
 no-code NOTE → exits immediately, no logs; next launch shows stale
