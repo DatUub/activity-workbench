@@ -26,7 +26,7 @@ from datetime import datetime
 from pathlib import Path, PurePosixPath
 from urllib.parse import unquote, urlsplit
 
-APP_VERSION = '0.1.5.2'
+APP_VERSION = '0.1.5.3'
 APP_REPO = "ScikuVRC/luna-benchmark-studio"
 APP = Path(__file__).resolve().parent
 BUNDLE = APP / "assets" / "activity-bench-kit.zip"
@@ -199,6 +199,48 @@ def bundled_runner(state):
 def catalog(root):
     return [row.strip().split("|") for row in read_text(root / "builds" / "catalog.txt").splitlines()
             if row.strip() and not row.lstrip().startswith("#") and len(row.split("|")) == 6]
+
+
+_LATEST_REF_CACHE = {}
+
+
+def latest_upstream_ref(source, timeout=10):
+    """Latest stable GitHub release tag for a repository URL (cached 10 min).
+
+    Catalog pins are snapshots and go stale; downloads/UI prefer the live
+    upstream release. Returns None offline / rate-limited / no stable release,
+    in which case callers fall back to the catalog pin."""
+    repo = github_repository(source)
+    if not repo:
+        return None
+    now = time.monotonic()
+    cached = _LATEST_REF_CACHE.get(repo)
+    if cached and now - cached[1] < 600:
+        return cached[0]
+    try:
+        req = urllib.request.Request(
+            f"https://api.github.com/repos/{repo}/releases/latest",
+            headers={"User-Agent": f"LUNA-Benchmark-Studio/{APP_VERSION}",
+                     "Accept": "application/vnd.github+json"})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read(256 * 1024).decode("utf-8", errors="replace"))
+        tag = str(data.get("tag_name") or "").strip()
+        if tag and not data.get("draft") and not data.get("prerelease"):
+            _LATEST_REF_CACHE[repo] = (tag, now)
+            return tag
+    except (OSError, urllib.error.URLError, ValueError):
+        pass
+    return cached[0] if cached else None
+
+
+def resolve_catalog_ref(row):
+    """Ref to install/display for a catalog row: latest upstream release when
+    resolvable, otherwise the catalog pin (row[3])."""
+    source = row[2] if len(row) > 2 else ""
+    latest = latest_upstream_ref(source) if source else None
+    if latest:
+        return latest
+    return row[3] if len(row) > 3 else ""
 
 
 def queue(root):
@@ -1166,6 +1208,7 @@ if ($env:LUNA_BUILD_REF) { $chosen[0].Version = $env:LUNA_BUILD_REF }
 
 def install_activity_build(project, row, revision, log):
     slug = row[0]
+    revision = revision or resolve_catalog_ref(row)
     root, work = configure_activity(project, game_required=False)
     paths = list(managed_build_paths(root, work, row))
     repair_release_revisions(root, [slug])
@@ -1435,6 +1478,38 @@ def repair_activity_start_launcher(root):
     new_game = """if (-not ($GameExe -and (Test-Path $GameExe))) { Write-Host "STOP: Game not found ('$GameExe'): run '1 - Setup.cmd' first." -ForegroundColor Red; exit 1 }"""
     if old_game in repaired:
         repaired = repaired.replace(old_game, new_game, 1)
+    # Disable console QuickEdit: a text selection in the elevated window freezes
+    # the bench mid-output ("Select Administrator: Windows PowerShell", CPU idle).
+    if "LunaConsoleMode" not in repaired:
+        anchor = ")\n$dir = $PSScriptRoot"
+        snippet = (
+            ")\n"
+            "try {\n"
+            "    $cm = @'\n"
+            "using System;\n"
+            "using System.Runtime.InteropServices;\n"
+            "public static class LunaConsoleMode {\n"
+            "    [DllImport(\"kernel32.dll\")] static extern bool GetConsoleMode(IntPtr h, out uint m);\n"
+            "    [DllImport(\"kernel32.dll\")] static extern bool SetConsoleMode(IntPtr h, uint m);\n"
+            "    [DllImport(\"kernel32.dll\")] static extern IntPtr GetStdHandle(int n);\n"
+            "    public static void DisableQuickEdit() {\n"
+            "        IntPtr h = GetStdHandle(-10);\n"
+            "        uint m;\n"
+            "        if (GetConsoleMode(h, out m)) SetConsoleMode(h, m & ~0x0040);\n"
+            "    }\n"
+            "}\n"
+            "'@\n"
+            "    if (-not ([System.Management.Automation.PSTypeName]'LunaConsoleMode').Type) { Add-Type -TypeDefinition $cm }\n"
+            "    [LunaConsoleMode]::DisableQuickEdit()\n"
+            "} catch {}\n"
+            "$dir = $PSScriptRoot"
+        )
+        if anchor in repaired:
+            repaired = repaired.replace(anchor, snippet, 1)
+        else:
+            anchor_crlf = ")\r\n$dir = $PSScriptRoot"
+            if anchor_crlf in repaired:
+                repaired = repaired.replace(anchor_crlf, snippet.replace("\n", "\r\n"), 1)
     if repaired != source:
         atomic_text(path, repaired, "utf-8-sig")
 
@@ -1450,6 +1525,24 @@ def start_activity(root, code, only, elevated, fresh):
     launcher_path = scripts_dir / ".luna-run.ps1"
     write_json(payload_path, {"root": str(root), "code": code, "only": only, "fresh": fresh})
     body = r"""$ErrorActionPreference = 'Stop'
+try {
+    $cm = @'
+using System;
+using System.Runtime.InteropServices;
+public static class LunaConsoleMode {
+    [DllImport("kernel32.dll")] static extern bool GetConsoleMode(IntPtr h, out uint m);
+    [DllImport("kernel32.dll")] static extern bool SetConsoleMode(IntPtr h, uint m);
+    [DllImport("kernel32.dll")] static extern IntPtr GetStdHandle(int n);
+    public static void DisableQuickEdit() {
+        IntPtr h = GetStdHandle(-10);
+        uint m;
+        if (GetConsoleMode(h, out m)) SetConsoleMode(h, m & ~0x0040);
+    }
+}
+'@
+    if (-not ([System.Management.Automation.PSTypeName]'LunaConsoleMode').Type) { Add-Type -TypeDefinition $cm }
+    [LunaConsoleMode]::DisableQuickEdit()
+} catch {}
 $d = Get-Content -LiteralPath (Join-Path $PSScriptRoot '.luna-run.json') -Raw | ConvertFrom-Json
 Set-Location -LiteralPath $d.root
 try {

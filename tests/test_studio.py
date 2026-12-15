@@ -899,6 +899,29 @@ class StudioTests(unittest.TestCase):
                 self.assertIsNotNone(until2)
                 self.assertGreaterEqual(until2, since2)
 
+    def test_latest_upstream_ref_and_resolve(self):
+        class FakeResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self, n=-1):
+                return b'{"tag_name": "v0.7.5", "draft": false, "prerelease": false}'
+
+        row = ["vodka", "vodka", "https://github.com/skuza-oss/vodka", "v0.2.2", "NVIDIA", "auto"]
+        core._LATEST_REF_CACHE.clear()
+        self.addCleanup(core._LATEST_REF_CACHE.clear)
+        with mock.patch.object(core.urllib.request, "urlopen", return_value=FakeResp()):
+            self.assertEqual(core.latest_upstream_ref(row[2]), "v0.7.5")
+            self.assertEqual(core.resolve_catalog_ref(row), "v0.7.5")
+        core._LATEST_REF_CACHE.clear()
+        with mock.patch.object(core.urllib.request, "urlopen",
+                               side_effect=core.urllib.error.URLError("offline")):
+            self.assertIsNone(core.latest_upstream_ref(row[2]))
+            self.assertEqual(core.resolve_catalog_ref(row), "v0.2.2")
+
     def test_start_activity_elevated_preserves_working_directory(self):
         with tempfile.TemporaryDirectory(prefix="Benchmark Studio ") as tmp:
             root = Path(tmp)
@@ -913,6 +936,7 @@ class StudioTests(unittest.TestCase):
             root = Path(tmp)
             path = root / "Start-Bench.ps1"
             path.write_text(
+                ")\n$dir = $PSScriptRoot\n"
                 "try { Start-Process powershell -Verb RunAs -ArgumentList $argList -ErrorAction Stop | Out-Null }\n"
                 "if (-not ($GameExe -and (Test-Path $GameExe))) { \"Game not found ('$GameExe'): run '1 - Setup.cmd' first.\"; return }\n",
                 encoding="utf-8")
@@ -921,6 +945,7 @@ class StudioTests(unittest.TestCase):
             self.assertIn("-WorkingDirectory $dir", fixed)
             self.assertIn("STOP: Game not found", fixed)
             self.assertIn("exit 1", fixed)
+            self.assertIn("LunaConsoleMode", fixed)
             core.repair_activity_start_launcher(root)
             self.assertEqual(core.read_text(path), fixed)
 
@@ -948,6 +973,8 @@ class StudioTests(unittest.TestCase):
             body = core.read_text(root / "scripts" / ".luna-run.ps1")
             self.assertNotIn("Read-Host", body)
             self.assertIn("icacls", body)
+            self.assertIn("LunaConsoleMode", body)
+            self.assertIn("SetConsoleMode", body)
 
     def test_git_status_dirty_ignores_untracked(self):
         self.assertFalse(core._git_status_dirty(""))

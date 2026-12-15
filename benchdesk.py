@@ -186,6 +186,7 @@ class Studio(tk.Tk):
         self.visibility_cache = {}
         self.visibility_pending = set()
         self.visibility_messages = queue.Queue()
+        self.visibility_buttons = {}
         self.update_scan = None
         self.auto_update = bool(self.state.get("auto_update", True))
         self.update_channel = "prerelease" if str(self.state.get("update_channel", "stable")).strip().lower() in ("prerelease", "pre-release", "beta", "preview", "all") else "stable"
@@ -1275,12 +1276,16 @@ class Studio(tk.Tk):
         start = canvas.yview()[0]
         for child in self.build_list.winfo_children():
             child.destroy()
+        self.visibility_buttons = {}
+        self.build_title_labels = {}
         records = self.build_records()
         shown = self.visible_build_records(records)
         queued = set(core.queue(self.kit))
         for index, (row, info, key, partial) in enumerate(shown):
             slug, name, source, ref, gpu, _ = row
             revision = info.get("version") if info else ref
+            if not info and slug in self.latest_ref_cache:
+                revision = self.latest_ref_cache[slug]
             if "/releases/tag/" in (revision or ""):
                 revision = core.release_link(revision)[1]
             if revision and len(revision) in (40, 64) and all(char in "0123456789abcdef" for char in revision.lower()):
@@ -1294,7 +1299,9 @@ class Studio(tk.Tk):
                 title.pack(fill="x")
                 details = tk.Frame(frame, bg=frame.cget("bg"))
                 details.pack(fill="x", pady=(6, 0))
-            self.label(title, f"{name}   ·   {revision or 'Latest'}", 11, self.palette.text, True).pack(anchor="w")
+            title_label = self.label(title, f"{name}   ·   {revision or 'Latest'}", 11, self.palette.text, True)
+            title_label.pack(anchor="w")
+            self.build_title_labels[slug] = (title_label, name)
             github_repo = core.github_repository(source)
             flag = self.build_visibility(github_repo)
             repo = "Private repository" if flag in {"Private", "Internal"} else source.split("://", 1)[-1]
@@ -1332,6 +1339,7 @@ class Studio(tk.Tk):
                                      lambda row=row: self.check_build_visibility(row))
                 access.configure(width=12, state="disabled" if checking or busy else "normal",
                                  fg={"Public": self.palette.success, "Private": self.palette.warning}.get(flag, self.palette.text))
+                self.visibility_buttons[github_repo] = access
             else:
                 access = self.label(details, "Unverified", 9, self.palette.muted)
                 access.configure(width=14)
@@ -1344,11 +1352,53 @@ class Studio(tk.Tk):
                 title.pack(side="left", fill="x", expand=True)
         if not shown:
             self.label(self.build_list, "No builds match the search.", color=self.palette.muted).pack(anchor="w", padx=12, pady=14)
+        self._fetch_latest_refs(shown)
+        self._fetch_latest_refs(shown)
         installed = sum(bool(record[1]) for record in records)
         available = sum(bool(self.update_cache.get(record[2])) for record in records)
         self.build_status.configure(text=f"{installed} installed   ·   {available} updates available")
         canvas.update_idletasks()
         canvas.yview_moveto(start)
+
+    def _fetch_latest_refs(self, shown):
+        jobs = []
+        for row, info, key, partial in shown:
+            if info:
+                continue
+            slug = row[0]
+            if slug in self.latest_ref_cache or slug in self.latest_pending:
+                continue
+            if not core.github_repository(row[2]):
+                continue
+            self.latest_pending.add(slug)
+            jobs.append((slug, row[2]))
+        if not jobs:
+            return
+
+        def worker():
+            for slug, source in jobs:
+                self.latest_messages.put((slug, core.latest_upstream_ref(source)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def poll_latest_refs(self):
+        while True:
+            try:
+                slug, ref = self.latest_messages.get_nowait()
+            except queue.Empty:
+                break
+            self.latest_pending.discard(slug)
+            if not ref:
+                continue
+            self.latest_ref_cache[slug] = ref
+            entry = self.build_title_labels.get(slug)
+            if entry:
+                label, name = entry
+                try:
+                    if label.winfo_exists():
+                        label.configure(text=f"{name}   ·   {ref}")
+                except tk.TclError:
+                    pass
 
     def build_visibility(self, repo):
         cached = self.visibility_cache.get(repo)
@@ -1361,7 +1411,7 @@ class Studio(tk.Tk):
             return
         self.visibility_pending.add(repo)
         self.status.set(f"Checking visibility · {row[1]}")
-        self.render_build_rows()
+        self._set_visibility_button(repo, "Checking…", state="disabled")
 
         def worker():
             result = core.repository_visibility(row[2])
@@ -1369,8 +1419,21 @@ class Studio(tk.Tk):
 
         threading.Thread(target=worker, daemon=True).start()
 
+    def _set_visibility_button(self, repo, text, state=None, flag=None):
+        button = self.visibility_buttons.get(repo)
+        if button is None:
+            return
+        try:
+            if not button.winfo_exists():
+                return
+        except tk.TclError:
+            return
+        button.configure(text=text,
+                         fg={"Public": self.palette.success, "Private": self.palette.warning}.get(flag or text, self.palette.text))
+        if state is not None:
+            button.configure(state=state)
+
     def poll_visibility(self):
-        changed = False
         for _ in range(MAX_QUEUE_BATCH):
             try:
                 repo, name, result = self.visibility_messages.get_nowait()
@@ -1380,9 +1443,8 @@ class Studio(tk.Tk):
             self.visibility_cache[repo] = (result, time.monotonic())
             if not self.job:
                 self.status.set(f"{name} · {result}")
-            changed = True
-        if changed:
-            self.render_build_rows()
+            self._set_visibility_button(repo, result or "Check visibility",
+                                        state="disabled" if self.job else "normal", flag=result)
 
     def scan_updates(self, force=False):
         if self.update_scan:
@@ -2046,6 +2108,7 @@ class Studio(tk.Tk):
             self.poll_tdr_reset()
             self.poll_updates()
             self.poll_visibility()
+            self.poll_latest_refs()
             self.poll_app_update()
             if not self.job:
                 return
