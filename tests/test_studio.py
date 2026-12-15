@@ -864,6 +864,11 @@ class StudioTests(unittest.TestCase):
             {"id": 153, "time": "2026-12-14T19:00:00"},
         ]))
 
+    def test_read_json_permission_denied_returns_default(self):
+        with mock.patch.object(core, "read_text", side_effect=PermissionError(13, "Permission denied")):
+            self.assertEqual(core.read_json(Path("run-info.json"), {}), {})
+            self.assertIsNone(core.read_json(Path("run-info.json")))
+
     def test_parse_gpu_hang_events_window(self):
         rows = [
             {"id": 153, "time": "2026-12-14T19:06:52"},
@@ -921,6 +926,24 @@ class StudioTests(unittest.TestCase):
                                side_effect=core.urllib.error.URLError("offline")):
             self.assertIsNone(core.latest_upstream_ref(row[2]))
             self.assertEqual(core.resolve_catalog_ref(row), "v0.2.2")
+
+    def test_recent_result_zips_newest_first(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.assertEqual(core.recent_result_zips(root), [])
+            zips = root / "zips"
+            zips.mkdir()
+            older = zips / "old-ss.zip"
+            newer = zips / "new-sx.zip"
+            older.write_bytes(b"old")
+            newer.write_bytes(b"newer-data")
+            import os as _os
+            _os.utime(older, (1000000000, 1000000000))
+            _os.utime(newer, (1700000000, 1700000000))
+            (zips / "ignore.txt").write_text("x")
+            got = core.recent_result_zips(root)
+            self.assertEqual([g["name"] for g in got], ["new-sx.zip", "old-ss.zip"])
+            self.assertEqual(got[0]["size"], len(b"newer-data"))
 
     def test_start_activity_elevated_preserves_working_directory(self):
         with tempfile.TemporaryDirectory(prefix="Benchmark Studio ") as tmp:

@@ -2145,6 +2145,7 @@ class Studio(tk.Tk):
                         core.finish_run_marker()
                     except Exception:
                         pass
+                    self.show_benchmark_done(kit, status)
                 export_project, self.activity_zip_project = self.activity_zip_project, None
                 if export_project and not code:
                     self.start_zip_copy(export_project, status)
@@ -2214,6 +2215,41 @@ class Studio(tk.Tk):
         if not core.zip_output_folder(self.project):
             raise ValueError("Choose a custom ZIP output folder first.")
         self.start_zip_copy(dict(self.project))
+
+    def show_benchmark_done(self, kit, status):
+        try:
+            files = core.recent_result_zips(kit)
+            folder = Path(kit) / "zips"
+            dialog = tk.Toplevel(self, bg=self.palette.panel, padx=20, pady=16)
+            dialog.title("Benchmark finished")
+            dialog.transient(self)
+            dialog.grab_set()
+            self.label(dialog, status, 12, self.palette.text, True).pack(anchor="w")
+            if files:
+                self.label(dialog, "Files created:", 10, self.palette.muted, True).pack(anchor="w", pady=(10, 2))
+                for f in files:
+                    self.label(dialog, f"{f['name']}  ({f['size'] / 1048576:.1f} MiB)", 11, self.palette.text).pack(anchor="w")
+            else:
+                self.label(dialog, "No ZIP results were produced - check run logs.", 11, self.palette.warning, True).pack(anchor="w", pady=(10, 0))
+            row = tk.Frame(dialog, bg=self.palette.panel)
+            row.pack(fill="x", pady=(14, 0))
+
+            def open_folder():
+                try:
+                    core.open_path(folder)
+                except Exception:
+                    pass
+
+            def show_results():
+                dialog.destroy()
+                self.show("Results")
+
+            self.button(row, "Open folder", open_folder, primary=True).pack(side="left")
+            self.button(row, "Show results", show_results).pack(side="left", padx=(8, 0))
+            self.button(row, "Close", dialog.destroy).pack(side="right")
+            dialog.lift()
+        except tk.TclError:
+            pass
 
     def start_zip_copy(self, project, benchmark_status=""):
         def worker():

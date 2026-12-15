@@ -26,7 +26,7 @@ from datetime import datetime
 from pathlib import Path, PurePosixPath
 from urllib.parse import unquote, urlsplit
 
-APP_VERSION = '0.1.5.4'
+APP_VERSION = '0.1.6'
 APP_REPO = "ScikuVRC/luna-benchmark-studio"
 APP = Path(__file__).resolve().parent
 BUNDLE = APP / "assets" / "activity-bench-kit.zip"
@@ -75,7 +75,9 @@ def read_text(path):
 def read_json(path, default=None):
     try:
         return json.loads(read_text(path))
-    except FileNotFoundError:
+    except (FileNotFoundError, PermissionError):
+        # An elevated bench may own results\run-info.json; the non-elevated
+        # studio must treat an unreadable file like a missing one, not crash.
         return default
 
 
@@ -1435,6 +1437,23 @@ def export_activity_zips(project):
     return copy_result_zips(archives, destination / session)
 
 
+def recent_result_zips(root, limit=8):
+    """Result ZIPs in <kit>/zips, newest first (for the completion popup)."""
+    folder = Path(root) / "zips"
+    if not folder.is_dir():
+        return []
+    files = [p for p in folder.glob("*.zip") if p.is_file()]
+    files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+    out = []
+    for p in files[:limit]:
+        try:
+            st = p.stat()
+        except OSError:
+            continue
+        out.append({"path": str(p), "name": p.name, "size": st.st_size, "mtime": st.st_mtime})
+    return out
+
+
 def repair_activity_pass_launcher(root):
     path = root / "scripts" / "bench.ps1"
     if not path.is_file():
@@ -1553,6 +1572,7 @@ try {
             if (Test-Path -LiteralPath $item) { Move-Item -LiteralPath $item -Destination $archive }
         }
     }
+    try { foreach ($grantDir in 'results','zips','gamelogs') { if (Test-Path -LiteralPath $grantDir) { icacls $grantDir /grant "$($env.USERNAME):(OI)(CI)R" /T /Q | Out-Null } } } catch {}
     & '.\Start-Bench.ps1' -Code ([string]$d.code) -Only ([string]$d.only)
     try { foreach ($grantDir in 'results','zips','gamelogs') { if (Test-Path -LiteralPath $grantDir) { icacls $grantDir /grant "$($env.USERNAME):(OI)(CI)R" /T /Q | Out-Null } } } catch {}
     if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) {
