@@ -60,7 +60,7 @@ class StudioTests(unittest.TestCase):
                 self.assertEqual(graded.mode, "RGBA")
 
     def test_theme_registry_keeps_the_legacy_palette_and_layout(self):
-        self.assertEqual(list(THEMES), ["Lunar Dark", "Vice City Nights", "Nebula Odyssey"])
+        self.assertEqual(list(THEMES), ["Lunar Dark", "Vice City Nights", "Lunar Studio"])
         legacy = THEMES[DEFAULT_THEME]
         self.assertEqual(vars(legacy.palette), {
             "bg": "#101820", "side": "#141e28", "panel": "#1a2632", "line": "#334455",
@@ -108,7 +108,7 @@ class StudioTests(unittest.TestCase):
     def test_nebula_scene_and_glass_slices(self):
         if ArtImage is None:
             self.skipTest("Pillow unavailable")
-        p = THEMES["Nebula Odyssey"].palette
+        p = THEMES["Lunar Studio"].palette
         source = ArtImage.new("RGB", (64, 24), "white")
         sky = nebula_sky(source, (40, 30), p.bg)
         scene = nebula_backdrop(sky, (80, 60), (8, 2, 78, 24), p.bg, fade_opacity)
@@ -127,7 +127,7 @@ class StudioTests(unittest.TestCase):
             linear = [c / 12.92 if c <= .04045 else ((c + .055) / 1.055) ** 2.4 for c in srgb]
             return sum(c * weight for c, weight in zip(linear, (.2126, .7152, .0722)))
 
-        p = THEMES["Nebula Odyssey"].palette
+        p = THEMES["Lunar Studio"].palette
         # 24% of the brightest possible source pixel over the panel tint.
         glass_max = "#4C495F"
         for foreground, background in (

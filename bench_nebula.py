@@ -1,4 +1,4 @@
-"""Pillow rendering for the Nebula Odyssey backdrop."""
+"""Pillow rendering for the Lunar Studio backdrop."""
 import random
 
 try:

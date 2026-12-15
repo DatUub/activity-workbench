@@ -68,7 +68,7 @@ class Theme:
 
 
 DEFAULT_THEME = "Lunar Dark"
-NEBULA_THEME = "Nebula Odyssey"
+LUNAR_THEME = "Lunar Studio"
 NEBULA_LOGO_STOPS = ((0, "#8B7CF6"), (.52, "#2DD4BF"), (1, "#C9D6E8"))
 THEMES = {
     DEFAULT_THEME: Theme(
@@ -95,7 +95,7 @@ THEMES = {
         ),
         Layout(272, 22, 176, 188, 2, (22, 16), 39, 5, "stacked"),
     ),
-    NEBULA_THEME: Theme(
+    LUNAR_THEME: Theme(
         Palette(
             bg="#070512", side="#100C24", panel="#14102E", line="#65588A",
             text="#EDEAFF", muted="#C9D6E8", accent="#7DD3FC", field="#0D0A20",
@@ -446,7 +446,7 @@ class Studio(tk.Tk):
 
     @property
     def nebula(self):
-        return self.theme is THEMES[NEBULA_THEME]
+        return self.theme is THEMES[LUNAR_THEME]
 
     def font(self, size, weight="normal", family="Segoe UI"):
         if core.PLATFORM == "linux":
