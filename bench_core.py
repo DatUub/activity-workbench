@@ -2078,6 +2078,45 @@ def last_gpu_hang():
         return None
 
 
+def parse_gpu_reset_events(rows):
+    latest = None
+    for row in rows or []:
+        if not isinstance(row, dict):
+            continue
+        try:
+            event_id = int(row.get("id"))
+        except (TypeError, ValueError):
+            continue
+        if event_id != 153:
+            continue
+        stamp = str(row.get("time") or "").strip()
+        if not stamp:
+            continue
+        if latest is None or stamp > latest:
+            latest = stamp
+    return latest
+
+
+def latest_gpu_reset():
+    if not WINDOWS:
+        return None
+    script = ("Get-WinEvent -FilterHashtable @{LogName='System';Id=153} -MaxEvents 5 "
+              "-EA SilentlyContinue | ForEach-Object { [pscustomobject]@{id=$_.Id; "
+              "time=$_.TimeCreated.ToString('o')} } | ConvertTo-Json -Compress")
+    try:
+        proc = subprocess.run([POWERSHELL, "-NoProfile", "-NonInteractive", "-Command", script],
+                              capture_output=True, text=True, timeout=8,
+                              creationflags=HIDDEN, check=False)
+        raw = (proc.stdout or "").strip()
+        if not raw:
+            return None
+        data = json.loads(raw)
+        rows = data if isinstance(data, list) else [data]
+        return parse_gpu_reset_events(row for row in rows if isinstance(row, dict))
+    except Exception:
+        return None
+
+
 def parse_sha256sums(text):
     hashes = {}
     for line in (text or "").splitlines():
