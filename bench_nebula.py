@@ -123,7 +123,7 @@ def nebula_backdrop(sky, size, hero_box, background, fade_opacity):
 
 def nebula_glass(scene, tint):
     """Blur once across the scene so panel boundaries sample the same blur."""
-    return Image.blend(scene.filter(ImageFilter.GaussianBlur(7)), Image.new("RGB", scene.size, tint), .76)
+    return Image.blend(scene.filter(ImageFilter.GaussianBlur(7)), Image.new("RGB", scene.size, tint), .60)
 
 
 def nebula_slice(scene, box, fill):

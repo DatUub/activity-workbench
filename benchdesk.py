@@ -174,6 +174,7 @@ class NebulaSurfaces:
         self.timer = None
         self.cards = ()
         self.sidebar_size = None
+        self._drawn_page = None
 
     def cancel(self):
         if self.timer is not None:
@@ -213,7 +214,7 @@ class NebulaSurfaces:
         width, height = app.winfo_width(), app.winfo_height()
         sidebar_size = width, app.sidebar.winfo_height()
         canvas, hero = app.home_canvas, app.hero
-        if canvas is None and sidebar_size == self.sidebar_size:
+        if canvas is None and sidebar_size == self.sidebar_size and self._drawn_page == app.page:
             return
         p = app.palette
         body = app.body
@@ -233,7 +234,16 @@ class NebulaSurfaces:
 
         self.paint_panel(app.sidebar, app, (0, 0), p.side)
         self.sidebar_size = sidebar_size
+        self._drawn_page = app.page
         if canvas is None:
+            # Builds/Results/Settings: backdrop behind the body plus glass slices
+            # on every top-level card/toolbar surface, so transparency reads on
+            # every scene, not just Home.
+            self.paint_image(body, self.box(body, app, (0, 0)))
+            for frame, base in self._surface_frames(body):
+                self.paint_panel(frame, app, (0, 0), base)
+            for frame, base in self._surface_frames(app.main, skip=body):
+                self.paint_panel(frame, app, (0, 0), base)
             return
         self.paint_image(body, self.box(body, body, offset))
         for card in self.cards:
@@ -248,6 +258,21 @@ class NebulaSurfaces:
         else:
             canvas.nebula_floor = None
         self.hero_picture(hero, hero_box)
+
+    def _surface_frames(self, root, skip=None):
+        found = []
+
+        def visit(widget):
+            for child in widget.winfo_children():
+                if child is skip or not child.winfo_manager():
+                    continue
+                if isinstance(child, tk.Frame) and child.cget("bg") in (self.studio.palette.panel, self.studio.palette.bg):
+                    found.append((child, child.cget("bg")))
+                elif isinstance(child, tk.Frame):
+                    visit(child)
+
+        visit(root)
+        return found
 
     def paint_panel(self, panel, origin, offset, base):
         box = self.box(panel, origin, offset)
