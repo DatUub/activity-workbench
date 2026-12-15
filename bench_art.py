@@ -3,6 +3,8 @@ import math
 import tkinter as tk
 from pathlib import Path
 
+from bench_nebula import nebula_backdrop, nebula_glass, nebula_sky, nebula_slice
+
 try:
     from PIL import Image, ImageDraw, ImageOps, ImageTk
 except ImportError:
@@ -36,6 +38,9 @@ class AssetSheet:
         self.lunar_source = None
         self._lunar_failed = False
         self._photo_cache = {}
+        self._nebula_sky = None
+        self._nebula_key = None
+        self._nebula_scene = None
         if Image is None:
             self.source = tk.PhotoImage(file=path)
         else:
@@ -50,21 +55,66 @@ class AssetSheet:
             self._photo_cache[key] = self._make_photo(name, size, background=background, tint=tint, recolor=recolor)
         return self._photo_cache[key]
 
+    def clear_cache(self):
+        self._photo_cache.clear()
+        self._nebula_key = self._nebula_scene = None
+
+    def _load_lunar_source(self):
+        if self.lunar_source is None and not self._lunar_failed:
+            path = self.directory / "lunar-orbit.png"
+            if Image is None:
+                self.lunar_source = tk.PhotoImage(file=path)
+            else:
+                with Image.open(path) as source:
+                    self.lunar_source = source.convert("RGB")
+        if self.lunar_source is None:
+            raise OSError("lunar-orbit.png unavailable")
+        return self.lunar_source
+
+    def prepare_nebula(self, size, hero_box, background, panel):
+        if Image is None:
+            return False
+        key = size, hero_box, background, panel
+        if self._nebula_key != key:
+            try:
+                if self._nebula_sky is None:
+                    self._nebula_sky = nebula_sky(self._load_lunar_source(), (720, 560), background)
+                scene = nebula_backdrop(self._nebula_sky, size, hero_box, background, fade_opacity)
+                self._nebula_scene = scene, nebula_glass(scene, panel)
+            except (OSError, ValueError):
+                self._lunar_failed = self.lunar_source is None
+                self._nebula_scene = None
+            self._nebula_key = key
+            for photo_key in list(self._photo_cache):
+                if photo_key[0] == "nebula":
+                    del self._photo_cache[photo_key]
+        return self._nebula_scene is not None
+
+    def nebula_photo(self, box, *, glass=False):
+        key = "nebula", box, glass
+        if key not in self._photo_cache:
+            if len(self._photo_cache) >= 64:
+                self._photo_cache.pop(next(iter(self._photo_cache)))
+            raw_scene, tinted_scene = self._nebula_scene
+            _, _, background, panel = self._nebula_key
+            image = nebula_slice(tinted_scene if glass else raw_scene, box, panel if glass else background)
+            self._photo_cache[key] = ImageTk.PhotoImage(image)
+        return self._photo_cache[key]
+
+    def nebula_color(self, x, y):
+        glass = self._nebula_scene[1]
+        point = x // 2, y // 2
+        if 0 <= point[0] < glass.width and 0 <= point[1] < glass.height:
+            return "#%02x%02x%02x" % glass.getpixel(point)
+        return self._nebula_key[3]
+
     def _make_photo(self, name, size, *, background=None, tint=None, recolor=False):
         if name == "lunar_orbit":
             try:
-                if self.lunar_source is None and not self._lunar_failed:
-                    path = self.directory / "lunar-orbit.png"
-                    if Image is None:
-                        self.lunar_source = tk.PhotoImage(file=path)
-                    else:
-                        with Image.open(path) as source:
-                            self.lunar_source = source.convert("RGB")
-                if self.lunar_source is None:
-                    raise OSError("lunar-orbit.png unavailable")
+                source = self._load_lunar_source()
                 if Image is None:
                     return self.tk_lunar_photo(size, background)
-                photo = grade_lunar_orbit(self.lunar_source, size)
+                photo = grade_lunar_orbit(source, size)
             except Exception:
                 self._lunar_failed = True
                 return self._make_photo("hero", size, background=background)
@@ -200,21 +250,33 @@ def color_at(stops, fraction):
     return stops[-1][1]
 
 
-def gradient_logo(path, size):
-    stops = ((0, "#35E0FF"), (.38, "#FF3E9A"), (.72, "#FF8A3D"), (1, "#FFD166"))
+VICE_LOGO_STOPS = ((0, "#35E0FF"), (.38, "#FF3E9A"), (.72, "#FF8A3D"), (1, "#FFD166"))
+
+
+def gradient_logo(path, size, stops=VICE_LOGO_STOPS):
+    colors = [(position, tuple(bytes.fromhex(color[1:]))) for position, color in stops]
+    segments = tuple(zip(colors, colors[1:]))
+
+    def rgb_at(fraction):
+        for (start, first), (end, last) in segments:
+            if fraction <= end:
+                mix = (fraction - start) / (end - start)
+                return tuple(round(a * (1 - mix) + b * mix) for a, b in zip(first, last))
+        return colors[-1][1]
 
     def rows(width, height):
         for y in range(height):
             # The square source has blank margins. Fit the diagonal to the mark.
-            yield [color_at(stops, max(0, 2 * (.55 * x / max(1, width - 1) + .45 * y / max(1, height - 1)) - .5))
-                   for x in range(width)]
+            yield [rgb_at(max(0, 2 * (.55 * x / max(1, width - 1) +
+                                      .45 * y / max(1, height - 1)) - .5)) for x in range(width)]
 
     if Image is None:
         source = tk.PhotoImage(file=path)
         photo = source.subsample(max(1, math.ceil(max(source.width(), source.height()) / size)))
         width, height = photo.width(), photo.height()
         mask = [[max(photo.get(x, y)) < 64 for x in range(width)] for y in range(height)]
-        photo.put(" ".join("{" + " ".join(row) + "}" for row in rows(width, height)))
+        photo.put(" ".join("{" + " ".join("#%02x%02x%02x" % color for color in row) + "}"
+                           for row in rows(width, height)))
         for y, row in enumerate(mask):
             for x, transparent in enumerate(row):
                 if transparent:
@@ -224,8 +286,7 @@ def gradient_logo(path, size):
         opacity = source.convert("L")
         opacity.thumbnail((size, size), Image.Resampling.LANCZOS)
     artwork = Image.new("RGB", opacity.size)
-    artwork.putdata([tuple(int(color[i:i + 2], 16) for i in (1, 3, 5))
-                     for row in rows(*opacity.size) for color in row])
+    artwork.putdata([color for row in rows(*opacity.size) for color in row])
     artwork.putalpha(opacity.point(lambda value: max(0, min(255, (value - 30) * 255 // 165))))
     return ImageTk.PhotoImage(artwork)
 
