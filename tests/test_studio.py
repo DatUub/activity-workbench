@@ -864,6 +864,16 @@ class StudioTests(unittest.TestCase):
             {"id": 153, "time": "2026-12-14T19:00:00"},
         ]))
 
+    def test_parse_gpu_reset_events(self):
+        self.assertEqual(core.parse_gpu_reset_events([
+            {"id": 153, "time": "2026-12-14T22:13:00"},
+            {"id": 41, "time": "2026-12-14T23:00:00"},
+            {"id": 153, "time": "2026-12-14T23:01:00"},
+            {"id": 153, "time": "2026-12-14T22:39:00"},
+        ]), "2026-12-14T23:01:00")
+        self.assertIsNone(core.parse_gpu_reset_events([]))
+        self.assertIsNone(core.parse_gpu_reset_events([{"id": 153}, {"id": "x", "time": "x"}]))
+
     def test_start_activity_non_elevated_hidden(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

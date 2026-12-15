@@ -176,6 +176,9 @@ class Studio(tk.Tk):
         self.activity_zip_project = None
         self.messages = queue.Queue()
         self.hang_queue = queue.Queue()
+        self.tdr_queue = queue.Queue()
+        self.hang_seen_stamp = None
+        self.tdr_started = False
         self.crash_banner = None
         self.crash_banner_bar = None
         self.update_messages = queue.Queue()
@@ -235,6 +238,7 @@ class Studio(tk.Tk):
         self.hardware_timer = self.after(200, self.poll_hardware)
         self.app_update_timer = self.after(1500, self.maybe_check_app_update)
         self.deiconify()
+        self.schedule_tdr_check()
 
     @property
     def palette(self):
@@ -837,16 +841,60 @@ class Studio(tk.Tk):
             result = self.hang_queue.get_nowait()
         except queue.Empty:
             return
+        if result.get("hang"):
+            self.hang_seen_stamp = result["hang"]
         if self.crash_banner is not None or not result.get("hang"):
+            return
+        self.show_crash_banner(
+            f"Last session ended in a GPU hang (driver reset at {result['hang']}) — check run logs.")
+
+    def show_crash_banner(self, text):
+        if self.crash_banner is not None and self.crash_banner.winfo_exists():
+            self.crash_banner.configure(text=text)
             return
         bar = tk.Frame(self.right, bg=self.palette.panel, padx=14, pady=8,
                        highlightbackground=self.palette.danger, highlightthickness=1)
         self.crash_banner_bar = bar
-        self.crash_banner = self.label(
-            bar, f"Last session ended in a GPU hang (driver reset at {result['hang']}) — check run logs.",
-            10, self.palette.danger, True)
+        self.crash_banner = self.label(bar, text, 10, self.palette.danger, True)
         self.crash_banner.pack(anchor="w")
         bar.pack(side="top", fill="x", padx=25, pady=(12, 0), before=self.main)
+
+    def schedule_tdr_check(self):
+        if not core.WINDOWS:
+            return
+        self.after(60000, self.start_tdr_check)
+
+    def start_tdr_check(self):
+        threading.Thread(target=self.watch_tdr_reset, daemon=True).start()
+        self.after(60000, self.start_tdr_check)
+
+    def watch_tdr_reset(self):
+        stamp = core.latest_gpu_reset()
+        if stamp:
+            self.tdr_queue.put(stamp)
+
+    def poll_tdr_reset(self):
+        try:
+            stamp = self.tdr_queue.get_nowait()
+        except queue.Empty:
+            return
+        if not stamp or stamp == self.hang_seen_stamp:
+            return
+        self.hang_seen_stamp = stamp
+        self.show_crash_banner(
+            f"GPU driver reset detected ({stamp}) — window refreshed. Runs during this session may be affected.")
+        self.refresh_after_driver_reset()
+
+    def refresh_after_driver_reset(self):
+        try:
+            self.configure_theme()
+            self._recolor_crash_banner()
+            self.render_app_update_banner()
+            self.update_idletasks()
+            self.withdraw()
+            self.after(80, self.deiconify)
+        except tk.TclError:
+            pass
 
     def _recolor_crash_banner(self):
         def alive(widget):
@@ -1990,6 +2038,7 @@ class Studio(tk.Tk):
         self.poll_timer = None
         try:
             self.poll_gpu_hang()
+            self.poll_tdr_reset()
             self.poll_updates()
             self.poll_visibility()
             self.poll_app_update()
