@@ -26,7 +26,7 @@ from datetime import datetime
 from pathlib import Path, PurePosixPath
 from urllib.parse import unquote, urlsplit
 
-APP_VERSION = '0.1.5.3'
+APP_VERSION = '0.1.5.4'
 APP_REPO = "ScikuVRC/luna-benchmark-studio"
 APP = Path(__file__).resolve().parent
 BUNDLE = APP / "assets" / "activity-bench-kit.zip"

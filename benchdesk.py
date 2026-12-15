@@ -187,6 +187,10 @@ class Studio(tk.Tk):
         self.visibility_pending = set()
         self.visibility_messages = queue.Queue()
         self.visibility_buttons = {}
+        self.latest_ref_cache = {}
+        self.latest_pending = set()
+        self.latest_messages = queue.Queue()
+        self.build_title_labels = {}
         self.update_scan = None
         self.auto_update = bool(self.state.get("auto_update", True))
         self.update_channel = "prerelease" if str(self.state.get("update_channel", "stable")).strip().lower() in ("prerelease", "pre-release", "beta", "preview", "all") else "stable"
@@ -1272,6 +1276,7 @@ class Studio(tk.Tk):
     def render_build_rows(self):
         if self.page != "Builds" or not self.activity:
             return
+        self._ensure_latest_state()
         canvas = self.build_canvas
         start = canvas.yview()[0]
         for child in self.build_list.winfo_children():
@@ -1360,7 +1365,19 @@ class Studio(tk.Tk):
         canvas.update_idletasks()
         canvas.yview_moveto(start)
 
+    def _ensure_latest_state(self):
+        # __dict__ checks only: Tk __getattr__ delegation must never be consulted.
+        if "latest_ref_cache" not in self.__dict__:
+            self.latest_ref_cache = {}
+        if "latest_pending" not in self.__dict__:
+            self.latest_pending = set()
+        if "latest_messages" not in self.__dict__:
+            self.latest_messages = queue.Queue()
+        if "build_title_labels" not in self.__dict__:
+            self.build_title_labels = {}
+
     def _fetch_latest_refs(self, shown):
+        self._ensure_latest_state()
         jobs = []
         for row, info, key, partial in shown:
             if info:
@@ -1382,6 +1399,7 @@ class Studio(tk.Tk):
         threading.Thread(target=worker, daemon=True).start()
 
     def poll_latest_refs(self):
+        self._ensure_latest_state()
         while True:
             try:
                 slug, ref = self.latest_messages.get_nowait()
