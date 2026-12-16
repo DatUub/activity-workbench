@@ -1391,6 +1391,12 @@ class StudioTests(unittest.TestCase):
             self.assertTrue((Path(project["root"]) / "benchkit.json").is_file())
             self.assertEqual(core.fairbench_project_root(project), Path(project["root"]).resolve())
 
+    def test_bundled_fairbench_kit_is_discoverable(self):
+        bundled = core.APP / "assets" / "fairbench-kit"
+        self.assertTrue((bundled / core.FAIRBENCH_RUNNER).is_file())
+        self.assertTrue((bundled / "config" / "series_s.json").is_file())
+        self.assertEqual(core.fairbench_kit_root(), bundled.resolve())
+
     def test_fairbench_params_passes_larp_prefix_and_profile(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

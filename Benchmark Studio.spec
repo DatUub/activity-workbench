@@ -60,6 +60,7 @@ if windows:
 analysis = Analysis(
     ["benchdesk.py"],
     datas=[("assets/activity-bench-kit.zip", "assets"), ("assets/activity-builds.json", "assets"),
+           ("assets/fairbench-kit", "assets/fairbench-kit"),
            ("assets/luna-asset-sheet.png", "assets"),
            ("assets/luna-logo.png", "assets"), ("assets/lunar-orbit.png", "assets")],
     hiddenimports=[
