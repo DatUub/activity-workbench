@@ -27,10 +27,11 @@ from datetime import datetime
 from pathlib import Path, PurePosixPath
 from urllib.parse import unquote, urlsplit
 
-APP_VERSION = '0.1.7'
+APP_VERSION = '0.1.8'
 APP_REPO = "ScikuVRC/luna-benchmark-studio"
 APP = Path(__file__).resolve().parent
 BUNDLE = APP / "assets" / "activity-bench-kit.zip"
+ACTIVITY_BUILD_SNAPSHOT = APP / "assets" / "activity-builds.json"
 WINDOWS = sys.platform == "win32"
 PLATFORM = "windows" if WINDOWS else "linux" if sys.platform.startswith("linux") else sys.platform
 XDG_DATA = Path(os.environ.get("XDG_DATA_HOME", ""))
@@ -503,7 +504,14 @@ def fetch_activity_builds(timeout=10):
         raw = response.read(MAX_REVIEW_BYTES + 1)
     if len(raw) > MAX_REVIEW_BYTES:
         raise ValueError("The actiVIty Builds response is too large.")
-    payload = json.loads(raw.decode("utf-8"))
+    return parse_activity_builds(json.loads(raw.decode("utf-8")))
+
+
+def load_bundled_activity_builds():
+    return parse_activity_builds(read_json(ACTIVITY_BUILD_SNAPSHOT, {"builds": []}))
+
+
+def parse_activity_builds(payload):
     builds = payload.get("builds") if isinstance(payload, dict) else None
     if not isinstance(builds, list):
         raise ValueError("The actiVIty Builds response is missing its builds list.")
@@ -534,7 +542,11 @@ def fetch_activity_builds(timeout=10):
         raw_vendors = entry.get("vendors")
         vendors = [v.strip().upper() for v in raw_vendors if isinstance(v, str)] if isinstance(raw_vendors, list) else []
         gpu = ", ".join(vendor for vendor in GPU_VENDORS if vendor.upper() in vendors) or "?"
-        entries.append({"id": slug, "name": name, "source": source, "link": link if valid else "", "gpu": gpu})
+        status = str(entry.get("status") or "").strip()
+        if status not in ("Playable", "In-Game"):
+            status = ""
+        entries.append({"id": slug, "name": name, "source": source, "link": link if valid else "",
+                        "gpu": gpu, "status": status})
     return entries
 
 
@@ -542,7 +554,7 @@ def catalog_source_key(source):
     return source.rstrip("/").removesuffix(".git").casefold()
 
 
-def merge_activity_catalog(root, entries):
+def merge_activity_catalog(root, entries, *, refresh_gpu=True):
     path = Path(root) / "builds" / "catalog.txt"
     raw = read_text(path)
     lines = raw.splitlines()
@@ -560,7 +572,7 @@ def merge_activity_catalog(root, entries):
             continue
         key = catalog_source_key(source)
         if key in sources:
-            if entry["gpu"] != "?":
+            if refresh_gpu and entry["gpu"] != "?":
                 for index in sources[key]:
                     row = lines[index].split("|")
                     if row[4] != entry["gpu"]:

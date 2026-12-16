@@ -405,7 +405,8 @@ class Studio(tk.Tk):
         self.latest_messages = queue.Queue()
         self.build_title_labels = {}
         self.update_scan = None
-        self.activity_catalog = None
+        self.activity_catalog = core.load_bundled_activity_builds()
+        self.activity_catalog_live = False
         self.activity_catalog_kit = None
         self.activity_catalog_due = 0
         self.activity_catalog_loading = False
@@ -1731,7 +1732,8 @@ class Studio(tk.Tk):
         self._fetch_latest_refs(shown)
         installed = sum(bool(record[1]) for record in records)
         available = sum(bool(self.update_cache.get(record[2])) for record in records)
-        self.build_status.configure(text=f"{installed} installed   ·   {available} updates available")
+        self.build_status.configure(text=f"{len(shown) + external} shown   ·   "
+                                         f"{installed} installed   ·   {available} updates available")
         canvas.update_idletasks()
         canvas.yview_moveto(start)
 
@@ -1742,7 +1744,7 @@ class Studio(tk.Tk):
         for entry in self.activity_catalog or []:
             if entry["source"] or not core.gpu_matches_filter(entry["gpu"], vendor, include_unknown):
                 continue
-            if query and query not in f"{entry['name']} {entry['gpu']}".casefold():
+            if query and query not in f"{entry['name']} {entry['id']} {entry['gpu']} {entry['status']}".casefold():
                 continue
             count += 1
             frame = tk.Frame(self.build_list, bg=self.palette.field, padx=13, pady=7)
@@ -1751,7 +1753,10 @@ class Studio(tk.Tk):
             self.button(frame, "Open source" if link else "View catalog",
                         lambda url=link or core.ACTIVITY_BUILDS_URL: webbrowser.open(url)).pack(side="right")
             self.label(frame, entry["name"], 11, self.palette.text, True).pack(anchor="w")
-            detail = "External source" if link else "No download listed"
+            if entry["status"] == "In-Game":
+                detail = "In-game build"
+            else:
+                detail = "External source" if link else "Source on actiVIty"
             self.label(frame, f"{detail}   ·   {entry['gpu']}", 9, self.palette.muted).pack(anchor="w")
         return count
 
@@ -1817,11 +1822,13 @@ class Studio(tk.Tk):
                 self.status.set("Build updates will be checked after the current job finishes")
                 self.activity_catalog_due = 0
             return
+        kit_changed = self.activity_catalog_kit != self.kit
+        if kit_changed:
+            self.apply_activity_catalog()
         if self.activity_catalog_loading:
             return
         if not manual and time.monotonic() < self.activity_catalog_due:
-            if self.activity_catalog is not None and self.activity_catalog_kit != self.kit:
-                self.apply_activity_catalog()
+            if kit_changed:
                 self.scan_updates()
             return
         self.activity_catalog_loading = True
@@ -1840,7 +1847,7 @@ class Studio(tk.Tk):
 
     def apply_activity_catalog(self):
         try:
-            core.merge_activity_catalog(self.kit, self.activity_catalog)
+            core.merge_activity_catalog(self.kit, self.activity_catalog, refresh_gpu=self.activity_catalog_live)
         except OSError as error:
             self.status.set(f"Could not save actiVIty builds: {error}")
         self.activity_catalog_kit = self.kit
@@ -1858,6 +1865,7 @@ class Studio(tk.Tk):
         self.activity_catalog_due = time.monotonic() + (120 if entries is None else 900)
         if entries is not None:
             self.activity_catalog = entries
+            self.activity_catalog_live = True
             self.apply_activity_catalog()
             if manual:
                 self.status.set(f"Refreshed {len(entries)} actiVIty listings")

@@ -264,6 +264,22 @@ class StudioTests(unittest.TestCase):
             ])
             self.assertFalse(core.merge_activity_catalog(root, entries))
 
+    def test_bundled_activity_catalog_adds_missing_builds_without_network(self):
+        entries = core.load_bundled_activity_builds()
+        by_id = {entry["id"]: entry for entry in entries}
+        self.assertEqual(len(by_id), len(entries))
+        self.assertEqual(by_id["whiplash"]["status"], "In-Game")
+        self.assertFalse(by_id["cnf"]["link"])
+        with tempfile.TemporaryDirectory() as tmp:
+            project = import_bundled_kit(Path(tmp))
+            root = Path(project["root"])
+            before = {row[0]: row for row in core.catalog(root)}
+            self.assertTrue(core.merge_activity_catalog(root, entries, refresh_gpu=False))
+            after = {row[0]: row for row in core.catalog(root)}
+            self.assertTrue({"luna", "dagorhir", "clancy-larp", "mothercore", "revive"} <= after.keys())
+            self.assertTrue(all(after[slug] == row for slug, row in before.items()))
+            self.assertFalse(core.merge_activity_catalog(root, entries, refresh_gpu=False))
+
     def test_activity_sha_manifest_from_bundled_zip(self):
         with tempfile.TemporaryDirectory() as tmp:
             project = import_bundled_kit(Path(tmp))
