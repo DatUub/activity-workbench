@@ -447,6 +447,7 @@ class Studio(tk.Tk):
         self.queue_tree = None
         self.gate_labels = {}
         self.page = ""
+        self.setup_open = False
         self.hardware = None
         self.hero = None
         self.nav_started = None
@@ -581,11 +582,11 @@ class Studio(tk.Tk):
         self.theme_picker.set(theme_name(self.state.get("theme")))
         self.theme_picker.pack(fill="x")
         self.theme_picker.bind("<<ComboboxSelected>>", lambda _: self.safely(self.switch_theme))
-        self.label(self.sidebar, "Bench kit", 10, caption, True).pack(anchor="w", pady=(10, 7))
+        self.label(self.sidebar, "Project kit", 10, caption, True).pack(anchor="w", pady=(10, 7))
         self.project_picker = ttk.Combobox(self.sidebar, state="readonly", width=15)
         self.project_picker.pack(fill="x")
         self.project_picker.bind("<<ComboboxSelected>>", self.switch_project)
-        self.label(self.sidebar, "Test kit", 10, caption, True).pack(anchor="w", pady=(10, 7))
+        self.label(self.sidebar, "Run kit", 10, caption, True).pack(anchor="w", pady=(10, 7))
         self.test_kit_picker = ttk.Combobox(
             self.sidebar, state="readonly", width=15,
             values=[label for _, label in core.TEST_KITS])
@@ -1278,13 +1279,13 @@ class Studio(tk.Tk):
     def build_queue_panel(self, parent):
         card = self.card(parent, "Run Queue")
         card.pack(fill="x", pady=(0, 13) if self.roomy else 0)
-        self.label(card, "Every queued build with its revision, Series S / Series X profile and selected test kit. "
-                   "Select rows to reorder, pause, remove, edit, or run selected items.", 9, self.palette.muted).pack(anchor="w")
+        self.label(card, "Double-click any row (or press Run selected) to run it now. "
+                   "Select rows to reorder, pause, remove, or change profile and test kit.", 9, self.palette.muted).pack(anchor="w")
         frame = tk.Frame(card, bg=self.palette.panel)
         frame.pack(fill="x", pady=(6, 4))
         columns = ("Build", "Revision", "Profile", "Test kit", "Status")
         widths = (160, 100, 70, 100, 80)
-        self.queue_tree = ttk.Treeview(frame, columns=columns, show="headings", height=5, selectmode="extended")
+        self.queue_tree = ttk.Treeview(frame, columns=columns, show="headings", height=6, selectmode="extended")
         for name, width in zip(columns, widths):
             self.queue_tree.heading(name, text=name, anchor="w")
             self.queue_tree.column(name, width=width, minwidth=50, anchor="w")
@@ -1295,6 +1296,9 @@ class Studio(tk.Tk):
         scroll.pack(side="right", fill="y")
         self.queue_tree.pack(side="left", fill="x", expand=True)
         self.queue_tree.bind("<<TreeviewSelect>>", self.queue_selection_changed)
+        self.queue_tree.bind("<Double-1>", lambda _: self.safely(self.run_selected_queue_item))
+        self.queue_tree.bind("<Return>", lambda _: self.safely(self.run_selected_queue_item))
+        self.queue_tree.bind("<Button-3>", self.queue_context_menu)
         edit = tk.Frame(card, bg=self.palette.panel)
         edit.pack(fill="x", pady=(4, 2))
         self.label(edit, "Profile", 9, self.palette.muted, True).pack(side="left", padx=(0, 4))
@@ -1357,6 +1361,38 @@ class Studio(tk.Tk):
             self.queue_profile_box.set("Series X" if item.get("profile") == "series-x" else "Series S")
         if hasattr(self, "queue_kit_box"):
             self.queue_kit_box.set(core.test_kit_label(item.get("test_kit")))
+
+    def run_selected_queue_item(self, item_id=None):
+        ids = [item_id] if item_id else self.queue_selected_ids()
+        if not ids:
+            raise ValueError("Click a queued build first, then run it.")
+        self.available()
+        self.save()
+        self.start_queue_runner([ids[0]])
+
+    def queue_context_menu(self, event):
+        tree = self.queue_tree
+        if tree is None:
+            return
+        row = tree.identify_row(event.y)
+        if row:
+            if row not in tree.selection():
+                tree.selection_set(row)
+            self.queue_selection_changed()
+        menu = tk.Menu(self, tearoff=0, bg=self.palette.panel, fg=self.palette.text,
+                       activebackground=self.palette.select, activeforeground=self.palette.text)
+        menu.add_command(label="Run now", command=lambda r=row: self.safely(lambda: self.run_selected_queue_item(r)) if r else None)
+        menu.add_command(label="Run selected", command=lambda: self.safely(lambda: self.start_queue_runner(self.queue_selected_ids() or None)))
+        menu.add_separator()
+        menu.add_command(label="Pause / Resume", command=lambda: self.safely(self.queue_toggle_pause))
+        menu.add_command(label="Move up", command=lambda: self.safely(lambda: self.queue_move_selected(-1)))
+        menu.add_command(label="Move down", command=lambda: self.safely(lambda: self.queue_move_selected(1)))
+        menu.add_separator()
+        menu.add_command(label="Remove", command=lambda: self.safely(self.queue_remove_selected))
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
 
     def queue_apply_selected(self):
         ids = self.queue_selected_ids()
@@ -1444,6 +1480,26 @@ class Studio(tk.Tk):
         self.save()
         self.status.set(f"Queued local build · {build.get('name', slug)}")
         self.show(self.page or "Workspace")
+
+    def run_build_now(self, slug, name="", revision="", source="", exe_path=""):
+        self.available()
+        self.save()
+        kit = core.project_test_kit(self.project)
+        item = next((it for it in core.project_run_queue(self.project)
+                     if it.get("slug") == slug and it.get("test_kit") == kit), None)
+        if item is None:
+            item = core.queue_add_item(self.project, slug, name=name or slug, revision=revision,
+                                       profile="series-s", test_kit=kit, source=source, exe_path=exe_path)
+            self.save()
+        self.start_queue_runner([item["id"]])
+
+    def run_local_build(self, slug):
+        build = core.find_local_build(self.project, slug)
+        if not build:
+            raise ValueError("That local build reference no longer exists.")
+        self.run_build_now(slug, build.get("name", slug),
+                           build.get("version") or build.get("sha256", "")[:12],
+                           exe_path=build.get("exe", ""))
 
     def open_kit_folder(self):
         self.save()
@@ -1578,7 +1634,7 @@ class Studio(tk.Tk):
             specs.pack(fill="x", pady=(0, 13) if self.nebula else 0)
         else:
             controls.grid(row=0, column=1, sticky="nsew", padx=(7, 0))
-        primary = self.button(controls, "▶   Run benchmark", lambda: self.run(True), True, action_style="Run")
+        primary = self.button(controls, "Run selected build", lambda: self.run(True), True, action_style="Run")
         if not self.roomy:
             primary.configure(font=self.font(12, "bold"), pady=9)
         primary.pack(fill="x", pady=(1, 9))
@@ -1643,26 +1699,46 @@ class Studio(tk.Tk):
             self.button(custom_actions, "Open kit settings", lambda: self.show("Settings")).pack(side="right")
 
         self.build_queue_panel(self.body)
-        inputs = self.card(self.body, "Project setup")
+        inputs = self.card(self.body)
         inputs.pack(fill="x", pady=(0, 2) if self.roomy else 0)
-        self.field(inputs, "Build destination", "build_dir", "folder")
-        self.field(inputs, "Game executable", "game", "exe")
-        self.field(inputs, "Git or release URL" if self.activity else "URL or source folder", "source",
-                   None if self.activity else "folder")
-        self.field(inputs, "Tag or commit", "ref")
-        actions = tk.Frame(inputs, bg=self.palette.panel)
-        actions.pack(anchor="e", pady=(6, 0))
-        self.button(actions, "Save project", self.save_notice, action_style="Action").pack(side="left")
-        self.button(actions, "Open Kit Folder", self.open_kit_folder).pack(side="left", padx=(8, 0))
-        self.button(actions, "Failed runs", self.show_failed_runs_dialog).pack(side="left", padx=(8, 0))
-        if self.activity:
-            self.button(actions, "Browse review list",
-                        lambda: self.open_add_source_dialog(focus_review=True)).pack(side="left", padx=(8, 0))
-            self.button(actions, "Add source to builds", self.add_source).pack(side="left", padx=(8, 0))
+        header = tk.Frame(inputs, bg=self.palette.panel)
+        header.pack(fill="x")
+        self.label(header, "Project setup", 13, self.palette.text, True).pack(side="left")
+        configured = bool((self.project.get("game") or "").strip() and (self.project.get("build_dir") or "").strip())
+        setup_open = bool(getattr(self, "setup_open", False)) or not configured
+        toggle = self.button(header, "Hide" if setup_open else "Show",
+                             self.toggle_project_setup)
+        toggle.pack(side="right")
+        if not setup_open:
+            self.label(inputs, "Game executable, build folder, source and kit tools are hidden. Click Show to edit.",
+                       9, self.palette.muted).pack(anchor="w", pady=(4, 0))
+            body = None
+        else:
+            body = inputs
+        if body is not None:
+            self.field(body, "Build destination", "build_dir", "folder")
+            self.field(body, "Game executable", "game", "exe")
+            self.field(body, "Git or release URL" if self.activity else "URL or source folder", "source",
+                       None if self.activity else "folder")
+            self.field(body, "Tag or commit", "ref")
+            actions = tk.Frame(body, bg=self.palette.panel)
+            actions.pack(anchor="e", pady=(6, 0))
+            self.button(actions, "Save project", self.save_notice, action_style="Action").pack(side="left")
+            self.button(actions, "Open Kit Folder", self.open_kit_folder).pack(side="left", padx=(8, 0))
+            self.button(actions, "Failed runs", self.show_failed_runs_dialog).pack(side="left", padx=(8, 0))
+            if self.activity:
+                self.button(actions, "Browse review list",
+                            lambda: self.open_add_source_dialog(focus_review=True)).pack(side="left", padx=(8, 0))
+                self.button(actions, "Add source to builds", self.add_source).pack(side="left", padx=(8, 0))
         if self.nebula:
             self.nebula_surfaces.cards = controls, specs, inputs
             for card in self.nebula_surfaces.cards:
                 self.nebula_surfaces.watch(card)
+
+    def toggle_project_setup(self):
+        configured = bool((self.project.get("game") or "").strip() and (self.project.get("build_dir") or "").strip())
+        self.setup_open = not (bool(getattr(self, "setup_open", False)) or not configured)
+        self.show("Workspace")
 
     def save_notice(self):
         self.save()
@@ -1983,8 +2059,8 @@ class Studio(tk.Tk):
                 delete = self.button(actions, "Delete", lambda row=row: self.delete_build(row), danger=True)
                 delete.configure(state="disabled" if busy else "normal")
                 delete.pack(side="right", padx=(6, 0))
-            if not info or remote or slug not in queued:
-                caption = "Update" if remote else "Finish setup" if info else "Download"
+            if not info or remote:
+                caption = "Update" if remote else "Download"
                 button = self.button(actions, caption, lambda row=row, remote=remote: self.download_build(row, remote),
                                      primary=bool(remote))
                 button.configure(state="disabled" if busy else "normal")
@@ -2008,6 +2084,22 @@ class Studio(tk.Tk):
                 state.pack(side="right", padx=(5, 7))
                 access.pack(side="right", padx=(4, 12))
                 title.pack(side="left", fill="x", expand=True)
+            if info:
+                exe_path = str(core.build_executable(work, slug, info))
+                queued_now = slug in queued
+                run_btn = self.button(actions, "Run", lambda row=row, rev=revision, exe=exe_path:
+                                      self.run_build_now(row[0], row[1], rev, row[2], exe), primary=True)
+                run_btn.configure(state="disabled" if busy else "normal")
+                run_btn.pack(side="right", padx=(6, 0))
+                if not queued_now:
+                    q_btn = self.button(actions, "Queue", lambda row=row: self.queue_build_row(row))
+                    q_btn.configure(state="disabled" if busy else "normal")
+                    q_btn.pack(side="right", padx=(6, 0))
+                click = lambda event, slug=slug, name=row[1], rev=revision, src=row[2], exe=exe_path: (
+                    self.safely(lambda: self.run_build_now(slug, name, rev, src, exe)))
+                for widget in (frame, title, details, title_label):
+                    widget.bind("<Double-1>", click)
+                    widget.configure(cursor="hand2")
         external = self.render_external_builds()
         local_count = self._render_local_build_rows()
         if not shown and not external and not local_count:
@@ -2034,9 +2126,12 @@ class Studio(tk.Tk):
             actions = tk.Frame(frame, bg=frame.cget("bg"))
             actions.pack(side="right")
             slug = build.get("slug", "")
-            self.button(actions, "Queue", lambda slug=slug: self.queue_local_build(slug)).pack(side="right")
+            self.button(actions, "Run", lambda slug=slug: self.run_local_build(slug), primary=True).pack(side="right")
+            self.button(actions, "Queue", lambda slug=slug: self.queue_local_build(slug)).pack(side="right", padx=(6, 0))
             self.button(actions, "Open folder", lambda path=build.get("root", ""): core.open_path(path)).pack(side="right", padx=6)
             self.button(actions, "Remove", lambda slug=slug: self.remove_local_build(slug), danger=True).pack(side="right")
+            frame.bind("<Double-1>", lambda _e, slug=slug: self.safely(lambda: self.run_local_build(slug)))
+            frame.configure(cursor="hand2")
         return len(builds)
 
     def render_local_build_rows(self):
@@ -2301,6 +2396,17 @@ class Studio(tk.Tk):
             self.add_slugs_to_run_queue([slug])
         self.save()
         self.render_queue_panel()
+
+    def queue_build_row(self, row):
+        self.available()
+        self.save()
+        added = self.add_slugs_to_run_queue([row[0]])
+        self.save()
+        self.render_queue_panel()
+        if added:
+            self.status.set(f"Added to queue · {row[1]}")
+        else:
+            self.status.set(f"Already queued · {row[1]}")
 
     def download_build(self, row, revision=None):
         self.available()
