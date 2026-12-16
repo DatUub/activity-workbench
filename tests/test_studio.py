@@ -236,6 +236,34 @@ class StudioTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "size limit"):
                 core.fetch_activity_review(api_url=core.ACTIVITY_REVIEW_API)
 
+    def test_activity_builds_sync_preserves_pins_and_handles_external_links(self):
+        payload = {"builds": [
+            {"id": "existing", "name": "Existing", "repoUrl": "https://github.com/Owner/game.git",
+             "vendors": ["amd", "nvidia"]},
+            {"id": "new", "name": "New | Build", "repoUrl": "https://git.leonida.now/team/game/releases"},
+            {"id": "external", "name": "External", "repoUrl": "https://gofile.io/d/abc"},
+            {"id": "in-game", "name": "In game"},
+            {"id": "unsafe", "name": "Unsafe", "repoUrl": "https://user:secret@github.com/owner/game"},
+        ]}
+        with mock.patch("urllib.request.urlopen", return_value=FakeResponse(json.dumps(payload).encode())):
+            entries = core.fetch_activity_builds()
+        self.assertEqual(entries[2]["link"], "https://gofile.io/d/abc")
+        self.assertEqual(entries[3]["link"], "")
+        self.assertEqual(entries[4]["link"], "")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "builds").mkdir()
+            path = root / "builds" / "catalog.txt"
+            path.write_text("# original\nlocal|Local name|https://github.com/owner/game|v2|AMD|local-launcher\n"
+                            "new|My kit|https://github.com/my/kit||?|auto\n", encoding="utf-8")
+            self.assertTrue(core.merge_activity_catalog(root, entries))
+            self.assertEqual(core.catalog(root), [
+                ["local", "Local name", "https://github.com/owner/game", "v2", "NVIDIA, AMD", "local-launcher"],
+                ["new", "My kit", "https://github.com/my/kit", "", "?", "auto"],
+                ["new-2", "New Build", "https://git.leonida.now/team/game", "", "?", "auto"],
+            ])
+            self.assertFalse(core.merge_activity_catalog(root, entries))
+
     def test_activity_sha_manifest_from_bundled_zip(self):
         with tempfile.TemporaryDirectory() as tmp:
             project = import_bundled_kit(Path(tmp))
@@ -961,8 +989,8 @@ class StudioTests(unittest.TestCase):
             def __exit__(self, *args):
                 return False
 
-            def read(self, n=-1):
-                return b'{"tag_name": "v0.7.5", "draft": false, "prerelease": false}'
+            def geturl(self):
+                return "https://github.com/skuza-oss/vodka/releases/tag/v0.7.5"
 
         row = ["vodka", "vodka", "https://github.com/skuza-oss/vodka", "v0.2.2", "NVIDIA", "auto"]
         core._LATEST_REF_CACHE.clear()
@@ -1055,39 +1083,74 @@ class StudioTests(unittest.TestCase):
         self.assertTrue(core._git_status_dirty("?? new.txt\n M bench_core.py\n"))
         self.assertFalse(core._git_status_dirty(None))
 
-    def test_windows_updater_script_is_plain_cmd(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            script = core._write_windows_updater(Path(tmp) / "new.exe", Path(tmp) / "app.exe", 12345)
-            try:
-                content = script.read_text(encoding="ascii")
-                self.assertIn('set "PID=12345"', content)
-                self.assertNotIn("EncodedCommand", content)
-                self.assertNotIn("FromBase64String", content)
-                self.assertIn(".old-", content)
-                self.assertIn("luna-update-", content)
-                self.assertIn('ren "%DST%"', content)
-            finally:
-                script.unlink(missing_ok=True)
+    def test_windows_updater_stages_in_install_directory_and_preserves_target_name(self):
+        with tempfile.TemporaryDirectory(prefix="Studio % Test ") as tmp:
+            root = Path(tmp)
+            exe = root / "Custom Studio.exe"
+            package = root / "studio.zip"
+            with zipfile.ZipFile(package, "w") as archive:
+                archive.writestr("Benchmark Studio.exe", b"exe")
+                archive.writestr("_internal/runtime.dll", b"dll")
+            with mock.patch.object(core, "DATA", root / "data"), \
+                    mock.patch.object(core, "WINDOWS", True), \
+                    mock.patch.object(sys, "frozen", True, create=True), \
+                    mock.patch.object(core.subprocess, "Popen") as launch:
+                self.assertEqual(core.apply_app_update(package, target_exe=exe, pid=12345), "restarting")
+            command = launch.call_args.args[0]
+            script = Path(command[-1])
+            self.assertEqual(script.parent.parent, root)
+            self.assertEqual(launch.call_args.kwargs["cwd"], root.parent)
+            config = json.loads((script.parent / "update.json").read_text(encoding="utf-8"))
+            self.assertEqual(config["pid"], 12345)
+            self.assertEqual(config["target"], str(exe))
+            self.assertEqual(config["sha"], core.file_sha256(package).lower())
+            self.assertTrue((Path(config["payload"]) / "_internal" / "runtime.dll").is_file())
 
-    def test_windows_updater_folder_swap_script(self):
+    def test_update_download_requires_checksum_and_retries_short_response(self):
+        from io import BytesIO
+
+        content = b"complete update"
+        short = BytesIO(content[:4])
+        complete = BytesIO(content)
+        for response in (short, complete):
+            response.headers = {"Content-Length": str(len(content))}
+        info = {"asset_name": "update.zip", "asset_url": "https://example.test/update.zip"}
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch("urllib.request.urlopen", side_effect=[short, complete]) as urlopen, \
+                mock.patch.object(core.time, "sleep"):
+            with self.assertRaisesRegex(RuntimeError, "missing a SHA-256"):
+                core.download_app_update(info, dest_dir=tmp)
+            urlopen.assert_not_called()
+            info["sha256"] = hashlib.sha256(content).hexdigest()
+            self.assertEqual(core.download_app_update(info, dest_dir=tmp).read_bytes(), content)
+            self.assertEqual(urlopen.call_count, 2)
+            self.assertEqual([file.name for file in Path(tmp).iterdir()], ["update.zip"])
+
+    def test_linux_folder_update_replaces_runtime_and_rolls_back_on_launch_failure(self):
+        import tarfile
+
         with tempfile.TemporaryDirectory() as tmp:
-            install = Path(tmp) / "Benchmark Studio"
-            staged = Path(tmp) / "staged"
-            script = core._write_windows_updater(
-                staged, install / "Benchmark Studio.exe", 12345, sha="ab" * 32
-            )
-            try:
-                content = script.read_text(encoding="ascii")
-                self.assertIn("robocopy", content)
-                self.assertIn("_internal", content)
-                self.assertIn("echo %SHA%", content)
-                self.assertIn(".old-", content)
-                self.assertIn("luna-update-", content)
-                self.assertIn('ren "%DST%"', content)
-                self.assertIn(f'set "DST={install}"', content)
-                self.assertIn(f'set "SHA={"ab" * 32}"', content)
-            finally:
-                script.unlink(missing_ok=True)
+            root = Path(tmp)
+            payload = root / "payload"
+            install = root / "install"
+            for folder, build in ((payload, "new"), (install, "old")):
+                runtime = folder / "_internal"
+                runtime.mkdir(parents=True)
+                (runtime / f"{build}.dat").write_text(build, encoding="utf-8")
+                (folder / "luna-benchmark-studio").write_text(build, encoding="utf-8")
+            package = root / "update.tar.gz"
+            with tarfile.open(package, "w:gz") as archive:
+                archive.add(payload, arcname="Studio")
+            target = install / "luna-benchmark-studio"
+            with mock.patch.object(core.subprocess, "Popen", side_effect=OSError("launch failed")):
+                with self.assertRaisesRegex(OSError, "launch failed"):
+                    core._apply_linux_update(package, target)
+            self.assertEqual(target.read_text(encoding="utf-8"), "old")
+            self.assertTrue((install / "_internal" / "old.dat").is_file())
+            with mock.patch.object(core.subprocess, "Popen"):
+                self.assertEqual(core._apply_linux_update(package, target), "restarting")
+            self.assertEqual(target.read_text(encoding="utf-8"), "new")
+            self.assertEqual([item.name for item in (install / "_internal").iterdir()], ["new.dat"])
 
     def test_extract_update_zip_folder_build(self):
         with tempfile.TemporaryDirectory() as tmp:

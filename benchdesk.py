@@ -9,6 +9,7 @@ import re
 import runpy
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import tkinter as tk
@@ -123,14 +124,39 @@ def blend_color(start, end, amount):
     return "#" + "".join(f"{value:02x}" for value in values)
 
 
-def slide_meter(canvas, elapsed):
+def slide_meter(canvas, elapsed=None):
     width = canvas.winfo_width()
     if width < 2:
         return
     length = max(20, width * .24)
-    left = (elapsed % 1.15) / 1.15 * (width + length) - length
-    canvas.coords("track", 0, 0, width, canvas.winfo_height())
-    canvas.coords("segment", left, 0, left + length, canvas.winfo_height())
+    left = ((elapsed % 1.15) / 1.15 * (width + length) - length
+            if elapsed is not None else (width - length) / 2)
+    height = canvas.winfo_height()
+    canvas.coords("track", 0, 0, width, height)
+    canvas.coords("segment", left, 0, left + length, height)
+    canvas.coords("shine", left + length * .75, 0, left + length, height)
+
+
+class BuildTransfer(NamedTuple):
+    name: str
+    log: Path | None
+    position: str = ""
+
+
+def build_transfer_phase(log_text):
+    for original in reversed(log_text.splitlines()):
+        if original.startswith("Downloading test patch ·"):
+            return original
+        line = original.lower()
+        if "[8/8]" in line or "compiled:" in line:
+            return "Finishing setup"
+        if line == "compiling build" or "compiling without --locked" in line:
+            return "Compiling build"
+        if "[7/8]" in line:
+            return "Downloading source"
+        if "[6/8]" in line:
+            return "Downloading runtime files"
+    return "Preparing build"
 
 
 class BuildFailure(NamedTuple):
@@ -338,8 +364,9 @@ class NebulaSurfaces:
 
 
 class Studio(tk.Tk):
-    def __init__(self):
+    def __init__(self, test_patch=None):
         super().__init__()
+        self.test_patch = test_patch
         self.withdraw()
         self.title(f"LUNA Benchmark Studio {core.APP_VERSION}")
         self.geometry("1210x790")
@@ -378,7 +405,12 @@ class Studio(tk.Tk):
         self.latest_messages = queue.Queue()
         self.build_title_labels = {}
         self.update_scan = None
-        self.auto_update = bool(self.state.get("auto_update", True))
+        self.activity_catalog = None
+        self.activity_catalog_kit = None
+        self.activity_catalog_due = 0
+        self.activity_catalog_loading = False
+        self.activity_catalog_messages = queue.Queue()
+        self.auto_update = not test_patch and bool(self.state.get("auto_update", True))
         self.update_channel = "prerelease" if str(self.state.get("update_channel", "stable")).strip().lower() in ("prerelease", "pre-release", "beta", "preview", "all") else "stable"
         self.app_update_queue = queue.Queue()
         self.app_update_info = None
@@ -392,6 +424,8 @@ class Studio(tk.Tk):
         self.build_log = None
         self.last_failed_build_log = None
         self.build_job = ""
+        self.build_transfer = None
+        self.transfer_card = None
         self.find_build = ""
         self.batch_cancel = None
         self.gpu_choice = "All GPUs"
@@ -433,6 +467,10 @@ class Studio(tk.Tk):
         self.app_update_timer = self.after(1500, self.maybe_check_app_update)
         self.deiconify()
         self.schedule_tdr_check()
+        if test_patch:
+            self.activity_catalog_due = float("inf")
+            self.show("Builds")
+            self.after(400, self.start_test_download)
 
     @property
     def palette(self):
@@ -604,10 +642,15 @@ class Studio(tk.Tk):
         finally:
             splash.destroy()
 
-    def make_meter(self, parent):
-        canvas = tk.Canvas(parent, height=3, bg=parent.cget("bg"), highlightthickness=0, takefocus=False)
+    def make_meter(self, parent, *, download=False):
+        canvas = tk.Canvas(parent, height=7 if download else 3, bg=parent.cget("bg"),
+                           highlightthickness=0, takefocus=False)
         canvas.create_rectangle(0, 0, 0, 0, fill=self.palette.line, outline="", tags="track")
-        canvas.create_rectangle(0, 0, 0, 0, fill=self.palette.accent, outline="", tags="segment")
+        color = self.palette.action_solid if download else self.palette.accent
+        canvas.create_rectangle(0, 0, 0, 0, fill=color, outline="", tags="segment")
+        if download:
+            highlight = blend_color(self.palette.accent, self.palette.text, .36)
+            canvas.create_rectangle(0, 0, 0, 0, fill=highlight, outline="", tags="shine")
         return canvas
 
     def moving_allowed(self):
@@ -622,11 +665,16 @@ class Studio(tk.Tk):
 
     def sync_motion(self):
         allowed = self.moving_allowed()
+        transfer_visible = (self.page == "Builds" and self.transfer_card is not None
+                            and bool(self.transfer_card.winfo_manager()))
         busy = allowed and bool(self.job or self.update_scan)
-        if busy and not self.job_meter.winfo_manager():
+        sidebar_meter = busy and not transfer_visible
+        if sidebar_meter and not self.job_meter.winfo_manager():
             self.job_meter.pack(side="bottom", fill="x", pady=(0, 7))
-        elif not busy and self.job_meter.winfo_manager():
+        elif not sidebar_meter and self.job_meter.winfo_manager():
             self.job_meter.pack_forget()
+        if transfer_visible and not allowed:
+            slide_meter(self.transfer_meter)
         if allowed and (self.hero is not None or self.nav_started is not None or busy):
             if self.motion_timer is None:
                 self.motion_timer = self.after(40, self.animate_frame)
@@ -653,6 +701,8 @@ class Studio(tk.Tk):
                 self.paint_hero(now - self.hero_started)
             if self.job_meter.winfo_manager():
                 slide_meter(self.job_meter, now)
+            if self.page == "Builds" and self.transfer_card and self.transfer_card.winfo_manager():
+                slide_meter(self.transfer_meter, now)
         self.sync_motion()
 
     def paint_navigation(self, amount):
@@ -929,6 +979,7 @@ class Studio(tk.Tk):
         self.nebula_surfaces.cancel()
         self.nebula_surfaces.cards = ()
         self.hero = None
+        self.transfer_card = None
         for child in self.main.winfo_children():
             child.destroy()
         animate_nav = not self.roomy and page != self.page and self.moving_allowed()
@@ -1384,6 +1435,19 @@ class Studio(tk.Tk):
         return widget
 
     def builds(self, *, scan=True):
+        self.transfer_card = self.card(self.body)
+        title = tk.Frame(self.transfer_card, bg=self.palette.panel)
+        title.pack(fill="x")
+        self.transfer_title = self.label(title, "", 11, self.palette.text, True)
+        self.transfer_title.pack(side="left", fill="x", expand=True)
+        self.transfer_position = self.label(title, "", 9, self.palette.accent, True)
+        self.transfer_position.pack(side="right")
+        self.transfer_detail = self.label(self.transfer_card, "", 9, self.palette.muted)
+        self.transfer_detail.pack(anchor="w", pady=(3, 7))
+        self.transfer_meter = self.make_meter(self.transfer_card, download=True)
+        self.transfer_meter.pack(fill="x")
+        self.transfer_meter.bind("<Configure>", lambda event: slide_meter(event.widget))
+        self.refresh_build_transfer()
         if not self.activity:
             box = self.card(self.body, "Custom build")
             box.pack(fill="both", expand=True)
@@ -1423,9 +1487,11 @@ class Studio(tk.Tk):
         if self.roomy:
             toolbar_actions = tk.Frame(self.body, bg=self.palette.bg)
             toolbar_actions.pack(fill="x", pady=(0, 11))
-        self.button(toolbar_actions, "Check updates", lambda: self.scan_updates(force=True)).pack(side="right")
+        self.button(toolbar_actions, "Check updates", lambda: self.refresh_activity_builds(manual=True)).pack(side="right")
         self.button(toolbar_actions, "Verify SHA", self.open_integrity_dialog).pack(side="right", padx=7)
         self.button(toolbar_actions, "+ Add source", self.open_add_source_dialog, True).pack(side="right")
+        if self.test_patch:
+            self.button(toolbar_actions, "Test download", self.start_test_download, primary=True).pack(side="right")
 
         box = self.card(self.body)
         box.pack(fill="both", expand=True)
@@ -1460,7 +1526,62 @@ class Studio(tk.Tk):
         self.build_status.pack(side="left", fill="x", expand=True)
         self.render_build_rows()
         if scan:
-            self.scan_updates()
+            self.refresh_activity_builds()
+
+    def refresh_build_transfer(self):
+        if self.page != "Builds" or self.transfer_card is None:
+            return
+        transfer = self.build_transfer if self.job and self.job[2] == self.kit else None
+        if not transfer:
+            self.transfer_card.pack_forget()
+            return
+        self.transfer_title.configure(text=transfer.name)
+        self.transfer_position.configure(text=transfer.position)
+        if self.activity:
+            try:
+                phase = build_transfer_phase(self.log_excerpt(transfer.log))
+            except OSError:
+                phase = "Preparing build"
+        else:
+            phase = "Running build command"
+        self.transfer_detail.configure(text=phase)
+        if not self.transfer_card.winfo_manager():
+            siblings = self.body.pack_slaves()
+            options = {"before": siblings[0]} if siblings else {}
+            self.transfer_card.pack(fill="x", pady=(0, 11), **options)
+
+    def start_test_download(self):
+        self.available()
+        source = self.test_patch
+        log_path = core.DATA / "test-download.log"
+        self.build_transfer = BuildTransfer("Studio test patch", log_path)
+
+        def worker():
+            try:
+                with tempfile.TemporaryDirectory(dir=core.DATA) as staging, log_path.open(
+                    "w", encoding="utf-8", buffering=1
+                ) as log:
+                    def progress(done, total):
+                        if total:
+                            log.write(f"Downloading test patch · {done * 100 // total}%\n")
+                        time.sleep(.065)
+
+                    core.download_app_update(
+                        {"asset_name": source.name, "asset_url": source.as_uri(),
+                         "sha256": core.file_sha256(source)},
+                        dest_dir=staging, progress=progress,
+                    )
+            except (OSError, ValueError, RuntimeError) as error:
+                self.messages.put((False, str(error)))
+            else:
+                self.messages.put((True, "Test download complete · SHA-256 verified"))
+
+        thread = threading.Thread(target=worker, daemon=True)
+        self.job = (thread, "Test download", self.kit)
+        self.status.set("Downloading Studio test patch")
+        self.refresh_build_transfer()
+        self.sync_motion()
+        thread.start()
 
     def scroll_page(self, event):
         if self.home_canvas is not None and str(event.widget).startswith(str(self.home_canvas)):
@@ -1535,8 +1656,9 @@ class Studio(tk.Tk):
         for index, (row, info, key, partial) in enumerate(shown):
             slug, name, source, ref, gpu, _ = row
             revision = info.get("version") if info else ref
-            if not info and slug in self.latest_ref_cache:
-                revision = self.latest_ref_cache[slug]
+            latest, _ = self.latest_ref_cache.get(source, (None, 0))
+            if not info and latest:
+                revision = latest
             if "/releases/tag/" in (revision or ""):
                 revision = core.release_link(revision)[1]
             if revision and len(revision) in (40, 64) and all(char in "0123456789abcdef" for char in revision.lower()):
@@ -1552,7 +1674,9 @@ class Studio(tk.Tk):
                 details.pack(fill="x", pady=(6, 0))
             title_label = self.label(title, f"{name}   ·   {revision or 'Latest'}", 11, self.palette.text, True)
             title_label.pack(anchor="w")
-            self.build_title_labels[slug] = (title_label, name)
+            label_entries = self.build_title_labels.setdefault(source, [])
+            if not info:
+                label_entries.append((title_label, name))
             github_repo = core.github_repository(source)
             flag = self.build_visibility(github_repo)
             repo = "Private repository" if flag in {"Private", "Internal"} else source.split("://", 1)[-1]
@@ -1601,15 +1725,35 @@ class Studio(tk.Tk):
                 state.pack(side="right", padx=(5, 7))
                 access.pack(side="right", padx=(4, 12))
                 title.pack(side="left", fill="x", expand=True)
-        if not shown:
+        external = self.render_external_builds()
+        if not shown and not external:
             self.label(self.build_list, "No builds match the search.", color=self.palette.muted).pack(anchor="w", padx=12, pady=14)
-        self._fetch_latest_refs(shown)
         self._fetch_latest_refs(shown)
         installed = sum(bool(record[1]) for record in records)
         available = sum(bool(self.update_cache.get(record[2])) for record in records)
         self.build_status.configure(text=f"{installed} installed   ·   {available} updates available")
         canvas.update_idletasks()
         canvas.yview_moveto(start)
+
+    def render_external_builds(self):
+        query = self.build_filter.get().casefold().strip()
+        vendor, include_unknown = self.parse_gpu_filter(self.gpu_var.get())
+        count = 0
+        for entry in self.activity_catalog or []:
+            if entry["source"] or not core.gpu_matches_filter(entry["gpu"], vendor, include_unknown):
+                continue
+            if query and query not in f"{entry['name']} {entry['gpu']}".casefold():
+                continue
+            count += 1
+            frame = tk.Frame(self.build_list, bg=self.palette.field, padx=13, pady=7)
+            frame.pack(fill="x")
+            link = entry["link"]
+            self.button(frame, "Open source" if link else "View catalog",
+                        lambda url=link or core.ACTIVITY_BUILDS_URL: webbrowser.open(url)).pack(side="right")
+            self.label(frame, entry["name"], 11, self.palette.text, True).pack(anchor="w")
+            detail = "External source" if link else "No download listed"
+            self.label(frame, f"{detail}   ·   {entry['gpu']}", 9, self.palette.muted).pack(anchor="w")
+        return count
 
     def _ensure_latest_state(self):
         # __dict__ checks only: Tk __getattr__ delegation must never be consulted.
@@ -1623,24 +1767,24 @@ class Studio(tk.Tk):
             self.build_title_labels = {}
 
     def _fetch_latest_refs(self, shown):
+        if self.test_patch:
+            return
         self._ensure_latest_state()
         jobs = []
-        for row, info, key, partial in shown:
-            if info:
+        now = time.monotonic()
+        for row, info, _, _ in shown:
+            source = row[2]
+            _, expires = self.latest_ref_cache.get(source, (None, 0))
+            if info or expires > now or source in self.latest_pending or not core.github_repository(source):
                 continue
-            slug = row[0]
-            if slug in self.latest_ref_cache or slug in self.latest_pending:
-                continue
-            if not core.github_repository(row[2]):
-                continue
-            self.latest_pending.add(slug)
-            jobs.append((slug, row[2]))
+            self.latest_pending.add(source)
+            jobs.append(source)
         if not jobs:
             return
 
         def worker():
-            for slug, source in jobs:
-                self.latest_messages.put((slug, core.latest_upstream_ref(source)))
+            for source in jobs:
+                self.latest_messages.put((source, core.latest_upstream_ref(source)))
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -1648,16 +1792,15 @@ class Studio(tk.Tk):
         self._ensure_latest_state()
         while True:
             try:
-                slug, ref = self.latest_messages.get_nowait()
+                source, ref = self.latest_messages.get_nowait()
             except queue.Empty:
                 break
-            self.latest_pending.discard(slug)
+            self.latest_pending.discard(source)
+            old_ref, _ = self.latest_ref_cache.get(source, (None, 0))
+            self.latest_ref_cache[source] = (ref or old_ref, time.monotonic() + 600)
             if not ref:
                 continue
-            self.latest_ref_cache[slug] = ref
-            entry = self.build_title_labels.get(slug)
-            if entry:
-                label, name = entry
+            for label, name in self.build_title_labels.get(source, []):
                 try:
                     if label.winfo_exists():
                         label.configure(text=f"{name}   ·   {ref}")
@@ -1667,6 +1810,60 @@ class Studio(tk.Tk):
     def build_visibility(self, repo):
         cached = self.visibility_cache.get(repo)
         return cached[0] if cached and time.monotonic() - cached[1] < 300 else None
+
+    def refresh_activity_builds(self, manual=False):
+        if not self.activity or self.job:
+            if manual and self.job:
+                self.status.set("Build updates will be checked after the current job finishes")
+                self.activity_catalog_due = 0
+            return
+        if self.activity_catalog_loading:
+            return
+        if not manual and time.monotonic() < self.activity_catalog_due:
+            if self.activity_catalog is not None and self.activity_catalog_kit != self.kit:
+                self.apply_activity_catalog()
+                self.scan_updates()
+            return
+        self.activity_catalog_loading = True
+        if manual:
+            self.status.set("Refreshing actiVIty builds")
+
+        def worker():
+            try:
+                entries = core.fetch_activity_builds()
+            except (OSError, ValueError, UnicodeError) as error:
+                self.activity_catalog_messages.put((manual, None, str(error)))
+            else:
+                self.activity_catalog_messages.put((manual, entries, ""))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def apply_activity_catalog(self):
+        try:
+            core.merge_activity_catalog(self.kit, self.activity_catalog)
+        except OSError as error:
+            self.status.set(f"Could not save actiVIty builds: {error}")
+        self.activity_catalog_kit = self.kit
+        self.render_build_rows()
+
+    def poll_activity_catalog(self):
+        if not self.activity or self.job:
+            return
+        try:
+            manual, entries, error = self.activity_catalog_messages.get_nowait()
+        except queue.Empty:
+            self.refresh_activity_builds()
+            return
+        self.activity_catalog_loading = False
+        self.activity_catalog_due = time.monotonic() + (120 if entries is None else 900)
+        if entries is not None:
+            self.activity_catalog = entries
+            self.apply_activity_catalog()
+            if manual:
+                self.status.set(f"Refreshed {len(entries)} actiVIty listings")
+        elif manual:
+            self.status.set(f"Could not refresh actiVIty builds: {error}")
+        self.scan_updates(force=True, quiet=not manual)
 
     def check_build_visibility(self, row):
         self.available()
@@ -1710,19 +1907,18 @@ class Studio(tk.Tk):
             self._set_visibility_button(repo, result or "Check visibility",
                                         state="disabled" if self.job else "normal", flag=result)
 
-    def scan_updates(self, force=False):
+    def scan_updates(self, force=False, quiet=False):
         if self.update_scan:
-            if force:
+            if force and not quiet:
                 self.status.set("Already checking for updates")
             return
         pending = [(row, info, key) for row, info, key, _ in self.build_records()
                    if info and (force or key not in self.update_cache)]
         if not pending:
-            if force:
-                self.status.set("No installed builds to check")
             return
         origin = self.kit
-        self.status.set("Checking for build updates")
+        if not quiet:
+            self.status.set("Checking for build updates")
 
         def worker():
             errors = 0
@@ -1738,7 +1934,7 @@ class Studio(tk.Tk):
                         rate_limited += 1
                 else:
                     self.update_messages.put((origin, key, revision))
-            self.update_messages.put((origin, None, (errors, rate_limited)))
+            self.update_messages.put((origin, None, (errors, rate_limited, quiet)))
 
         self.update_scan = threading.Thread(target=worker, daemon=True)
         self.update_scan.start()
@@ -1752,8 +1948,8 @@ class Studio(tk.Tk):
                 break
             if key is None:
                 self.update_scan = None
-                errors, rate_limited = value if isinstance(value, tuple) else (value, 0)
-                if origin == self.kit and not self.job:
+                errors, rate_limited, quiet = value
+                if origin == self.kit and not self.job and not quiet:
                     if rate_limited:
                         self.status.set("Rate-limited while checking updates; try again shortly")
                     elif errors:
@@ -1816,8 +2012,11 @@ class Studio(tk.Tk):
         thread = threading.Thread(target=worker, daemon=True)
         self.job = (thread, label, self.kit)
         self.build_job = row[0]
+        self.build_transfer = None if deleting else BuildTransfer(row[1], log_path)
         self.status.set(label)
         self.render_build_rows()
+        self.refresh_build_transfer()
+        self.sync_motion()
         thread.start()
 
     def queue_visible_builds(self):
@@ -1869,10 +2068,13 @@ class Studio(tk.Tk):
                                   args=(project, targets, logs, cancel_event), daemon=True)
         self.job = (thread, "Batch build", self.kit)
         self.build_job = targets[0][0]
+        self.build_transfer = BuildTransfer(targets[0][1], None, f"Build 1 of {len(targets)}")
         self.status.set(f"Batch build (0/{len(targets)})")
         if self.queue_visible_btn and self.queue_visible_btn.winfo_exists():
             self.queue_visible_btn.configure(text="Stop batch")
         self.render_build_rows()
+        self.refresh_build_transfer()
+        self.sync_motion()
         thread.start()
 
     def _run_batch_build(self, project, targets, logs, cancel_event):
@@ -1884,6 +2086,7 @@ class Studio(tk.Tk):
             self.build_job = row[0]
             log_path = logs / f"{datetime.now():%Y-%m-%d_%H%M%S_%f}-{row[0]}.log"
             self.build_log = log_path
+            self.build_transfer = BuildTransfer(row[1], log_path, f"Build {index} of {total}")
             try:
                 with log_path.open("wb", buffering=0) as log:
                     core.install_activity_build(project, row, "", log)
@@ -2127,6 +2330,11 @@ class Studio(tk.Tk):
             if manual:
                 self.status.set("Already checking for app updates")
             return
+        if self.app_update_file:
+            if manual:
+                self.app_update_dismissed = False
+                self.render_app_update_banner()
+            return
         self.app_update_checking = True
         if manual:
             self.app_update_dismissed = False
@@ -2171,11 +2379,11 @@ class Studio(tk.Tk):
             messagebox.showinfo("Update ready", "Wait for the current job or benchmark to finish, then click Install & Restart.", parent=self)
             return
         try:
+            self.save()
             core.apply_app_update(self.app_update_file)
         except Exception as error:
             messagebox.showerror("App update failed", str(error), parent=self)
             return
-        self.save()
         self.destroy()
 
     def dismiss_app_update(self):
@@ -2237,6 +2445,7 @@ class Studio(tk.Tk):
                 self.app_update_checking = False
                 if flag:
                     self.status.set("Could not check for app updates")
+                    messagebox.showerror("Could not check for app updates", payload, parent=self)
             elif kind == "progress":
                 self.app_update_progress = payload
                 self.render_app_update_banner()
@@ -2361,6 +2570,9 @@ class Studio(tk.Tk):
                 self.messages.put((True, f"{label} finished"))
         thread = threading.Thread(target=worker, daemon=True)
         self.job = (thread, label, self.kit)
+        if operation == "build":
+            self.build_transfer = BuildTransfer(project["name"], log_path)
+            self.refresh_build_transfer()
         self.status.set(f"{label} running")
         self.sync_motion()
         thread.start()
@@ -2371,12 +2583,14 @@ class Studio(tk.Tk):
             self.poll_gpu_hang()
             self.poll_tdr_reset()
             self.poll_updates()
+            self.poll_activity_catalog()
             self.poll_visibility()
             self.poll_latest_refs()
             self.poll_app_update()
             if not self.job:
                 return
             proc, label, kit = self.job
+            self.refresh_build_transfer()
             build_action = bool(self.build_job)
             if isinstance(proc, subprocess.Popen):
                 code = proc.poll()
@@ -2416,6 +2630,8 @@ class Studio(tk.Tk):
                     status = label + " failed"
             self.job = None
             self.build_job = ""
+            self.build_transfer = None
+            self.refresh_build_transfer()
             self.batch_cancel = None
             if self.queue_visible_btn and self.queue_visible_btn.winfo_exists():
                 self.queue_visible_btn.configure(text="Queue visible")
@@ -3300,7 +3516,15 @@ if __name__ == "__main__":
     if len(sys.argv) == 5 and sys.argv[1] == "--collect":
         raise SystemExit(collect(*sys.argv[2:]))
     try:
-        Studio().mainloop()
+        if len(sys.argv) == 3 and sys.argv[1] == "--test-download":
+            patch = Path(sys.argv[2]).resolve(strict=True)
+            if not patch.is_file() or not zipfile.is_zipfile(patch):
+                raise ValueError("Select a ZIP file for the test download.")
+            with tempfile.TemporaryDirectory(prefix="luna-test-download-", ignore_cleanup_errors=True) as profile:
+                core.DATA = Path(profile)
+                Studio(test_patch=patch).mainloop()
+        else:
+            Studio().mainloop()
     except (OSError, ValueError, zipfile.BadZipFile) as error:
         messagebox.showerror("Benchmark Studio", str(error))
         raise SystemExit(1)

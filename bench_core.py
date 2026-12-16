@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import csv
 import hashlib
+import http.client
 import io
 import json
 import math
@@ -26,7 +27,7 @@ from datetime import datetime
 from pathlib import Path, PurePosixPath
 from urllib.parse import unquote, urlsplit
 
-APP_VERSION = '0.1.6'
+APP_VERSION = '0.1.7'
 APP_REPO = "ScikuVRC/luna-benchmark-studio"
 APP = Path(__file__).resolve().parent
 BUNDLE = APP / "assets" / "activity-bench-kit.zip"
@@ -43,6 +44,9 @@ POWERSHELL = str(Path(os.environ.get("SystemRoot", r"C:\Windows")) /
 ACTIVITY_REVIEW_URL = "https://activity.wtf/review"
 ACTIVITY_REVIEW_API = "https://activity.wtf/api/review"
 ACTIVITY_BUILDS_API = "https://activity.wtf/api/builds"
+ACTIVITY_BUILDS_URL = "https://activity.wtf/builds"
+ACTIVITY_GIT_HOSTS = {"github.com", "gitlab.com", "codeberg.org", "oceanport.site",
+                      "git.gtahub.st", "git.leonida.now", "gitgud.io"}
 SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 GITHUB_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 HASH_CHUNK_BYTES = 65536
@@ -221,15 +225,17 @@ def latest_upstream_ref(source, timeout=10):
         return cached[0]
     try:
         req = urllib.request.Request(
-            f"https://api.github.com/repos/{repo}/releases/latest",
-            headers={"User-Agent": f"LUNA-Benchmark-Studio/{APP_VERSION}",
-                     "Accept": "application/vnd.github+json"})
+            f"https://github.com/{repo}/releases/latest", method="HEAD",
+            headers={"User-Agent": f"LUNA-Benchmark-Studio/{APP_VERSION}"})
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            data = json.loads(resp.read(256 * 1024).decode("utf-8", errors="replace"))
-        tag = str(data.get("tag_name") or "").strip()
-        if tag and not data.get("draft") and not data.get("prerelease"):
+            _, tag = release_link(resp.geturl())
+        if tag and not re.search(r"[|\s]", tag) and not tag.startswith("-"):
             _LATEST_REF_CACHE[repo] = (tag, now)
             return tag
+    except urllib.error.HTTPError as error:
+        if error.code == 404:
+            _LATEST_REF_CACHE[repo] = (None, now)
+            return None
     except (OSError, urllib.error.URLError, ValueError):
         pass
     return cached[0] if cached else None
@@ -486,35 +492,104 @@ def gpu_matches_filter(gpu_field, vendor, include_unknown=False):
     return target in tokens
 
 
-def fetch_activity_builds_vendors(timeout=10):
+def fetch_activity_builds(timeout=10):
     if timeout <= 0:
         raise ValueError("Timeout must be positive.")
     request = urllib.request.Request(
         ACTIVITY_BUILDS_API,
         headers={"User-Agent": "LUNA-Benchmark-Studio", "Accept": "application/json"},
     )
-    try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
-            raw = response.read(MAX_REVIEW_BYTES + 1)
-        if len(raw) > MAX_REVIEW_BYTES:
-            return {}
-        payload = json.loads(raw.decode("utf-8"))
-    except (urllib.error.URLError, TimeoutError, OSError, UnicodeError, ValueError):
-        return {}
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        raw = response.read(MAX_REVIEW_BYTES + 1)
+    if len(raw) > MAX_REVIEW_BYTES:
+        raise ValueError("The actiVIty Builds response is too large.")
+    payload = json.loads(raw.decode("utf-8"))
     builds = payload.get("builds") if isinstance(payload, dict) else None
     if not isinstance(builds, list):
-        return {}
-    vendors_map = {}
+        raise ValueError("The actiVIty Builds response is missing its builds list.")
+    entries = []
     for entry in builds[:MAX_REVIEW_REPOS]:
         if not isinstance(entry, dict):
             continue
-        url = str(entry.get("repoUrl") or "").strip().rstrip("/").removesuffix(".git").casefold()
-        raw_vendors = entry.get("vendors") or []
-        names = [v.upper() if v.lower() == "amd" else "NVIDIA" if v.lower() == "nvidia" else v.title()
-                 for v in raw_vendors if isinstance(v, str) and v.strip()]
-        if url and names:
-            vendors_map[url] = ", ".join(dict.fromkeys(names))
-    return vendors_map
+        link = str(entry.get("repoUrl") or entry.get("releasesUrl") or "").strip()
+        try:
+            parsed = urlsplit(link)
+            valid = (parsed.scheme == "https" and parsed.hostname and not parsed.username
+                     and not re.search(r"[\s\\|]", link))
+        except ValueError:
+            valid = False
+        source = ""
+        if valid:
+            path = parsed.path.rstrip("/").removesuffix("/releases")
+            if ((parsed.hostname in ACTIVITY_GIT_HOSTS or path.endswith(".git"))
+                    and re.fullmatch(r"(?:/[a-zA-Z0-9_][a-zA-Z0-9_.-]*){2,}", path)
+                    and parsed.netloc.lower() == parsed.hostname and not parsed.query):
+                source = parsed._replace(path=path, fragment="").geturl()
+        slug = str(entry.get("id") or "").strip()
+        if not slug and source:
+            slug = re.sub(r"[^a-z0-9-]+", "-", path.rsplit("/", 1)[-1].removesuffix(".git").lower())[:55]
+        name = re.sub(r"[|\s]+", " ", str(entry.get("name") or slug)).strip()[:120]
+        if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,54}", slug) or not name:
+            continue
+        raw_vendors = entry.get("vendors")
+        vendors = [v.strip().upper() for v in raw_vendors if isinstance(v, str)] if isinstance(raw_vendors, list) else []
+        gpu = ", ".join(vendor for vendor in GPU_VENDORS if vendor.upper() in vendors) or "?"
+        entries.append({"id": slug, "name": name, "source": source, "link": link if valid else "", "gpu": gpu})
+    return entries
+
+
+def catalog_source_key(source):
+    return source.rstrip("/").removesuffix(".git").casefold()
+
+
+def merge_activity_catalog(root, entries):
+    path = Path(root) / "builds" / "catalog.txt"
+    raw = read_text(path)
+    lines = raw.splitlines()
+    sources = {}
+    used = set()
+    for index, line in enumerate(lines):
+        row = line.split("|")
+        if len(row) == 6 and not line.lstrip().startswith("#"):
+            used.add(row[0].strip().lower())
+            sources.setdefault(catalog_source_key(row[2].strip()), []).append(index)
+    changed = False
+    for entry in entries:
+        source = entry["source"]
+        if not source:
+            continue
+        key = catalog_source_key(source)
+        if key in sources:
+            if entry["gpu"] != "?":
+                for index in sources[key]:
+                    row = lines[index].split("|")
+                    if row[4] != entry["gpu"]:
+                        row[4] = entry["gpu"]
+                        lines[index] = "|".join(row)
+                        changed = True
+            continue
+        slug = entry["id"]
+        base = slug
+        version = 2
+        while slug in used or (path.parent / slug).exists():
+            slug = f"{base}-{version}"
+            version += 1
+        used.add(slug)
+        sources[key] = [len(lines)]
+        lines.append("|".join((slug, entry["name"], source, "", entry["gpu"], "auto")))
+        changed = True
+    if changed:
+        atomic_text(path, "\n".join(lines) + "\n")
+    return changed
+
+
+def fetch_activity_builds_vendors(timeout=10):
+    try:
+        entries = fetch_activity_builds(timeout)
+    except (OSError, UnicodeError, ValueError):
+        return {}
+    return {catalog_source_key(entry["source"]): entry["gpu"] for entry in entries
+            if entry["source"] and entry["gpu"] != "?"}
 
 
 def probe_github_readme_gpu(owner, repo, timeout=5):
@@ -1204,6 +1279,8 @@ if ($env:LUNA_BUILD_REF) { $chosen[0].Version = $env:LUNA_BUILD_REF }
     )
     # The original banner's next steps apply to its interactive menu.
     source = source.split("Write-Host '  Next:'", 1)[0]
+    source = re.sub(r"(?m)^([ \t]*)(\$rc = Invoke-Cargo\b)", r"\1Write-Host 'Compiling build'\n\1\2",
+                    source, count=1)
     source = add_resilient_network(add_libdeflate_retry(source))
     return "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)\n" + source
 
@@ -2323,6 +2400,10 @@ def _platform_release_asset(version):
 
 def _installed_app_sha():
     marker = DATA / "updates" / "installed-release-sha.txt"
+    if getattr(sys, "frozen", False):
+        local_marker = Path(sys.executable).with_name(".luna-release-sha")
+        if local_marker.is_file():
+            return normalize_sha256(read_text(local_marker)).lower()
     if getattr(sys, "frozen", False) and WINDOWS:
         exe = Path(sys.executable)
         if marker.is_file():
@@ -2369,8 +2450,13 @@ def check_app_update(current_version=APP_VERSION, repo=APP_REPO, timeout=12, loc
         api_url = f"https://api.github.com/repos/{repo}/releases?per_page=30"
         api_headers = {**headers, "Accept": "application/vnd.github+json"}
         req = urllib.request.Request(api_url, headers=api_headers)
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            releases = json.loads(resp.read().decode("utf-8", errors="replace"))
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                releases = json.loads(resp.read().decode("utf-8", errors="replace"))
+        except urllib.error.HTTPError as error:
+            if error.code in (403, 429):
+                return check_app_update(current_version, repo, timeout, local_sha, "stable")
+            raise
         if not isinstance(releases, list):
             return None
         item = next((r for r in releases if isinstance(r, dict) and not r.get("draft") and r.get("tag_name")), None)
@@ -2422,9 +2508,14 @@ def check_app_update(current_version=APP_VERSION, repo=APP_REPO, timeout=12, loc
             with urllib.request.urlopen(sums_req, timeout=timeout) as resp:
                 sums_text = resp.read(65536).decode("utf-8", errors="replace")
             sums = parse_sha256sums(sums_text)
-            expected_sha = sums.get(asset_name) or sums.get(_platform_release_asset(version)) or ""
-        except (OSError, urllib.error.URLError):
-            expected_sha = ""
+            if WINDOWS and not prerelease and asset_name not in sums:
+                legacy = f"Benchmark-Studio-{version}-win-x64.exe"
+                if legacy in sums:
+                    asset_name = legacy
+            expected_sha = sums.get(asset_name, "")
+        except urllib.error.HTTPError as error:
+            if error.code != 404:
+                raise
     hotfix = False
     if remote_key == local_key:
         if not getattr(sys, "frozen", False) and local_sha is None:
@@ -2433,6 +2524,8 @@ def check_app_update(current_version=APP_VERSION, repo=APP_REPO, timeout=12, loc
         if not expected_sha or not installed or expected_sha == installed:
             return None
         hotfix = True
+    if getattr(sys, "frozen", False) and not expected_sha:
+        raise RuntimeError(f"GitHub release {tag} has no verified {PLATFORM} package.")
     return {
         "version": f"{version} (new fix)" if hotfix else version,
         "tag": tag,
@@ -2447,23 +2540,28 @@ def check_app_update(current_version=APP_VERSION, repo=APP_REPO, timeout=12, loc
 def download_app_update(update_info, dest_dir=None, progress=None, timeout=60):
     asset_url = update_info.get("asset_url") or ""
     asset_name = update_info.get("asset_name") or ""
-    if not asset_url or not asset_name:
+    if not asset_url or not asset_name or Path(asset_name).name != asset_name:
         raise RuntimeError("No downloadable package is available for this platform.")
+    expected = normalize_sha256(update_info.get("sha256")).lower()
+    if not expected:
+        raise RuntimeError("The release is missing a SHA-256 checksum for this package.")
     folder = Path(dest_dir) if dest_dir else (DATA / "updates")
     folder.mkdir(parents=True, exist_ok=True)
     target = folder / asset_name
-    expected = (update_info.get("sha256") or "").lower()
-    if target.is_file() and expected and file_sha256(target).lower() == expected:
+    if target.is_file() and file_sha256(target).lower() == expected:
         return target
     req = urllib.request.Request(asset_url, headers={"User-Agent": f"LUNA-Benchmark-Studio/{APP_VERSION}"})
-    hasher = hashlib.sha256()
-    with tempfile.NamedTemporaryFile(dir=folder, prefix=".update-", suffix=".part", delete=False) as stream:
-        part = Path(stream.name)
+    for attempt in range(3):
+        part = None
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            hasher = hashlib.sha256()
+            with urllib.request.urlopen(req, timeout=timeout) as resp, tempfile.NamedTemporaryFile(
+                dir=folder, prefix=".update-", suffix=".part", delete=False
+            ) as stream:
+                part = Path(stream.name)
                 total = int(resp.headers.get("Content-Length") or 0)
                 downloaded = 0
-                for _ in range(100000):
+                while True:
                     chunk = resp.read(65536)
                     if not chunk:
                         break
@@ -2472,76 +2570,80 @@ def download_app_update(update_info, dest_dir=None, progress=None, timeout=60):
                     downloaded += len(chunk)
                     if progress:
                         progress(downloaded, total)
-        except BaseException:
-            stream.close()
-            part.unlink(missing_ok=True)
-            raise
-    digest = hasher.hexdigest().lower()
-    if expected and digest != expected:
-        part.unlink(missing_ok=True)
-        raise RuntimeError("Downloaded update failed SHA-256 verification and was discarded.")
-    part.replace(target)
-    return target
+            if total and downloaded != total:
+                raise http.client.IncompleteRead(b"", max(0, total - downloaded))
+            if hasher.hexdigest() != expected:
+                raise RuntimeError("Downloaded update failed SHA-256 verification and was discarded.")
+            part.replace(target)
+            return target
+        except urllib.error.HTTPError as error:
+            if error.code not in (500, 502, 503, 504) or attempt == 2:
+                raise
+        except (TimeoutError, ConnectionError, urllib.error.URLError, http.client.IncompleteRead):
+            if attempt == 2:
+                raise
+        finally:
+            if part is not None:
+                part.unlink(missing_ok=True)
+        time.sleep(2 ** attempt)
 
 
-def _write_windows_updater(staged, target_exe, pid, sha=""):
-    token = uuid.uuid4().hex[:8]
-    script = Path(tempfile.gettempdir()) / f"luna-update-{token}.cmd"
-    target_exe = Path(target_exe)
-    install_dir = target_exe.parent
-    marker = DATA / "updates" / "installed-release-sha.txt"
-    # Plain-text batch script: wait for current PID, swap install folder, relaunch, self-delete.
-    body = (
-        "@echo off\r\n"
-        "setlocal\r\n"
-        f"set \"PID={int(pid)}\"\r\n"
-        f"set \"SRC={staged}\"\r\n"
-        f"set \"DST={install_dir}\"\r\n"
-        f"set \"DSTEXE={target_exe}\"\r\n"
-        f"set \"OLD=%DST%.old-{token}\"\r\n"
-        f"set \"MARKER={marker}\"\r\n"
-        f"set \"SHA={sha}\"\r\n"
-        f"set \"LOG=%TEMP%\\luna-update-{token}.log\"\r\n"
-        "echo [%date% %time%] updater start >> \"%LOG%\"\r\n"
-        "for /L %%i in (1,1,30) do (\r\n"
-        "  tasklist /FI \"PID eq %PID%\" 2>nul | find \"%PID%\" >nul\r\n"
-        "  if errorlevel 1 goto :apply\r\n"
-        "  ping -n 2 127.0.0.1 >nul\r\n"
-        ")\r\n"
-        ":apply\r\n"
-        "for %%F in (\"%DST%\") do set \"DSTNAME=%%~nxF\"\r\n"
-        "for %%F in (\"%OLD%\") do set \"OLDNAME=%%~nxF\"\r\n"
-        "if not exist \"%DSTEXE%\" goto :fail\r\n"
-        "if not exist \"%DST%\\_internal\" goto :fail\r\n"
-        "ren \"%DST%\" \"%OLDNAME%\" >> \"%LOG%\" 2>&1\r\n"
-        "robocopy \"%SRC%\" \"%DST%\" /E /R:3 /W:1 /NFL /NDL /NJH >> \"%LOG%\" 2>&1\r\n"
-        "if errorlevel 8 goto :fail\r\n"
-        "if not \"%SHA%\"==\"\" (>\"%MARKER%\" echo %SHA%)\r\n"
-        "echo [%date% %time%] updater launch >> \"%LOG%\"\r\n"
-        "start \"\" \"%DSTEXE%\"\r\n"
-        "if not exist \"%OLD%\" goto :done\r\n"
-        "for /L %%i in (1,1,10) do (\r\n"
-        "  rmdir /S /Q \"%OLD%\" >> \"%LOG%\" 2>&1\r\n"
-        "  if not exist \"%OLD%\" goto :done\r\n"
-        "  ping -n 2 127.0.0.1 >nul\r\n"
-        ")\r\n"
-        ":done\r\n"
-        "echo [%date% %time%] updater done >> \"%LOG%\"\r\n"
-        "del \"%~f0\" >nul 2>&1\r\n"
-        "exit /b 0\r\n"
-        ":fail\r\n"
-        "echo [%date% %time%] updater FAILED >> \"%LOG%\"\r\n"
-        "if not exist \"%DST%\" if exist \"%OLD%\" ren \"%OLD%\" \"%DSTNAME%\"\r\n"
-        "del \"%~f0\" >nul 2>&1\r\n"
-        "exit /b 1\r\n"
-    )
-    atomic_text(script, body, "ascii")
+def _write_windows_updater(workspace):
+    script = workspace / "install.ps1"
+    atomic_text(script, r"""
+$ErrorActionPreference = 'Stop'
+$workspace = $PSScriptRoot
+$config = Get-Content -LiteralPath (Join-Path $workspace 'update.json') -Raw -Encoding UTF8 |
+    ConvertFrom-Json
+$target = $config.target
+$install = Split-Path -LiteralPath $target
+$runtime = Join-Path $install '_internal'
+$oldExe = Join-Path $workspace 'previous.exe'
+$oldRuntime = Join-Path $workspace 'previous-runtime'
+$newRuntime = Join-Path $config.payload '_internal'
+$runtimeInstalled = $false
+$exeInstalled = $false
+$stopped = $false
+try {
+    $app = Get-Process -Id $config.pid -ErrorAction SilentlyContinue
+    if ($app -and -not $app.WaitForExit(45000)) { throw 'Studio did not exit before the update timed out.' }
+    $stopped = $true
+    [IO.File]::Move($target, $oldExe)
+    if ([IO.Directory]::Exists($newRuntime)) {
+        if ([IO.Directory]::Exists($runtime)) { [IO.Directory]::Move($runtime, $oldRuntime) }
+        [IO.Directory]::Move($newRuntime, $runtime)
+        $runtimeInstalled = $true
+    }
+    [IO.File]::Move((Join-Path $config.payload 'Benchmark Studio.exe'), $target)
+    $exeInstalled = $true
+    $env:PYINSTALLER_RESET_ENVIRONMENT = '1'
+    Start-Process -FilePath $target -WorkingDirectory $install
+} catch {
+    Add-Content -LiteralPath $config.log -Value $_.ToString()
+    try {
+        if ($exeInstalled) { [IO.File]::Delete($target) }
+        if ($runtimeInstalled) { [IO.Directory]::Delete($runtime, $true) }
+        if ([IO.Directory]::Exists($oldRuntime)) { [IO.Directory]::Move($oldRuntime, $runtime) }
+        if ([IO.File]::Exists($oldExe)) { [IO.File]::Move($oldExe, $target) }
+        if ($stopped) {
+            $env:PYINSTALLER_RESET_ENVIRONMENT = '1'
+            Start-Process -FilePath $target -WorkingDirectory $install
+        }
+        Remove-Item -LiteralPath $workspace -Recurse -Force
+    } catch { Add-Content -LiteralPath $config.log -Value $_.ToString() }
+    exit 1
+}
+try {
+    [IO.File]::WriteAllText((Join-Path $install '.luna-release-sha'), $config.sha)
+} catch { Add-Content -LiteralPath $config.log -Value $_.ToString() }
+Remove-Item -LiteralPath $workspace -Recurse -Force
+""")
     return script
 
 
-def _extract_update_zip(zip_path):
+def _extract_update_zip(zip_path, destination=None):
     zip_path = Path(zip_path)
-    updates = DATA / "updates"
+    updates = destination or DATA / "updates"
     updates.mkdir(parents=True, exist_ok=True)
     root = Path(tempfile.mkdtemp(prefix=f"{zip_path.stem}-extracted-", dir=updates))
     try:
@@ -2565,27 +2667,52 @@ def _extract_update_zip(zip_path):
 
 def _apply_linux_update(archive_path, target_exe):
     target_exe = Path(target_exe).resolve()
-    with tarfile.open(archive_path, "r:gz") as tar:
-        member = next((m for m in tar.getmembers()
-                       if m.isfile() and Path(m.name).name == "luna-benchmark-studio"), None)
-        if member is None:
-            raise RuntimeError("Update archive does not contain luna-benchmark-studio.")
-        extracted = tar.extractfile(member)
-        if extracted is None:
-            raise RuntimeError("Could not read binary from update archive.")
-        with tempfile.NamedTemporaryFile(dir=target_exe.parent, prefix=".luna-upd-", delete=False) as out:
-            staged = Path(out.name)
-            shutil.copyfileobj(extracted, out)
+    workspace = Path(tempfile.mkdtemp(prefix=".luna-update-", dir=target_exe.parent))
+    old_exe = workspace / "previous"
+    old_runtime = workspace / "previous-runtime"
+    runtime = target_exe.parent / "_internal"
+    runtime_installed = False
     try:
-        os.chmod(staged, 0o755)
-        os.replace(staged, target_exe)
+        with tarfile.open(archive_path, "r:gz") as tar:
+            members = tar.getmembers()
+            binary = next((m for m in members
+                           if m.isfile() and PurePosixPath(m.name).name == "luna-benchmark-studio"), None)
+            if binary is None:
+                raise RuntimeError("Update archive does not contain luna-benchmark-studio.")
+            binary_path = PurePosixPath(binary.name)
+            runtime_path = binary_path.parent / "_internal"
+            payload = workspace / "payload"
+            files = [m for m in members if PurePosixPath(m.name).is_relative_to(runtime_path)]
+            tar.extractall(payload, [binary, *files], filter="data")
+        staged = payload / binary_path
+        staged.chmod(0o755)
+        sha = file_sha256(archive_path).lower()
+        os.link(target_exe, old_exe)
+        new_runtime = payload / runtime_path
+        if new_runtime.is_dir():
+            if runtime.exists():
+                runtime.rename(old_runtime)
+            new_runtime.rename(runtime)
+            runtime_installed = True
+        staged.replace(target_exe)
+        subprocess.Popen([str(target_exe)], cwd=target_exe.parent,
+                         env=native_environment({"PYINSTALLER_RESET_ENVIRONMENT": "1"}),
+                         start_new_session=True)
     except BaseException:
-        staged.unlink(missing_ok=True)
+        if old_exe.exists():
+            if not os.path.samefile(old_exe, target_exe):
+                old_exe.replace(target_exe)
+            if runtime_installed:
+                shutil.rmtree(runtime)
+            if old_runtime.exists():
+                old_runtime.rename(runtime)
+        shutil.rmtree(workspace, ignore_errors=True)
         raise
-    marker = DATA / "updates" / "installed-release-sha.txt"
-    marker.parent.mkdir(parents=True, exist_ok=True)
-    atomic_text(marker, file_sha256(archive_path).lower() + "\n")
-    subprocess.Popen([str(target_exe)], env=native_environment(), start_new_session=True)
+    shutil.rmtree(workspace, ignore_errors=True)
+    try:
+        atomic_text(target_exe.with_name(".luna-release-sha"), sha + "\n")
+    except OSError:
+        pass
     return "restarting"
 
 
@@ -2599,19 +2726,30 @@ def apply_app_update(downloaded_path=None, *, target_exe=None, pid=None):
             raise RuntimeError("Downloaded update file is missing.")
         exe = Path(target_exe or sys.executable).resolve()
         if WINDOWS:
-            if not (exe.parent / "_internal").is_dir():
-                raise RuntimeError(
-                    "This update is a folder build; your current install is a single-file build. "
-                    "Download it manually from the releases page."
-                )
-            appdir = _extract_update_zip(Path(downloaded_path).resolve())
+            workspace = Path(tempfile.mkdtemp(prefix=".luna-update-", dir=exe.parent))
             try:
-                sha = file_sha256(Path(downloaded_path)).lower()
-                script = _write_windows_updater(appdir, exe, pid or os.getpid(), sha=sha)
+                package = Path(downloaded_path).resolve()
+                if package.suffix.lower() == ".exe":
+                    appdir = workspace / "payload"
+                    appdir.mkdir()
+                    shutil.copyfile(package, appdir / "Benchmark Studio.exe")
+                else:
+                    appdir = _extract_update_zip(package, workspace)
+                log = DATA / "updates" / "install.log"
+                log.parent.mkdir(parents=True, exist_ok=True)
+                write_json(workspace / "update.json", {
+                    "payload": str(appdir), "target": str(exe), "pid": pid or os.getpid(),
+                    "sha": file_sha256(package).lower(), "log": str(log),
+                })
+                script = _write_windows_updater(workspace)
+                subprocess.Popen(
+                    [POWERSHELL, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                     "-File", str(script)],
+                    cwd=workspace.parent.parent, env=native_environment(), creationflags=HIDDEN, close_fds=True,
+                )
             except BaseException:
-                shutil.rmtree(appdir, ignore_errors=True)
+                shutil.rmtree(workspace, ignore_errors=True)
                 raise
-            subprocess.Popen(["cmd.exe", "/c", str(script)], creationflags=HIDDEN, close_fds=True)
             return "restarting"
         if PLATFORM == "linux":
             return _apply_linux_update(Path(downloaded_path), exe)

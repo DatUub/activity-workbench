@@ -4,11 +4,13 @@ LUNA Benchmark Studio is a desktop app for Windows and Linux for compiling build
 
 ## Launch
 
-Download the Windows x64 executable (`Benchmark-Studio-0.1.2-win-x64.exe`) or the Linux x64 archive (`LUNA-Benchmark-Studio-0.1.2-linux-x86_64.tar.gz`) from the [latest release](https://github.com/ScikuVRC/luna-benchmark-studio/releases/latest). The standalone builds include Python, the original actiVIty kit, and the custom benchmark collector. Game and build prerequisites are still handled by each kit.
+Download a package for your platform from [GitHub Releases](https://github.com/ScikuVRC/luna-benchmark-studio/releases). On Windows, extract the ZIP and open `Benchmark Studio.exe` with the `_internal` folder beside it. On Linux, extract the `.tar.gz` archive when a release provides one. The packaged builds include Python, the original actiVIty kit, and the custom benchmark collector. Game and build prerequisites are still handled by each kit.
 
 For a source checkout, double-click **Launch Benchmark Studio.cmd** with Python 3.10 or newer on your PATH. Run **Install Collector Support.cmd** once to enable custom benchmarks from the source checkout.
 
-To rebuild the executable, install the collector dependencies and PyInstaller into a Windows Python environment, then run `python -m PyInstaller --noconfirm "Benchmark Studio.spec"` from the project folder. The build writes `dist/Benchmark Studio.exe`.
+To rebuild the executable, install the collector dependencies and PyInstaller into a Windows Python environment, then run `python -m PyInstaller --noconfirm "Benchmark Studio.spec"` from the project folder. The build writes `dist/Benchmark Studio/Benchmark Studio.exe`.
+
+Studio checks GitHub Releases for updates and verifies the package against `SHA256SUMS.txt` before installing. Each published release needs a package and checksum entry for every platform it supports.
 
 Use **Settings → Animate launcher** to turn splash, Home, and navigation motion on or off. Launcher motion pauses while a benchmark is running.
 
