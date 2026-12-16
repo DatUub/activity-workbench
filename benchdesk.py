@@ -375,6 +375,11 @@ class Studio(tk.Tk):
         self.window_icon = self.art.photo("desktop", (64, 64))
         self.iconphoto(True, self.window_icon)
         self.state = self.load_library()
+        for item in self.state.get("projects", []):
+            if isinstance(item, dict):
+                core.project_test_kit(item)
+                core.project_run_queue(item)
+                item.setdefault("local_builds", [])
         self.style = ttk.Style(self)
         self.style.theme_use("clam")
         self.default_field_borders = {name: self.style.map(name, "bordercolor")
@@ -434,6 +439,13 @@ class Studio(tk.Tk):
         self.queue_visible_btn = None
         self.fields = {}
         self.field_values = {}
+        self.queue_active = False
+        self.queue_selection_ids = None
+        self.active_queue_item_id = ""
+        self.fairbench_run = None
+        self.last_failed_run = ""
+        self.queue_tree = None
+        self.gate_labels = {}
         self.page = ""
         self.hardware = None
         self.hero = None
@@ -573,6 +585,12 @@ class Studio(tk.Tk):
         self.project_picker = ttk.Combobox(self.sidebar, state="readonly", width=15)
         self.project_picker.pack(fill="x")
         self.project_picker.bind("<<ComboboxSelected>>", self.switch_project)
+        self.label(self.sidebar, "Test kit", 10, caption, True).pack(anchor="w", pady=(10, 7))
+        self.test_kit_picker = ttk.Combobox(
+            self.sidebar, state="readonly", width=15,
+            values=[label for _, label in core.TEST_KITS])
+        self.test_kit_picker.pack(fill="x")
+        self.test_kit_picker.bind("<<ComboboxSelected>>", lambda _: self.safely(self.switch_test_kit))
         self.button(self.sidebar, "+ Add bench kit", self.choose_kit).pack(fill="x", pady=(8, 0))
         options = {"font": self.font(10)} if self.roomy else {}
         tk.Label(self.sidebar, textvariable=self.status, bg=self.palette.side, fg=self.palette.muted,
@@ -777,6 +795,10 @@ class Studio(tk.Tk):
         return self.project["mode"] == "activity"
 
     @property
+    def fairbench(self):
+        return core.project_test_kit(self.project) == "fairbench"
+
+    @property
     def kit(self):
         return Path(self.project["root"])
 
@@ -819,6 +841,8 @@ class Studio(tk.Tk):
         for key, variable in self.fields.items():
             value = variable.get().strip()
             self.project[key] = self.field_values.get(key, {}).get(value, value)
+        if hasattr(self, "test_kit_picker") and self.state.get("projects"):
+            self.test_kit_picker.set(core.test_kit_label(core.project_test_kit(self.project)))
         core.write_json(core.DATA / "projects.json", self.state)
 
     def _theme_view_capture(self):
@@ -945,6 +969,18 @@ class Studio(tk.Tk):
     def update_projects(self):
         self.project_picker.configure(values=[p["name"] for p in self.state["projects"]])
         self.project_picker.current(self.state["active"])
+        if hasattr(self, "test_kit_picker") and self.state.get("projects"):
+            self.test_kit_picker.set(core.test_kit_label(core.project_test_kit(self.project)))
+
+    def switch_test_kit(self):
+        self.save()
+        core.set_project_test_kit(self.project, self.test_kit_picker.get())
+        if "test_kit" in self.fields:
+            self.fields["test_kit"].set(core.test_kit_label(self.project.get("test_kit")))
+        self.save()
+        self.status.set(f"Test kit: {core.test_kit_label(self.project.get('test_kit'))}")
+        if self.page == "Workspace":
+            self.show("Workspace")
 
     def switch_project(self, _event):
         self.safely(self.activate_selection)
@@ -954,6 +990,9 @@ class Studio(tk.Tk):
         self.state["active"] = self.project_picker.current()
         self.fields.clear()
         self.field_values.clear()
+        core.project_test_kit(self.project)
+        core.project_run_queue(self.project)
+        self.update_projects()
         self.show("Workspace")
 
     def close(self):
@@ -1236,6 +1275,213 @@ class Studio(tk.Tk):
             return "Intel", include_unknown
         return "", True
 
+    def build_queue_panel(self, parent):
+        card = self.card(parent, "Run Queue")
+        card.pack(fill="x", pady=(0, 13) if self.roomy else 0)
+        self.label(card, "Every queued build with its revision, Series S / Series X profile and selected test kit. "
+                   "Select rows to reorder, pause, remove, edit, or run selected items.", 9, self.palette.muted).pack(anchor="w")
+        frame = tk.Frame(card, bg=self.palette.panel)
+        frame.pack(fill="x", pady=(6, 4))
+        columns = ("Build", "Revision", "Profile", "Test kit", "Status")
+        widths = (160, 100, 70, 100, 80)
+        self.queue_tree = ttk.Treeview(frame, columns=columns, show="headings", height=5, selectmode="extended")
+        for name, width in zip(columns, widths):
+            self.queue_tree.heading(name, text=name, anchor="w")
+            self.queue_tree.column(name, width=width, minwidth=50, anchor="w")
+        self.queue_tree.tag_configure("even", background=self.palette.field)
+        self.queue_tree.tag_configure("odd", background=self.palette.alt)
+        scroll = ttk.Scrollbar(frame, orient="vertical", command=self.queue_tree.yview)
+        self.queue_tree.configure(yscrollcommand=scroll.set)
+        scroll.pack(side="right", fill="y")
+        self.queue_tree.pack(side="left", fill="x", expand=True)
+        self.queue_tree.bind("<<TreeviewSelect>>", self.queue_selection_changed)
+        edit = tk.Frame(card, bg=self.palette.panel)
+        edit.pack(fill="x", pady=(4, 2))
+        self.label(edit, "Profile", 9, self.palette.muted, True).pack(side="left", padx=(0, 4))
+        self.queue_profile_box = ttk.Combobox(edit, state="readonly", width=10, values=["Series S", "Series X"])
+        self.queue_profile_box.current(0)
+        self.queue_profile_box.pack(side="left", padx=(0, 8))
+        self.label(edit, "Test kit", 9, self.palette.muted, True).pack(side="left", padx=(0, 4))
+        self.queue_kit_box = ttk.Combobox(edit, state="readonly", width=15,
+                                          values=[label for _, label in core.TEST_KITS])
+        self.queue_kit_box.current(0)
+        self.queue_kit_box.pack(side="left", padx=(0, 8))
+        self.button(edit, "Apply to selected", self.queue_apply_selected).pack(side="left")
+        row = tk.Frame(card, bg=self.palette.panel)
+        row.pack(fill="x", pady=(5, 0))
+        self.button(row, "Up", lambda: self.queue_move_selected(-1)).pack(side="left")
+        self.button(row, "Down", lambda: self.queue_move_selected(1)).pack(side="left", padx=(4, 0))
+        self.button(row, "Pause / Resume", self.queue_toggle_pause).pack(side="left", padx=(4, 0))
+        self.button(row, "Remove", self.queue_remove_selected, danger=True).pack(side="left", padx=(4, 0))
+        self.button(row, "Run queue", lambda: self.start_queue_runner(None), True).pack(side="right")
+        self.button(row, "Run selected", lambda: self.start_queue_runner(self.queue_selected_ids())).pack(side="right", padx=(0, 6))
+        self.render_queue_panel()
+
+    def queue_selected_ids(self):
+        if not self.queue_tree or not self.queue_tree.winfo_exists():
+            return []
+        return list(self.queue_tree.selection())
+
+    def render_queue_panel(self):
+        tree = getattr(self, "queue_tree", None)
+        if tree is None:
+            return
+        try:
+            if not tree.winfo_exists():
+                return
+        except tk.TclError:
+            return
+        selected = list(tree.selection())
+        tree.delete(*tree.get_children())
+        profiles = {"series-s": "Series S", "series-x": "Series X"}
+        for index, item in enumerate(core.project_run_queue(self.project)):
+            revision = str(item.get("revision") or "Latest")
+            if len(revision) in (40, 64) and all(c in "0123456789abcdef" for c in revision.lower()):
+                revision = revision[:12]
+            status = "Paused" if item.get("paused") else str(item.get("status") or "queued").title()
+            tree.insert("", "end", iid=item["id"], values=(item.get("name") or item.get("slug"), revision,
+                        profiles.get(item.get("profile"), "Series S"), core.test_kit_label(item.get("test_kit")), status),
+                        tags=("odd" if index % 2 else "even",))
+        for item_id in selected:
+            if tree.exists(item_id):
+                tree.selection_add(item_id)
+
+    def queue_selection_changed(self, _event=None):
+        ids = self.queue_selected_ids()
+        if not ids:
+            return
+        item = next((it for it in core.project_run_queue(self.project) if it.get("id") == ids[0]), None)
+        if not item:
+            return
+        if hasattr(self, "queue_profile_box"):
+            self.queue_profile_box.set("Series X" if item.get("profile") == "series-x" else "Series S")
+        if hasattr(self, "queue_kit_box"):
+            self.queue_kit_box.set(core.test_kit_label(item.get("test_kit")))
+
+    def queue_apply_selected(self):
+        ids = self.queue_selected_ids()
+        if not ids:
+            raise ValueError("Select one or more run queue items first.")
+        profile = "series-x" if self.queue_profile_box.get() == "Series X" else "series-s"
+        kit = next((key for key, label in core.TEST_KITS if label == self.queue_kit_box.get()), "standard")
+        for item_id in ids:
+            core.queue_update_item(self.project, item_id, profile=profile, test_kit=kit)
+        self.save()
+        self.render_queue_panel()
+
+    def queue_move_selected(self, offset):
+        ids = self.queue_selected_ids()
+        if not ids:
+            raise ValueError("Select a run queue item to reorder.")
+        ordered = list(reversed(ids)) if offset > 0 else ids
+        for item_id in ordered:
+            core.queue_move_item(self.project, item_id, offset)
+        self.save()
+        self.render_queue_panel()
+        remaining = [i for i in self.queue_selected_ids() if self.queue_tree.exists(i)]
+        if remaining:
+            self.queue_tree.selection_set(remaining)
+
+    def queue_toggle_pause(self):
+        ids = self.queue_selected_ids()
+        if not ids:
+            raise ValueError("Select a run queue item to pause or resume.")
+        for item_id in ids:
+            core.queue_set_paused(self.project, item_id)
+        self.save()
+        self.render_queue_panel()
+
+    def queue_remove_selected(self):
+        ids = self.queue_selected_ids()
+        if not ids:
+            raise ValueError("Select a run queue item to remove.")
+        for item_id in ids:
+            core.queue_remove_item(self.project, item_id)
+        self.save()
+        self.render_queue_panel()
+
+    def add_slugs_to_run_queue(self, slugs, profile="series-s"):
+        rows = {row[0]: row for row in core.catalog(self.kit)} if self.activity else {}
+        added = []
+        existing = {(item.get("slug"), item.get("profile"), item.get("test_kit")) for item in core.project_run_queue(self.project)}
+        for slug in slugs:
+            row = rows.get(slug, [slug, slug, "", "", "?", ""])
+            kit = core.project_test_kit(self.project)
+            if (slug, profile, kit) in existing:
+                continue
+            item = core.queue_add_item(self.project, slug, name=row[1], revision=row[3],
+                                       profile=profile, test_kit=kit, source=row[2])
+            existing.add((slug, profile, kit))
+            added.append(item)
+        return added
+
+    def import_local_build(self, folder=False):
+        self.available()
+        self.save()
+        if folder:
+            path = filedialog.askdirectory(parent=self, mustexist=True)
+        else:
+            path = filedialog.askopenfilename(parent=self, filetypes=[("Executable", "*.exe"), ("All files", "*")])
+        if not path:
+            return
+        slug = core.register_local_build(self.project, path)
+        core.refresh_local_builds(self.project)
+        self.save()
+        self.status.set(f"Local build registered · {slug}")
+        self.render_local_build_rows()
+
+    def queue_local_build(self, slug):
+        self.save()
+        build = core.find_local_build(self.project, slug)
+        if not build:
+            raise ValueError("That local build reference no longer exists.")
+        existing = {(item.get("slug"), item.get("profile"), item.get("test_kit")) for item in core.project_run_queue(self.project)}
+        kit = core.project_test_kit(self.project)
+        if (slug, "series-s", kit) not in existing:
+            core.queue_add_item(self.project, slug, name=build.get("name", slug),
+                                revision=build.get("version") or build.get("sha256", "")[:12],
+                                profile="series-s", test_kit=kit, exe_path=build.get("exe", ""))
+        self.save()
+        self.status.set(f"Queued local build · {build.get('name', slug)}")
+        self.show(self.page or "Workspace")
+
+    def open_kit_folder(self):
+        self.save()
+        folder = Path(self.project["root"])
+        if not folder.is_dir():
+            raise ValueError("The kit folder does not exist.")
+        core.open_path(folder)
+
+    def open_fairbench_folder(self):
+        self.save()
+        folder = core.fairbench_project_root(self.project)
+        if not folder or not Path(folder).is_dir():
+            raise ValueError("FairBench Kit folder was not found. Place fairbench-kit beside Studio or import it.")
+        core.open_path(folder)
+
+    def show_failed_runs_dialog(self):
+        rows = core.fairbench_failed_runs(self.project)
+        if not rows:
+            raise ValueError("No cancelled FairBench failed_runs folders were found.")
+        dialog = tk.Toplevel(self, bg=self.palette.bg, padx=18, pady=14)
+        dialog.title("FairBench failed runs")
+        dialog.transient(self)
+        self.label(dialog, "Cancelled / broken FairBench runs (logs kept local, never uploaded)", 12,
+                   self.palette.text, True).pack(anchor="w", pady=(0, 8))
+        tree = self.tree(dialog, [("Run", 300), ("Failure", 120), ("Reason", 260)], height=8)
+        for row in rows:
+            tree.insert("", "end", iid=row["path"], values=(row["name"], row["failureKind"], row["stopReason"][:120]))
+        if rows:
+            tree.selection_set(rows[0]["path"])
+        actions = tk.Frame(dialog, bg=self.palette.bg)
+        actions.pack(fill="x", pady=(10, 0))
+        def open_selected():
+            selection = tree.selection()
+            if selection:
+                core.open_path(Path(selection[0]))
+        self.button(actions, "Open failed run logs", open_selected, True).pack(side="left")
+        self.button(actions, "Close", dialog.destroy).pack(side="right")
+
     def workspace(self):
         hero = tk.Canvas(self.body, height=self.theme.layout.hero_height, bg=self.palette.field, highlightthickness=1,
                          highlightbackground=self.palette.line)
@@ -1336,6 +1582,13 @@ class Studio(tk.Tk):
         if not self.roomy:
             primary.configure(font=self.font(12, "bold"), pady=9)
         primary.pack(fill="x", pady=(1, 9))
+        self.elevate = tk.BooleanVar(value=self.project.get("elevated", True))
+        test_kit_options = {label: key for key, label in core.TEST_KITS}
+        self.field(controls, "Test kit", "test_kit", options=test_kit_options,
+                   label_width=21 if self.roomy else 16)
+        self.label(controls, "FairBench Kit runs pass0_prologue, pass1_save1, pass2_save2 and deterministic pass3_city "
+                   "with G1-G4 gate auditing, fair.json guardrails and PresentMon telemetry.",
+                   9, self.palette.muted).pack(anchor="w", pady=(2, 5))
         if self.activity:
             names = core.queue(self.kit)
             if self.project.get("only") and self.project["only"] not in names:
@@ -1352,13 +1605,25 @@ class Studio(tk.Tk):
             self.field(controls, "Run code (optional)", "code", label_width=run_label_width)
             actions = tk.Frame(controls, bg=self.palette.panel)
             actions.pack(fill="x", pady=(5, 0))
-            self.elevate = tk.BooleanVar(value=self.project.get("elevated", True))
             ttk.Checkbutton(actions, text="Elevate PresentMon", variable=self.elevate,
                             command=lambda: self.project.update(elevated=self.elevate.get())).pack(side="left")
             self.button(actions, "Stop after run", self.stop).pack(side="right")
             self.button(actions, "Resume", lambda: self.run(False)).pack(side="right", padx=5)
             self.label(controls, "Series S + Series X  ·  Automated input and screenshots",
                        9, self.palette.muted).pack(anchor="w", pady=(7, 0))
+        elif self.fairbench:
+            fb_root = core.fairbench_project_root(self.project)
+            self.label(controls, "FairBench Kit: pass0_prologue cold boot, pass1_save1, pass2_save2 and "
+                       "deterministic pass3_city city sprint/pan. G1-G4 + Item 5 receipt, fair.json guardrails, "
+                       "1 Hz VRAM telemetry and PresentMon stutter metrics.", 9, self.palette.muted).pack(anchor="w", pady=4)
+            self.label(controls, f"FairBench folder: {fb_root or 'not found (place fairbench-kit beside Studio)'}",
+                       9, self.palette.muted).pack(anchor="w")
+            fb_actions = tk.Frame(controls, bg=self.palette.panel)
+            fb_actions.pack(fill="x", pady=(4, 0))
+            ttk.Checkbutton(fb_actions, text="Elevate PresentMon", variable=self.elevate,
+                            command=lambda: self.project.update(elevated=self.elevate.get())).pack(side="left")
+            self.button(fb_actions, "Open FairBench folder", self.open_fairbench_folder).pack(side="right", padx=(0, 7))
+            self.button(fb_actions, "Open kit settings", lambda: self.show("Settings")).pack(side="right")
         else:
             _, manifest = core.custom_fields(self.project)
             runs = core.custom_runs(manifest)
@@ -1371,8 +1636,13 @@ class Studio(tk.Tk):
                     scope.configure(state="disabled")
             self.label(controls, "Edit launch arguments, duration and capture options in Settings.",
                        10, self.palette.muted).pack(anchor="w", pady=6)
-            self.button(controls, "Open kit settings", lambda: self.show("Settings")).pack(anchor="w")
+            custom_actions = tk.Frame(controls, bg=self.palette.panel)
+            custom_actions.pack(fill="x", pady=(2, 0))
+            ttk.Checkbutton(custom_actions, text="Elevate PresentMon", variable=self.elevate,
+                            command=lambda: self.project.update(elevated=self.elevate.get())).pack(side="left")
+            self.button(custom_actions, "Open kit settings", lambda: self.show("Settings")).pack(side="right")
 
+        self.build_queue_panel(self.body)
         inputs = self.card(self.body, "Project setup")
         inputs.pack(fill="x", pady=(0, 2) if self.roomy else 0)
         self.field(inputs, "Build destination", "build_dir", "folder")
@@ -1383,6 +1653,8 @@ class Studio(tk.Tk):
         actions = tk.Frame(inputs, bg=self.palette.panel)
         actions.pack(anchor="e", pady=(6, 0))
         self.button(actions, "Save project", self.save_notice, action_style="Action").pack(side="left")
+        self.button(actions, "Open Kit Folder", self.open_kit_folder).pack(side="left", padx=(8, 0))
+        self.button(actions, "Failed runs", self.show_failed_runs_dialog).pack(side="left", padx=(8, 0))
         if self.activity:
             self.button(actions, "Browse review list",
                         lambda: self.open_add_source_dialog(focus_review=True)).pack(side="left", padx=(8, 0))
@@ -1458,6 +1730,12 @@ class Studio(tk.Tk):
             command = core.platform_option(build, "platform_commands", build.get("command", []))
             self.label(box, json.dumps(command)).pack(anchor="w", pady=5)
             self.label(box, self.project["build_dir"] or "Choose a build folder on Home.").pack(anchor="w", pady=5)
+            for build in core.local_builds(self.project):
+                row = tk.Frame(box, bg=self.palette.panel)
+                row.pack(fill="x", pady=2)
+                self.label(row, f"{build.get('name', build.get('slug'))} · local build · {build.get('exe', '')}",
+                           9, self.palette.text).pack(side="left")
+                self.button(row, "Queue", lambda slug=build.get("slug", ""): self.queue_local_build(slug)).pack(side="right")
             entries = self.tree(box, [("Recent build logs for this kit", 500)])
             for path in sorted((self.kit / "studio-logs").glob("*build*.log"), reverse=True):
                 entries.insert("", "end", values=(path.name,))
@@ -1467,6 +1745,8 @@ class Studio(tk.Tk):
             self.button(actions, "Open build folder", self.open_build_folder).pack(side="left", padx=7)
             self.button(actions, "Open job log", self.open_log).pack(side="left")
             self.button(actions, "Verify SHA", self.open_integrity_dialog).pack(side="left", padx=7)
+            self.button(actions, "Import local .exe", lambda: self.import_local_build(False)).pack(side="left")
+            self.button(actions, "Import local folder", lambda: self.import_local_build(True)).pack(side="left", padx=7)
             return
 
         toolbar = tk.Frame(self.body, bg=self.palette.bg)
@@ -1523,6 +1803,8 @@ class Studio(tk.Tk):
         caption = "Stop batch" if self.batch_cancel else "Queue visible"
         self.queue_visible_btn = self.button(footer, caption, self.queue_visible_builds)
         self.queue_visible_btn.pack(side="right", padx=(0, 7))
+        self.button(footer, "Import local .exe", lambda: self.import_local_build(False)).pack(side="right", padx=(0, 7))
+        self.button(footer, "Import local folder", lambda: self.import_local_build(True)).pack(side="right", padx=(0, 7))
         self.build_status = self.label(footer, "", 10, self.palette.muted)
         self.build_status.pack(side="left", fill="x", expand=True)
         self.render_build_rows()
@@ -1727,15 +2009,52 @@ class Studio(tk.Tk):
                 access.pack(side="right", padx=(4, 12))
                 title.pack(side="left", fill="x", expand=True)
         external = self.render_external_builds()
-        if not shown and not external:
+        local_count = self._render_local_build_rows()
+        if not shown and not external and not local_count:
             self.label(self.build_list, "No builds match the search.", color=self.palette.muted).pack(anchor="w", padx=12, pady=14)
         self._fetch_latest_refs(shown)
-        installed = sum(bool(record[1]) for record in records)
+        installed = sum(bool(record[1]) for record in records) + local_count
         available = sum(bool(self.update_cache.get(record[2])) for record in records)
-        self.build_status.configure(text=f"{len(shown) + external} shown   ·   "
+        self.build_status.configure(text=f"{len(shown) + external + local_count} shown   ·   "
                                          f"{installed} installed   ·   {available} updates available")
         canvas.update_idletasks()
         canvas.yview_moveto(start)
+
+    def _render_local_build_rows(self):
+        builds = core.local_builds(self.project)
+        if not builds or not hasattr(self, "build_list"):
+            return 0
+        for index, build in enumerate(builds):
+            frame = tk.Frame(self.build_list, bg=self.palette.alt if index % 2 else self.palette.field, padx=13, pady=7)
+            frame.pack(fill="x")
+            title = f"{build.get('name', build.get('slug'))}   ·   local build"
+            self.label(frame, title, 11, self.palette.text, True).pack(anchor="w")
+            self.label(frame, f"{build.get('exe', '')}   ·   SHA-256 {(build.get('sha256') or '')[:16]}…",
+                       9, self.palette.muted).pack(anchor="w")
+            actions = tk.Frame(frame, bg=frame.cget("bg"))
+            actions.pack(side="right")
+            slug = build.get("slug", "")
+            self.button(actions, "Queue", lambda slug=slug: self.queue_local_build(slug)).pack(side="right")
+            self.button(actions, "Open folder", lambda path=build.get("root", ""): core.open_path(path)).pack(side="right", padx=6)
+            self.button(actions, "Remove", lambda slug=slug: self.remove_local_build(slug), danger=True).pack(side="right")
+        return len(builds)
+
+    def render_local_build_rows(self):
+        if self.page == "Builds" and self.activity:
+            self.render_build_rows()
+        elif self.page == "Workspace":
+            self.show("Workspace")
+        else:
+            self.status.set("Local build registered")
+
+    def remove_local_build(self, slug):
+        builds = core.local_builds(self.project)
+        kept = [b for b in builds if b.get("slug") != slug]
+        self.project["local_builds"] = kept
+        queue = [item for item in core.project_run_queue(self.project) if item.get("slug") != slug]
+        self.project["run_queue"] = queue
+        self.save()
+        self.show("Builds")
 
     def render_external_builds(self):
         query = self.build_filter.get().casefold().strip()
@@ -1972,6 +2291,17 @@ class Studio(tk.Tk):
         if changed:
             self.render_build_rows()
 
+    def after_build_installed(self, slug):
+        work = Path(self.project.get("build_dir") or "")
+        if work.is_absolute():
+            info = core.installed_build(work, slug)
+            if info:
+                core.remember_installed_build(self.project, slug, work, info)
+        if not any(item.get("slug") == slug for item in core.project_run_queue(self.project)):
+            self.add_slugs_to_run_queue([slug])
+        self.save()
+        self.render_queue_panel()
+
     def download_build(self, row, revision=None):
         self.available()
         repo = core.github_repository(row[2])
@@ -1995,6 +2325,7 @@ class Studio(tk.Tk):
         logs = self.kit / "studio-logs"
         logs.mkdir(exist_ok=True)
         self.build_log = logs / f"{datetime.now():%Y-%m-%d_%H%M%S_%f}-{row[0]}.log"
+        self.project.setdefault("build_registry", {})
         project, log_path = dict(self.project), self.build_log
         self.last_failed_build_log = None
         candidates = []
@@ -2046,10 +2377,12 @@ class Studio(tk.Tk):
                 "Any build that fails to compile will be skipped.",
                 parent=self):
             return
+        self.add_slugs_to_run_queue([row[0] for row in targets])
+        self.save()
         self._start_batch_build(targets)
 
     def queue_added_builds(self, slugs):
-        """Offer to download, compile, and queue builds just added from a review list API."""
+        """Offer to download, compile, and queue builds just added from a review list or batch paste."""
         if not slugs:
             return
         self.available()
@@ -2058,9 +2391,11 @@ class Studio(tk.Tk):
         targets = core.batch_catalog_rows(self.kit, slugs)
         if not targets:
             return
+        self.add_slugs_to_run_queue(slugs)
+        self.save()
         if messagebox.askyesno(
                 "Download & queue builds",
-                f"Download, compile, and queue {len(targets)} build(s) added from the review list?\n"
+                f"Download, compile, and queue {len(targets)} build(s) added to the run queue?\n"
                 "Any build that fails to compile will be skipped.",
                 parent=self):
             self._start_batch_build(targets)
@@ -2070,6 +2405,7 @@ class Studio(tk.Tk):
         self.batch_cancel = threading.Event()
         logs = self.kit / "studio-logs"
         logs.mkdir(exist_ok=True)
+        self.project.setdefault("build_registry", {})
         project = dict(self.project)
         cancel_event = self.batch_cancel
         thread = threading.Thread(target=self._run_batch_build,
@@ -2216,7 +2552,16 @@ class Studio(tk.Tk):
         panel = self.card(self.body, "Kit configuration")
         panel.pack(fill="x", pady=(0, 10))
         field_width = 23 if self.roomy else 21
-        if self.activity:
+        self.config_root = self.kit
+        if self.fairbench:
+            self.config_root = core.fairbench_project_root(self.project) or self.kit
+            files = {"FairBench Series S profile": "config/series_s.json",
+                     "FairBench Series X profile": "config/series_x.json",
+                     "FairBench runner": "run_fairbench.ps1", "FairBench README": "README.md"}
+            files = {label: name for label, name in files.items() if (self.config_root / name).is_file()}
+            if not files:
+                raise ValueError("FairBench Kit folder was not found. Place fairbench-kit beside Studio or import it.")
+        elif self.activity:
             self.field(panel, "PresentMon executable", "presentmon", "exe", label_width=field_width)
             files = {"Queue": "queue.txt", "Controller bindings": "builds/bindings.ini",
                      "Series S profile": "fair/profiles/series-s.ini", "Series X profile": "fair/profiles/series-x.ini",
@@ -2265,7 +2610,7 @@ class Studio(tk.Tk):
         editor.bind("<Control-Shift-Z>", lambda _: self._editor_redo(editor))
         def load():
             editor.delete("1.0", "end")
-            editor.insert("1.0", core.read_text(self.kit / files[picker.get()]))
+            editor.insert("1.0", core.read_text(self.config_root / files[picker.get()]))
             editor.edit_reset()
             self._editor_history_reset(editor)
         def save_file():
@@ -2276,14 +2621,14 @@ class Studio(tk.Tk):
                 parsed = json.loads(contents)
                 if filename == "benchkit.json" and (not isinstance(parsed, dict) or parsed.get("version") != 1):
                     raise ValueError("A custom kit must declare version 1.")
-            core.atomic_text(self.kit / filename, contents, "utf-8-sig" if filename.endswith(".ps1") else "utf-8")
+            core.atomic_text(self.config_root / filename, contents, "utf-8-sig" if filename.endswith(".ps1") else "utf-8")
             self.save()
             self.status.set(f"Saved {filename}")
         picker.bind("<<ComboboxSelected>>", lambda _: self.safely(load))
         actions = tk.Frame(box, bg=self.palette.panel)
         actions.pack(side="bottom", fill="x", pady=(8, 0))
         self.button(actions, "Save kit settings", save_file, True, action_style="KitSave").pack(side="left")
-        self.button(actions, "Open kit folder", lambda: core.open_path(self.kit)).pack(side="left", padx=8)
+        self.button(actions, "Open Kit Folder", self.open_kit_folder).pack(side="left", padx=8)
         scroll = ttk.Scrollbar(box, orient="vertical", command=editor.yview)
         scroll.pack(side="right", fill="y")
         horizontal = ttk.Scrollbar(box, orient="horizontal", command=editor.xview)
@@ -2481,19 +2826,26 @@ class Studio(tk.Tk):
         content = tk.Frame(dialog, bg=self.palette.bg)
         content.pack(side="left", fill="both", expand=True)
         self.label(content, "Add a bench kit", 18, self.palette.text, True).pack(anchor="w", pady=(11, 9))
-        self.label(content, "Import an actiVIty kit or a custom benchkit.json.", color=self.palette.muted).pack(anchor="w", pady=(0, 14))
+        self.label(content, "Import a kit ZIP or benchkit.json. ZIP kits extract to a visible LunaKit folder right beside your game .exe.",
+                   color=self.palette.muted).pack(anchor="w", pady=(0, 14))
         row = tk.Frame(content, bg=self.palette.bg)
         row.pack(fill="x")
         def finish(path):
             if path:
                 p = Path(path)
-                self.install_project(core.import_kit(path, p.parent.name if p.name == "benchkit.json" else p.stem))
+                game = (self.project.get("game") or "").strip() or None
+                project = core.import_kit(
+                    path, p.parent.name if p.name == "benchkit.json" else p.stem, game_exe=game)
+                self.install_project(project)
+                if game:
+                    self.status.set(f"Kit extracted beside game exe · {project['root']}")
                 dialog.destroy()
         def create():
             name = simpledialog.askstring("New bench kit", "Kit name", parent=dialog)
             if not name or not name.strip():
                 return
-            self.install_project(core.create_custom_kit(name.strip()))
+            game = (self.project.get("game") or "").strip() or None
+            self.install_project(core.create_custom_kit(name.strip(), game_exe=game))
             dialog.destroy()
             self.show("Settings")
 
@@ -2529,9 +2881,126 @@ class Studio(tk.Tk):
             parent=self,
         )
 
+    def _single_run_queue_item(self):
+        items = core.project_run_queue(self.project)
+        if not items:
+            return None
+        selected = self.queue_selected_ids() if hasattr(self, "queue_tree") else []
+        if selected:
+            selected_item = next((item for item in items if item.get("id") == selected[0]), None)
+            if selected_item:
+                return selected_item
+        only = self.project.get("only")
+        if only:
+            match = next((item for item in items if item.get("slug") == only and not item.get("paused")), None)
+            if match:
+                return match
+        kit = core.project_test_kit(self.project)
+        candidates = [item for item in core.runnable_queue_items(self.project) if item.get("test_kit") == kit]
+        if candidates:
+            return candidates[0]
+        candidates = core.runnable_queue_items(self.project)
+        return candidates[0] if candidates else None
+
+    def start_fairbench_for_item(self, item, fresh=False):
+        if not core.fairbench_available(self.project):
+            raise ValueError("FairBench Kit was not found. Place fairbench-kit beside Studio or set LUNA_FAIRBENCH_KIT.")
+        self.save()
+        run_info = core.start_fairbench_run(
+            self.project, item,
+            elevated=bool(self.elevate.get()) if hasattr(self, "elevate") else bool(self.project.get("elevated", True)))
+        self.fairbench_run = run_info
+        self.fairbench_project_index = self.state["active"]
+        self.job = (run_info["proc"], "FairBench", self.kit)
+        self.status.set(f"FairBench running · {item.get('name') or item.get('slug')} ({item.get('profile')})")
+        self.sync_motion()
+
+    def start_queue_runner(self, selected_ids=None):
+        self.available()
+        self.save()
+        selected = list(selected_ids) if selected_ids is not None else None
+        items = core.runnable_queue_items(self.project, selected)
+        if not items:
+            raise ValueError("No unpaused run queue items are available. Add builds to the Run Queue first.")
+        for item in items:
+            item["status"] = "queued"
+            item["last_result"] = ""
+        self.queue_active = True
+        self.queue_selection_ids = selected
+        self.status.set(f"Run queue started · {len(items)} item(s)")
+        self.save()
+        self.render_queue_panel()
+        self.advance_queue()
+
+    def advance_queue(self):
+        if not self.queue_active:
+            return
+        items = core.project_run_queue(self.project)
+        allowed = set(self.queue_selection_ids) if self.queue_selection_ids is not None else None
+        nxt = next((item for item in items if not item.get("paused") and item.get("status") == "queued"
+                    and (allowed is None or item["id"] in allowed)), None)
+        if not nxt:
+            self.queue_active = False
+            self.active_queue_item_id = ""
+            self.status.set("Run queue finished")
+            self.render_queue_panel()
+            return
+        nxt["status"] = "running"
+        self.active_queue_item_id = nxt["id"]
+        self.fairbench_project_index = self.state["active"]
+        self.save()
+        self.render_queue_panel()
+        try:
+            self.start_queue_item(nxt)
+        except Exception as error:
+            nxt["status"] = "error"
+            nxt["last_result"] = str(error)
+            self.active_queue_item_id = ""
+            self.save()
+            self.render_queue_panel()
+            self.status.set(f"Queue item failed · {error}")
+            self.advance_queue()
+
+    def start_queue_item(self, item):
+        if core.normalize_test_kit(item.get("test_kit")) == "fairbench":
+            self.start_fairbench_for_item(item, False)
+            return
+        self.project["only"] = item.get("slug", "")
+        self.save()
+        if self.activity:
+            root, code, only = core.prepare_activity_run(self.project, False)
+            slugs = [only] if only else core.queue(root)
+            if not self.confirm_run_integrity(slugs):
+                raise ValueError("Run cancelled at SHA-256 verification.")
+            destination = core.check_zip_output(self.project)
+            self.job = (core.start_activity(root, code, only, self.elevate.get(), False), "Benchmark", root)
+            self.activity_zip_project = dict(self.project) if destination else None
+            self.status.set(f"Benchmark starting · {item.get('name') or item.get('slug')}")
+            self.sync_motion()
+        else:
+            self.custom_job("run")
+
     def run(self, fresh):
         self.available()
         self.save()
+        core.project_test_kit(self.project)
+        if core.project_test_kit(self.project) == "fairbench":
+            item = self._single_run_queue_item()
+            if not item:
+                raise ValueError("Add a build to the Run Queue before running the FairBench Kit.")
+            item["status"] = "running"
+            self.active_queue_item_id = item["id"]
+            self.save()
+            self.render_queue_panel()
+            try:
+                self.start_fairbench_for_item(item, fresh)
+            except Exception:
+                item["status"] = "error"
+                self.active_queue_item_id = ""
+                self.save()
+                self.render_queue_panel()
+                raise
+            return
         if self.activity:
             if fresh and (self.kit / "results").exists() and not messagebox.askyesno(
                     "Start fresh run", "Archive the current results and start a new run?", parent=self):
@@ -2585,6 +3054,60 @@ class Studio(tk.Tk):
         self.sync_motion()
         thread.start()
 
+    def finish_fairbench_job(self, code):
+        run_info, self.fairbench_run = self.fairbench_run, None
+        if not run_info:
+            return {"status": "INVALID", "reason": "FairBench run metadata was lost.", "ui_status": "FairBench invalid"}
+        result = core.collect_fairbench_result(run_info, code)
+        index = getattr(self, "fairbench_project_index", self.state.get("active", 0))
+        projects = self.state.get("projects", [])
+        project = projects[index] if 0 <= index < len(projects) else self.project
+        if result.get("status") == "COMPLETED":
+            try:
+                result["imported_zip"] = core.pull_fairbench_result(project, result)
+                result["ui_status"] = "FairBench finished"
+                self.show_benchmark_done(Path(run_info["root"]), "FairBench finished")
+            except Exception as error:
+                result.update(status="INVALID", reason=str(error), ui_status="FairBench result pull failed")
+        if result.get("status") != "COMPLETED":
+            self.last_failed_run = result.get("failed_run_dir", "")
+            self.show_fairbench_failed(result)
+            result["ui_status"] = ("FairBench cancelled" if result.get("status") == "CANCELLED" else "FairBench invalid")
+        project["fairbench_last"] = {key: result.get(key, "") for key in
+                                     ("status", "zip_path", "failed_run_dir", "reason", "log", "ui_status")}
+        core.write_json(core.DATA / "projects.json", self.state)
+        return result
+
+    def show_fairbench_failed(self, result):
+        dialog = tk.Toplevel(self, bg=self.palette.panel, padx=20, pady=16)
+        dialog.title(f"FairBench {result.get('status', 'INVALID').lower()}")
+        dialog.transient(self)
+        self.label(dialog, f"FairBench run {result.get('status', 'INVALID')} — no broken ZIP was uploaded",
+                   13, self.palette.danger, True).pack(anchor="w")
+        self.label(dialog, str(result.get("reason") or "The run did not complete cleanly."),
+                   10, self.palette.muted).pack(anchor="w", pady=(8, 4))
+        failed = result.get("failed_run_dir", "")
+        if failed:
+            self.label(dialog, f"Local audit logs: {failed}", 9, self.palette.text).pack(anchor="w")
+        log_path = result.get("log", "")
+        if log_path:
+            self.label(dialog, f"Runner log: {log_path}", 9, self.palette.muted).pack(anchor="w", pady=(3, 0))
+        row = tk.Frame(dialog, bg=self.palette.panel)
+        row.pack(fill="x", pady=(14, 0))
+        def open_failed():
+            target = Path(failed) if failed else Path(log_path).parent
+            if target.exists():
+                core.open_path(target)
+        def open_logs_dialog():
+            dialog.destroy()
+            self.safely(self.show_failed_runs_dialog)
+        self.button(row, "Open failed run logs", open_failed, True).pack(side="left")
+        self.button(row, "All failed runs", open_logs_dialog).pack(side="left", padx=(6, 0))
+        if log_path and Path(log_path).is_file():
+            self.button(row, "Open runner log", lambda: self.open_log_file(Path(log_path))).pack(side="left", padx=(6, 0))
+        self.button(row, "Close", dialog.destroy).pack(side="right")
+        dialog.bind("<Escape>", lambda _: dialog.destroy())
+
     def poll(self):
         self.poll_timer = None
         try:
@@ -2600,14 +3123,28 @@ class Studio(tk.Tk):
             proc, label, kit = self.job
             self.refresh_build_transfer()
             build_action = bool(self.build_job)
+            completed_build_slug = self.build_job if build_action else ""
+            job_success = True
+            resume_queue = False
             if isinstance(proc, subprocess.Popen):
                 code = proc.poll()
                 if code is None:
                     return
-                if code:
+                try:
+                    proc.wait(timeout=2)
+                except Exception:
+                    pass
+                if label == "FairBench":
+                    result = self.finish_fairbench_job(code)
+                    job_success = result.get("status") == "COMPLETED"
+                    status = result.get("ui_status") or f"FairBench {result.get('status', '').lower()}"
+                elif code:
                     status = f"{label} exited with code {code}"
+                    job_success = False
                 else:
-                    status = "Benchmark stopped" if (kit / "STOP").exists() else "Benchmark finished"
+                    stopped = (kit / "STOP").exists()
+                    status = "Benchmark stopped" if stopped else "Benchmark finished"
+                    job_success = not stopped
                 if label == "Benchmark":
                     try:
                         core.finish_run_marker()
@@ -2628,6 +3165,7 @@ class Studio(tk.Tk):
                         lines = self.log_excerpt(self.build_log).splitlines()
                         self.build_status.configure(text=(lines[-1][:100] if lines else label))
                     return
+                job_success = bool(success)
                 if not success:
                     if isinstance(status, BuildFailure):
                         self.last_failed_build_log = (kit, status.log)
@@ -2643,16 +3181,35 @@ class Studio(tk.Tk):
             self.batch_cancel = None
             if self.queue_visible_btn and self.queue_visible_btn.winfo_exists():
                 self.queue_visible_btn.configure(text="Queue visible")
+            if self.active_queue_item_id:
+                items = core.project_run_queue(self.project)
+                item = next((it for it in items if it.get("id") == self.active_queue_item_id), None)
+                if item:
+                    item["status"] = "done" if job_success else ("cancelled" if "cancelled" in status.lower() else "error")
+                    item["last_result"] = status
+                self.active_queue_item_id = ""
+                resume_queue = self.queue_active and job_success
+                if not job_success:
+                    self.queue_active = False
+                self.save()
+                self.render_queue_panel()
             self.status.set(status)
+            success = job_success
             if kit == self.kit:
                 if self.page == "Builds" and self.activity:
+                    if build_action and success and completed_build_slug:
+                        self.after_build_installed(completed_build_slug)
                     self.render_build_rows()
                     if build_action and success:
                         self.scan_updates()
-                elif self.page == "Workspace" and label in {"Benchmark", "Custom benchmark"} and status.endswith("finished"):
+                elif self.page == "Workspace" and label in {"Benchmark", "Custom benchmark", "FairBench"} and status.endswith("finished"):
                     self.show("Results")
                 elif self.page in {"Builds", "Results", "Workspace"}:
                     self.show(self.page)
+            if resume_queue:
+                self.advance_queue()
+            elif not self.queue_active and self.active_queue_item_id == "" and self.queue_tree is not None:
+                self.render_queue_panel()
         finally:
             self.sync_motion()
             self.poll_timer = self.after(350, self.poll)
@@ -2804,6 +3361,22 @@ class Studio(tk.Tk):
                 proc = latest.get("watched_proc") or "unknown"
                 self.label(summary, f"Watched pid {latest.get('watched_pid', '—')} ({proc}) — {latest.get('last_title', '')}",
                            9, self.palette.muted).pack(anchor="w", pady=(4, 0))
+        gates_card = self.card(self.body, "FairBench gates")
+        gates_card.pack(fill="x", pady=(0, 10))
+        gate_row = tk.Frame(gates_card, bg=self.palette.panel)
+        gate_row.pack(fill="x")
+        self.gate_labels = {}
+        gate_fields = (("gate_overall", "Gate receipt"), ("G1", "G1 Pipelines"), ("G2", "G2 RT Geometry"),
+                       ("G3", "G3 Present Sync"), ("G4", "G4 Loops/Mesh"), ("Item5", "Item 5 FG"),
+                       ("consoleValuesHeld", "consoleValuesHeld"))
+        for index, (key, caption) in enumerate(gate_fields):
+            gate_row.grid_columnconfigure(index, weight=1, uniform="gates")
+            cell = tk.Frame(gate_row, bg=self.palette.panel)
+            cell.grid(row=0, column=index, sticky="w", padx=(0, 8))
+            value = self.label(cell, "—", 12, self.palette.muted, True)
+            value.pack(anchor="w")
+            self.label(cell, caption, 8, self.palette.muted).pack(anchor="w")
+            self.gate_labels[key] = value
         controls = tk.Frame(self.body, bg=self.palette.bg)
         controls.pack(fill="x", pady=(0, 9))
         self.scope = self.filter_control(controls, "All sessions", "scope", 17)
@@ -2819,6 +3392,7 @@ class Studio(tk.Tk):
             actions.pack(fill="x", pady=(0, 9))
         self.button(actions, "Import ZIP", self.import_result).pack(side="right")
         self.button(actions, "Export CSV", self.export_results).pack(side="right", padx=7)
+        self.button(actions, "Failed runs", self.show_failed_runs_dialog).pack(side="right", padx=(0, 7))
         graph = self.card(self.body)
         graph.pack(fill="both", expand=True, pady=(0, 10))
         self.chart = tk.Canvas(graph, bg=self.palette.panel, highlightthickness=0, height=220)
@@ -2857,7 +3431,32 @@ class Studio(tk.Tk):
                                     tags=("odd" if index % 2 else "even",))
         self.draw()
 
+    def render_gate_summary(self):
+        labels = getattr(self, "gate_labels", {})
+        if not labels:
+            return
+        selected = self.filtered(selected=True) if hasattr(self, "result_rows") else []
+        record = selected[0] if selected else (self.records[-1] if self.records else None)
+        gates = (record or {}).get("gates") or {}
+        values = {
+            "gate_overall": (record or {}).get("gate_overall") or "—",
+            "G1": gates.get("G1") or "—", "G2": gates.get("G2") or "—",
+            "G3": gates.get("G3") or "—", "G4": gates.get("G4") or "—",
+            "Item5": gates.get("Item5") or "—",
+            "consoleValuesHeld": ("true" if (record or {}).get("console_values_held") is True
+                                  else "false" if (record or {}).get("console_values_held") is False else "—"),
+        }
+        colors = {"PASS": self.palette.success, "FAIL": self.palette.danger, "HOLD": self.palette.warning,
+                  "true": self.palette.success, "false": self.palette.danger}
+        for key, label in labels.items():
+            text = str(values.get(key, "—"))
+            try:
+                label.configure(text=text, fg=colors.get(text, self.palette.muted))
+            except tk.TclError:
+                pass
+
     def draw(self):
+        self.render_gate_summary()
         c = self.chart
         c.delete("all")
         width, height = c.winfo_width(), c.winfo_height()
@@ -3001,14 +3600,22 @@ class AddSourceDialog(tk.Toplevel):
         self.url_var = tk.StringVar(value=initial_url)
         self.ref_var = tk.StringVar(value="" if focus_review else (self.studio.project.get("ref") or ""))
         self.sha_var = tk.StringVar()
-        self._entry_row(card, "Git or release URL", self.url_var)
+        row = tk.Frame(card, bg=self.palette.panel)
+        row.pack(fill="x", pady=3)
+        label = self.studio.label(row, "Git or release URL(s)", color=self.palette.muted)
+        label.configure(width=25)
+        label.pack(side="left", anchor="n", padx=(0, 8))
+        self.urls_text = tk.Text(row, height=4, wrap="none", bg=self.palette.field, fg=self.palette.text,
+                                 insertbackground=self.palette.text, relief="flat", padx=6, pady=4)
+        self.urls_text.insert("1.0", initial_url)
+        self.urls_text.pack(side="left", fill="x", expand=True)
         self._entry_row(card, "Tag or commit (optional)", self.ref_var)
         self._entry_row(card, "Expected SHA-256 (optional)", self.sha_var)
         footer = tk.Frame(card, bg=self.palette.panel)
         footer.pack(fill="x", pady=(6, 0))
-        self.studio.label(footer, "Paste a Git HTTPS URL, release link, or pick a repo under review below.",
+        self.studio.label(footer, "Paste one or more GitHub URLs (newline or comma separated) to batch-queue builds.",
                           9, self.palette.muted).pack(side="left")
-        self.studio.button(footer, "Add source", self.add_manual, True).pack(side="right")
+        self.studio.button(footer, "Add source(s)", self.add_manual, True).pack(side="right")
 
     def _entry_row(self, parent, caption, var):
         row = tk.Frame(parent, bg=self.palette.panel)
@@ -3062,19 +3669,34 @@ class AddSourceDialog(tk.Toplevel):
         self.studio.button(actions, "Open on GitHub ↗", self.open_selected_github).pack(side="left")
         self.studio.button(actions, "Close", self.destroy).pack(side="right")
 
+    def _manual_text(self):
+        text = self.urls_text.get("1.0", "end-1c").strip() if hasattr(self, "urls_text") else ""
+        return text or self.url_var.get().strip()
+
     def add_manual(self):
-        url = self.url_var.get().strip()
-        if core.is_activity_review_url(url) or url.rstrip("/") == core.ACTIVITY_REVIEW_API:
+        text = self._manual_text()
+        if core.is_activity_review_url(text) or text.rstrip("/") == core.ACTIVITY_REVIEW_API:
             self.url_var.set("")
             self.review_api_var.set(core.ACTIVITY_REVIEW_API)
             self.refresh_review()
             return
-        slug = core.add_catalog_source(
-            self.studio.project, url, self.ref_var.get(), expected_sha=self.sha_var.get(),
-        )
-        self._finish_add(slug)
+        entries = core.parse_source_entries(text)
+        if not entries:
+            raise ValueError("Paste at least one HTTPS Git or release URL.")
+        slugs = []
+        ref_default = self.ref_var.get().strip()
+        for source, ref in entries:
+            slug = core.add_catalog_source(
+                self.studio.project, source, ref or ref_default,
+                expected_sha=self.sha_var.get() if len(entries) == 1 else "",
+            )
+            if slug not in slugs:
+                slugs.append(slug)
+        self._finish_add(slugs[-1] if len(slugs) == 1 else "",
+                         status_text=f"Added {len(slugs)} source(s)", queue_slugs=slugs)
 
     def _finish_add(self, slug, status_text=None, queue_slugs=None):
+        self.studio.add_slugs_to_run_queue(queue_slugs or ([slug] if slug else []))
         self.studio.save()
         self.studio.find_build = slug
         self.studio.status.set(status_text or f"Source added · {slug}")

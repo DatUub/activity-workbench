@@ -45,6 +45,18 @@ Some systems need a C compiler, Python development headers, and Linux API header
 
 In **Settings**, choose **ZIP output folder** to copy completed archives into a separate subfolder for each benchmark session. A stopped actiVIty run copies the ZIPs it has already completed. Resuming uses the same session folder. **Copy current ZIPs** exports the current actiVIty session again or to a newly selected location. Leave the field blank to use the kit's own ZIP location.
 
+## FairBench Kit, run queue and build management (0.1.9)
+
+- **Test Kit selector:** choose **Standard Kit** (actiVIty FAIRkit) or **FairBench Kit** in the sidebar or on Home. Each Run Queue row stores its own target profile (Series S / Series X) and Test Kit; select rows and use **Apply to selected** to change them.
+- **FairBench Kit (`fairbench-kit`):** runs the 4-pass suite (`pass0_prologue` cold boot, `pass1_save1`, `pass2_save2`, deterministic `pass3_city` sprint/pan), G1–G4 + Item 5 auditing (`gate_receipt.json`), `fair.json` guardrails, 1 Hz VRAM telemetry and PresentMon frametime/stutter metrics. Studio locates `fairbench-kit` beside the app, via `LUNA_FAIRBENCH_KIT`, or you can import it as a kit (imported kits extract to a visible `LunaKit-<name>` folder beside the game `.exe`; use **Open Kit Folder**).
+- **Clean-only ZIP pulls:** Study waits for the runner process to exit, follows `FAIRBENCH_ZIP=`, `.zip.tmp` → `.zip` + `.ready` markers and the runner output directory, then copies completed zips atomically. Cancelled/invalid/crashed runs never upload or import a broken zip; their `failed_runs/<run_id>/` logs are opened from **Failed runs** / the cancellation dialog.
+- **Gate verdicts:** the Results page shows the selected run's `gate_receipt.json` verdicts (`G1`–`G4`, `Item 5`, overall receipt and `consoleValuesHeld`).
+- **Batch GitHub imports:** paste multiple GitHub/release URLs separated by newlines or commas in **+ Add source(s)**; all are added to the catalog and Run Queue in one action and can be downloaded/compiled in the background batch.
+- **Interactive Run Queue:** the Home Run Queue panel lists every queued build, its revision/commit, profile, test kit and status. Reorder with Up/Down, pause/resume or remove individual rows, edit profile/test kit per row, or launch **Run selected** / **Run queue**.
+- **Local builds:** import an already-downloaded or locally compiled `.exe`/folder from **Builds** → **Import local .exe / Import local folder**. Metadata is stored by SHA-256 and path; re-importing/moving the same build updates the reference instead of re-cloning or rebuilding.
+- **Input hold + focus:** synthetic keys (Enter, menu confirmations, pass3 city traversal) hold at least 80 ms; focus acquisition retries and verifies the target window handle. Activity-kit Alt focus taps are repaired at launch to a held tap (≥60 ms).
+- **Larp-family builds:** Larp, Larp RTX and Funk Larp (plus other forks) are detected via build-info/env-prefix metadata and exe names; FairBench receives the detected prefix (e.g. `LARP`, `FUNK_LARP`) and Studio passes per-item profile/test kit settings cleanly.
+
 ## Add a custom kit
 
 Choose **Add bench kit** to import a kit ZIP or folder, or to create an editable `benchkit.json`. Imported kits are copied into the studio's local data folder. A custom kit can build from an existing source folder or clone an HTTPS Git remote into the selected build destination. Use a tag, commit, or remote branch such as `origin/main` to pin the source.

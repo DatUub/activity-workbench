@@ -27,7 +27,7 @@ from datetime import datetime
 from pathlib import Path, PurePosixPath
 from urllib.parse import unquote, urlsplit
 
-APP_VERSION = '0.1.8'
+APP_VERSION = '0.1.9'
 APP_REPO = "ScikuVRC/luna-benchmark-studio"
 APP = Path(__file__).resolve().parent
 BUNDLE = APP / "assets" / "activity-bench-kit.zip"
@@ -68,6 +68,17 @@ METRICS = {
     "99th-percentile frame time": ("p99", "ms"),
     "Process memory peak": ("ram", "MiB"),
 }
+TEST_KITS = (("standard", "Standard Kit"), ("fairbench", "FairBench Kit"))
+TEST_KIT_LABELS = dict(TEST_KITS)
+FAIRBENCH_PROFILES = ("series-s", "series-x")
+FAIRBENCH_RUNNER = "run_fairbench.ps1"
+FAIRBENCH_GATE_KEYS = ("G1", "G2", "G3", "G4", "Item5")
+LOCAL_BUILD_HELPER_EXES = {
+    "presentmon.exe", "benchmark studio.exe", "lunaconsole.exe", "uninstall.exe",
+    "unins000.exe", "vcredist_x64.exe", "vcredist_x86.exe", "dxwebsetup.exe",
+    "crashreportclient.exe", "crashpad_handler.exe", "createdump.exe",
+    "update.exe", "setuphost.exe", "report.exe",
+}
 
 
 def read_text(path):
@@ -102,55 +113,89 @@ def write_json(path, data):
     atomic_text(path, json.dumps(data, indent=2, ensure_ascii=False) + "\n")
 
 
-def import_kit(source, name, *, keep_activity=WINDOWS):
+def visible_kit_folder(name, game_exe):
+    """Dedicated visible kit folder right beside the target game executable."""
+    game = Path(game_exe)
+    base = game if game.is_dir() else game.parent
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "-", str(name or "kit")).strip("-._") or "kit"
+    candidate = base / f"LunaKit-{slug}"
+    index = 2
+    while candidate.exists():
+        candidate = base / f"LunaKit-{slug}-{index}"
+        index += 1
+    return candidate
+
+
+def _extract_kit_payload(source, extracted):
+    if source.is_dir():
+        candidates = [source]
+        if not any((source / marker).is_file() for marker in ("Start-Bench.ps1", "benchkit.json")):
+            candidates.extend(p for p in source.iterdir() if p.is_dir())
+        kit, mode = locate_kit(candidates)
+        if kit == DATA or DATA.is_relative_to(kit):
+            raise ValueError("Pick the kit folder itself.")
+        shutil.copytree(kit, extracted)
+        return mode
+    if source.name.lower() == "benchkit.json":
+        kit, mode = locate_kit([source.parent])
+        if DATA.is_relative_to(kit):
+            raise ValueError("Pick a dedicated folder for the kit.")
+        shutil.copytree(kit, extracted)
+        return mode
+    extracted.mkdir()
+    with zipfile.ZipFile(source) as archive:
+        for entry in archive.infolist():
+            path = PurePosixPath(entry.filename.replace("\\", "/"))
+            if (not path.parts or path.is_absolute() or ".." in path.parts
+                    or any(re.search(r'[:<>"|?*]', part) or part.rstrip(" .") != part
+                           or Path(part.split(".")[0]).is_reserved() for part in path.parts)
+                    or stat.S_ISLNK(entry.external_attr >> 16)):
+                raise ValueError("The ZIP contains an unsupported path.")
+            output = extracted.joinpath(*path.parts)
+            if not output.resolve().is_relative_to(extracted.resolve()):
+                raise ValueError("The ZIP contains an unsupported path.")
+            if entry.is_dir():
+                output.mkdir(parents=True, exist_ok=True)
+            else:
+                output.parent.mkdir(parents=True, exist_ok=True)
+                with archive.open(entry) as data, output.open("wb") as destination:
+                    shutil.copyfileobj(data, destination)
+    _, mode = locate_kit([extracted, *(p for p in extracted.iterdir() if p.is_dir())])
+    return mode
+
+
+def import_kit(source, name, *, keep_activity=WINDOWS, game_exe=None, destination_dir=None):
     source = Path(source).resolve()
-    store = DATA / "kits"
-    store.mkdir(parents=True, exist_ok=True)
-    target = store / uuid.uuid4().hex
-    with tempfile.TemporaryDirectory(dir=store) as temp:
+    visible = bool(game_exe) or bool(destination_dir)
+    target = Path(destination_dir) if destination_dir else (
+        visible_kit_folder(name, game_exe) if game_exe else DATA / "kits" / uuid.uuid4().hex)
+    if not target.is_absolute():
+        raise ValueError("Choose an absolute kit folder beside the game executable.")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=target.parent) as temp:
         extracted = Path(temp) / "payload"
-        if source.is_dir():
-            candidates = [source]
-            if not any((source / marker).is_file() for marker in ("Start-Bench.ps1", "benchkit.json")):
-                candidates.extend(p for p in source.iterdir() if p.is_dir())
-            kit, mode = locate_kit(candidates)
-            if kit == DATA or DATA.is_relative_to(kit):
-                raise ValueError("Pick the kit folder itself.")
-            shutil.copytree(kit, extracted)
-            kit = extracted
-        elif source.name.lower() == "benchkit.json":
-            kit, mode = locate_kit([source.parent])
-            if DATA.is_relative_to(kit):
-                raise ValueError("Pick a dedicated folder for the kit.")
-            shutil.copytree(kit, extracted)
-            kit = extracted
-        else:
-            extracted.mkdir()
-            with zipfile.ZipFile(source) as archive:
-                for entry in archive.infolist():
-                    path = PurePosixPath(entry.filename.replace("\\", "/"))
-                    if (not path.parts or path.is_absolute() or ".." in path.parts
-                            or any(re.search(r'[:<>"|?*]', part) or part.rstrip(" .") != part
-                                   or Path(part.split(".")[0]).is_reserved() for part in path.parts)
-                            or stat.S_ISLNK(entry.external_attr >> 16)):
-                        raise ValueError("The ZIP contains an unsupported path.")
-                    output = extracted.joinpath(*path.parts)
-                    if not output.resolve().is_relative_to(extracted.resolve()):
-                        raise ValueError("The ZIP contains an unsupported path.")
-                    if entry.is_dir():
-                        output.mkdir(parents=True, exist_ok=True)
-                    else:
-                        output.parent.mkdir(parents=True, exist_ok=True)
-                        with archive.open(entry) as data, output.open("wb") as destination:
-                            shutil.copyfileobj(data, destination)
-            kit, mode = locate_kit([extracted, *(p for p in extracted.iterdir() if p.is_dir())])
+        mode = _extract_kit_payload(source, extracted)
+        kit = next((p for p in [extracted, *(p for p in extracted.iterdir() if p.is_dir())]
+                    if (p / "benchkit.json").is_file() or (p / "Start-Bench.ps1").is_file()
+                    or (p / FAIRBENCH_RUNNER).is_file()), extracted)
+        if target.exists():
+            raise ValueError(f"The kit folder already exists: {target}")
         shutil.move(str(kit), str(target))
-    if mode == "activity" and not keep_activity:
+    kit_mode = mode
+    fairbench_root = ""
+    if mode == "fairbench":
+        if not (target / "benchkit.json").is_file():
+            write_json(target / "benchkit.json", starter_manifest())
+        mode = "custom"
+        fairbench_root = str(target)
+    elif mode == "activity" and not keep_activity:
         write_json(target / "benchkit.json", starter_manifest())
         mode = "custom"
-    return {"name": name, "root": str(target), "mode": mode, "build_dir": "",
+    return {"name": name, "root": str(target), "mode": mode, "kit_mode": kit_mode, "build_dir": "",
             "game": "", "presentmon": "", "source": "", "ref": "", "code": "",
-            "only": "", "catalog_builds": [], "imports": []}
+            "only": "", "catalog_builds": [], "imports": [], "visible": visible,
+            "test_kit": "fairbench" if kit_mode == "fairbench" else "standard",
+            "fairbench_root": fairbench_root, "run_queue": [], "local_builds": []}
 
 
 def starter_manifest():
@@ -165,11 +210,11 @@ def starter_manifest():
     }
 
 
-def create_custom_kit(name):
+def create_custom_kit(name, game_exe=None):
     with tempfile.TemporaryDirectory() as temporary:
         folder = Path(temporary)
         write_json(folder / "benchkit.json", starter_manifest())
-        return import_kit(folder, name)
+        return import_kit(folder, name, game_exe=game_exe)
 
 
 def locate_kit(candidates):
@@ -179,10 +224,12 @@ def locate_kit(candidates):
             if not isinstance(manifest, dict) or manifest.get("version") != 1:
                 raise ValueError("benchkit.json must be a JSON object with version 1.")
             return kit, "custom"
+        if (kit / FAIRBENCH_RUNNER).is_file() and (kit / "config" / "series_s.json").is_file():
+            return kit, "fairbench"
         if all((kit / item).is_file() for item in (
                 "Start-Bench.ps1", "scripts/setup.ps1", "config.ps1", "builds/catalog.txt", "queue.txt")):
             return kit, "activity"
-    raise ValueError("No actiVIty kit or benchkit.json was found at the top of the import.")
+    raise ValueError("No actiVIty kit, FairBench kit or benchkit.json was found at the top of the import.")
 
 
 def initial_state():
@@ -268,6 +315,148 @@ def batch_catalog_rows(root, slugs):
     rows = [by_slug[slug] for slug in wanted if slug in by_slug]
     assert len(rows) <= MAX_BATCH_BUILDS
     return rows
+
+
+def test_kit_label(value):
+    return TEST_KIT_LABELS[normalize_test_kit(value)]
+
+
+def normalize_test_kit(value):
+    text = str(value or "").strip().lower().replace("_", "-").replace(" ", "-")
+    if text in ("fairbench", "fairbench-kit", "fairbenchkit", "fairbench-kit"):
+        return "fairbench"
+    return "standard"
+
+
+def normalize_profile(value):
+    text = str(value or "").strip().lower()
+    if text in ("series-x", "seriesx", "series_x", "sx", "x"):
+        return "series-x"
+    return "series-s"
+
+
+def project_run_queue(project):
+    items = project.get("run_queue")
+    if not isinstance(items, list):
+        items = []
+        project["run_queue"] = items
+    return items
+
+
+def _save_run_queue(project, items):
+    project["run_queue"] = items
+    return items
+
+
+def queue_add_item(project, slug, *, name="", revision="", profile="series-s", test_kit=None,
+                   source="", exe_path="", item_id=""):
+    items = project_run_queue(project)
+    item = {
+        "id": item_id or uuid.uuid4().hex[:10],
+        "slug": str(slug or "").strip(),
+        "name": str(name or slug or "build").strip(),
+        "revision": str(revision or "").strip(),
+        "profile": normalize_profile(profile),
+        "test_kit": normalize_test_kit(test_kit if test_kit is not None else project.get("test_kit")),
+        "source": str(source or "").strip(),
+        "exe_path": str(exe_path or "").strip(),
+        "paused": False,
+        "status": "queued",
+        "last_result": "",
+    }
+    items.append(item)
+    return item
+
+
+def project_test_kit(project):
+    value = normalize_test_kit(project.get("test_kit"))
+    project["test_kit"] = value
+    return value
+
+
+def set_project_test_kit(project, value):
+    project["test_kit"] = normalize_test_kit(value)
+    return project["test_kit"]
+
+
+def runnable_queue_items(project, selected_ids=None):
+    selected = set(selected_ids) if selected_ids is not None else None
+    return [item for item in project_run_queue(project)
+            if not item.get("paused") and (selected is None or item.get("id") in selected)]
+
+
+def queue_update_item(project, item_id, **changes):
+    for item in project_run_queue(project):
+        if item.get("id") != item_id:
+            continue
+        for key, value in changes.items():
+            if key == "profile":
+                value = normalize_profile(value)
+            elif key == "test_kit":
+                value = normalize_test_kit(value)
+            elif key == "paused":
+                value = bool(value)
+            item[key] = value
+        return item
+    raise ValueError("That run queue item no longer exists.")
+
+
+def queue_remove_item(project, item_id):
+    items = project_run_queue(project)
+    kept = [item for item in items if item.get("id") != item_id]
+    _save_run_queue(project, kept)
+    return len(items) - len(kept)
+
+
+def queue_move_item(project, item_id, offset):
+    items = project_run_queue(project)
+    index = next((i for i, item in enumerate(items) if item.get("id") == item_id), -1)
+    if index < 0:
+        raise ValueError("That run queue item no longer exists.")
+    destination = max(0, min(len(items) - 1, index + int(offset)))
+    if destination != index:
+        items.insert(destination, items.pop(index))
+    return destination
+
+
+def queue_set_paused(project, item_id, paused=None):
+    for item in project_run_queue(project):
+        if item.get("id") == item_id:
+            item["paused"] = (not bool(item.get("paused"))) if paused is None else bool(paused)
+            return item
+    raise ValueError("That run queue item no longer exists.")
+
+
+def parse_source_entries(text):
+    """Parse newline/comma separated Git/release URLs with optional tag or commit."""
+    entries = []
+    for raw in re.split(r"[\r\n,;]+", str(text or "")):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        ref = ""
+        if re.search(r"\s", line):
+            source, ref = line.split(None, 1)
+            ref = ref.strip().lstrip("@")
+        elif re.search(r"https?://[^@\s]+@[^/@\s]+$", line):
+            source, ref = line.rsplit("@", 1)
+        else:
+            source = line
+        if source and len(entries) < MAX_BATCH_BUILDS:
+            entries.append((source.strip(), ref.strip()))
+    return entries
+
+
+def add_catalog_sources(project, text=None, entries=None, *, display_name="", gpu="?"):
+    parsed = list(entries) if entries is not None else parse_source_entries(text)
+    if not parsed:
+        raise ValueError("Paste at least one HTTPS Git or release URL.")
+    slugs = []
+    for source, ref in parsed[:MAX_BATCH_BUILDS]:
+        slug = add_catalog_source(project, source, ref, display_name=display_name, gpu=gpu)
+        if slug not in slugs:
+            slugs.append(slug)
+    return slugs
 
 
 def validate_paths(project, game_required=True, check_game=True):
@@ -971,6 +1160,231 @@ def installed_build(work, slug):
     return info if build_executable(work, slug, info).is_file() else None
 
 
+def detect_build_family(exe_path="", source="", name="", info=None):
+    if isinstance(info, dict):
+        family = str(info.get("family") or "").strip().lower()
+        if family in ("victory", "larp"):
+            return family
+    text = " ".join([str(exe_path or ""), str(source or ""), str(name or "")]).lower()
+    if re.search(r"victory|vertex|qfv|revive|vesper|hyphen|miranda|foxhound|leila|echidna", text):
+        return "victory"
+    if re.search(r"larp|mothercore|kaixabank|dagorhir|clancy|oreo|aura|xcl|funk|vodka|jaxe|darner|ocean", text):
+        return "larp"
+    return "larp"
+
+
+def detect_env_prefix(exe_path="", source="", name="", info=None):
+    if isinstance(info, dict):
+        if str(info.get("envPrefix") or "").strip():
+            return re.sub(r"[^A-Za-z0-9_]", "_", str(info["envPrefix"]).strip()).upper()
+        prefixes = info.get("prefixes")
+        if isinstance(prefixes, list):
+            for prefix in prefixes:
+                if str(prefix or "").strip():
+                    return re.sub(r"[^A-Za-z0-9_]", "_", str(prefix).strip()).upper()
+    leaf = Path(str(exe_path or name or "")).stem.upper()
+    for prefix in ("MOTHERCORE", "CLANCY", "OREOMC", "OREO", "AURA", "XCL", "KAIXA", "VICTYX", "VICTORY"):
+        if prefix.lower() in leaf.lower():
+            return prefix
+    text = " ".join([str(source or ""), str(exe_path or ""), str(name or "")]).lower()
+    if re.search(r"victory|vertex|qfv|revive|vesper|hyphen|miranda|foxhound|leila|echidna", text):
+        return "VICTORY"
+    if "mothercore" in text:
+        return "MOTHERCORE"
+    if "clancy" in text:
+        return "CLANCY"
+    if "kaixabank" in text or "kaixa" in text:
+        return "KAIXABANK"
+    if "funk" in text:
+        return "FUNK_LARP"
+    return "LARP"
+
+
+def detect_local_build_exe(path):
+    target = Path(path).resolve()
+    if target.is_file():
+        return target
+    if not target.is_dir():
+        raise ValueError(f"Build path not found: {path}")
+    candidates = [p for p in target.rglob("*.exe")
+                  if p.is_file() and p.name.lower() not in LOCAL_BUILD_HELPER_EXES]
+    if not candidates:
+        raise ValueError("No executable was found in that build folder.")
+    tokens = [token.lower() for token in re.split(r"[^A-Za-z0-9]+", target.name) if len(token) > 2]
+
+    def score(item):
+        name = item.stem.lower()
+        top = 0 if item.parent == target else 1 if item.parent.name.endswith("-run") else 2
+        named = 0 if any(token in name for token in tokens) else 1
+        family = 0 if re.search(r"larp|victory|mothercore|funk|kaixa|clancy|oreo", name) else 1
+        return (top, named, family, len(item.parts), str(item).lower())
+
+    return sorted(candidates, key=score)[0]
+
+
+def local_builds(project):
+    items = project.get("local_builds")
+    if not isinstance(items, list):
+        items = []
+        project["local_builds"] = items
+    return items
+
+
+def find_local_build(project, slug):
+    for item in local_builds(project):
+        if item.get("slug") == slug or item.get("id") == slug:
+            return item
+    return None
+
+
+def register_local_build(project, path, *, name="", slug="", version="", commit="",
+                         env_prefix="", family=""):
+    exe = detect_local_build_exe(path)
+    sha = file_sha256(exe)
+    items = local_builds(project)
+    for existing in items:
+        if existing.get("sha256") == sha:
+            old = existing.get("exe")
+            if old and Path(old) != exe:
+                existing.setdefault("previousPaths", []).append(old)
+            existing.update(exe=str(exe), root=str(exe.parent), updated=datetime.now().isoformat(timespec="seconds"))
+            if version:
+                existing["version"] = version
+            if commit:
+                existing["commit"] = commit
+            return existing["slug"]
+    label = name.strip() if name else exe.stem
+    base = slug or (re.sub(r"[^a-z0-9-]+", "-", label.lower()).strip("-")[:48] or "local-build")
+    used = {item.get("slug") for item in items}
+    root_dir = Path(project.get("root") or ".")
+    if (root_dir / "builds" / "catalog.txt").is_file():
+        used |= {row[0] for row in catalog(root_dir)}
+    candidate = base
+    for index in range(2, MAX_SLUG_ATTEMPTS):
+        if candidate not in used:
+            break
+        candidate = f"{base}-{index}"
+    info = {"slug": candidate, "id": candidate, "name": label, "exe": str(exe), "root": str(exe.parent),
+            "sha256": sha, "version": version or commit or "", "commit": commit or version or "",
+            "family": family or detect_build_family(str(exe), name=label),
+            "envPrefix": env_prefix or detect_env_prefix(str(exe), name=label),
+            "registered": datetime.now().isoformat(timespec="seconds"), "previousPaths": [], "paths": [str(exe)]}
+    items.append(info)
+    return candidate
+
+
+def refresh_local_builds(project, search_paths=None):
+    roots = []
+    for value in [*(search_paths or []), project.get("build_dir", ""), str(Path(project.get("game", "") or ".").parent)]:
+        if value:
+            root = Path(value)
+            if root.is_dir() and root not in roots:
+                roots.append(root)
+    updated = refresh_build_registry(project, roots)
+    for item in local_builds(project):
+        exe = Path(item.get("exe", ""))
+        if exe.is_file():
+            continue
+        old_parent = exe.parent.parent if exe.parent.name.lower().endswith("-run") else exe.parent.parent
+        candidates = [old_parent, *roots]
+        found = None
+        for root in candidates:
+            if not root.is_dir():
+                continue
+            matches = [p for p in root.rglob(exe.name) if p.is_file()]
+            for match in matches[:64]:
+                try:
+                    if file_sha256(match) == item.get("sha256"):
+                        found = match
+                        break
+                except OSError:
+                    continue
+            if found:
+                break
+        if found:
+            item.setdefault("previousPaths", []).append(str(exe))
+            item.setdefault("paths", []).append(str(found))
+            item["exe"], item["root"] = str(found), str(found.parent)
+            item["updated"] = datetime.now().isoformat(timespec="seconds")
+            updated += 1
+    return updated
+
+
+def refresh_build_registry(project, search_paths=None):
+    registry = project.get("build_registry")
+    if not isinstance(registry, dict) or not registry:
+        return 0
+    roots = []
+    for value in [*(search_paths or []), project.get("build_dir", ""),
+                  str(Path(project.get("game", "") or ".").parent)]:
+        if value and Path(value).is_dir() and Path(value) not in roots:
+            roots.append(Path(value))
+    updated = 0
+    for rec in registry.values():
+        if not isinstance(rec, dict):
+            continue
+        exe = Path(rec.get("exe", ""))
+        if exe.is_file():
+            continue
+        for root in roots:
+            found = None
+            for match in list(root.rglob(exe.name))[:64]:
+                try:
+                    if match.is_file() and (not rec.get("sha256") or file_sha256(match) == rec.get("sha256")):
+                        found = match
+                        break
+                except OSError:
+                    continue
+            if found:
+                rec["previousExe"] = str(exe)
+                rec["exe"] = str(found)
+                rec["updated"] = datetime.now().isoformat(timespec="seconds")
+                updated += 1
+                break
+    return updated
+
+
+def resolve_build(project, slug):
+    item = find_local_build(project, slug)
+    if item and Path(item.get("exe", "")).is_file():
+        return {"slug": slug, "name": item.get("name") or slug, "exe": Path(item["exe"]),
+                "root": Path(item.get("exe", "")).parent, "info": dict(item), "local": True}
+    raw_work = (project.get("build_dir") or "").strip()
+    work = Path(raw_work) if raw_work else None
+    if work and work.is_absolute():
+        info = installed_build(work, slug)
+        if info:
+            return {"slug": slug, "name": slug, "exe": build_executable(work, slug, info),
+                    "root": build_executable(work, slug, info).parent, "info": info, "local": False}
+    registry = project.get("build_registry") or {}
+    rec = registry.get(slug) if isinstance(registry, dict) else None
+    if isinstance(rec, dict) and Path(rec.get("exe", "")).is_file():
+        exe = Path(rec["exe"])
+        if not rec.get("sha256") or file_sha256(exe) == rec.get("sha256"):
+            return {"slug": slug, "name": rec.get("name") or slug, "exe": exe, "root": exe.parent,
+                    "info": dict(rec), "local": True}
+    return None
+
+
+def remember_installed_build(project, slug, work, info, exe=None):
+    if not isinstance(project, dict):
+        return
+    exe = Path(exe) if exe else build_executable(Path(work), slug, info)
+    registry = project.setdefault("build_registry", {})
+    if not isinstance(registry, dict):
+        registry = project["build_registry"] = {}
+    rec = {"slug": slug, "name": slug, "exe": str(exe), "work": str(work),
+           "version": info.get("version", ""), "commit": info.get("commit", ""),
+           "family": info.get("family", ""), "envPrefix": info.get("envPrefix", ""),
+           "updated": datetime.now().isoformat(timespec="seconds")}
+    try:
+        if exe.is_file():
+            rec["sha256"] = file_sha256(exe)
+    except OSError:
+        pass
+    registry[slug] = rec
+
+
 def record_build_sha(work, slug, expected_sha=""):
     if not work or not slug:
         raise ValueError("Build folder and slug are required for SHA verification.")
@@ -1324,6 +1738,7 @@ def install_activity_build(project, row, revision, log):
                     raise RuntimeError("Setup ended before the build was ready. See the build log.")
                 expected = (project.get("expected_sha256") or {}).get(f"build:{slug}", "")
                 sha = record_build_sha(work, slug, expected)
+                remember_installed_build(project, slug, work, installed_build(work, slug))
                 log.write(f"> Verified build executable SHA-256: {sha}\n".encode("utf-8"))
                 if len(row) > 4 and row[4].strip() == "?":
                     detected_gpu = detect_local_source_gpu(work, slug)
@@ -1448,7 +1863,7 @@ def prepare_activity_run(project, fresh):
         raise ValueError("Build the selected source before running the benchmark.")
     catalog_ids = {row[0] for row in catalog(root)}
     unavailable = [slug for slug in ([only] if only else names)
-                   if slug in catalog_ids and not installed_build(work, slug)]
+                   if slug in catalog_ids and not resolve_build(project, slug)]
     if unavailable:
         raise ValueError("Download the missing build(s) at the selected destination: " + ", ".join(unavailable))
     code = project["code"].strip().upper()
@@ -1543,6 +1958,315 @@ def recent_result_zips(root, limit=8):
     return out
 
 
+def fairbench_kit_root():
+    candidates = []
+    if os.environ.get("LUNA_FAIRBENCH_KIT"):
+        candidates.append(Path(os.environ["LUNA_FAIRBENCH_KIT"]))
+    candidates.extend([APP / "assets" / "fairbench-kit", APP.parent / "fairbench-kit",
+                       Path.cwd() / "fairbench-kit"])
+    for candidate in candidates:
+        if (candidate / FAIRBENCH_RUNNER).is_file():
+            return candidate.resolve()
+    return None
+
+
+def fairbench_project_root(project=None):
+    if isinstance(project, dict):
+        for value in (project.get("fairbench_root"), project.get("root")):
+            if value and (Path(value) / FAIRBENCH_RUNNER).is_file():
+                return Path(value).resolve()
+    return fairbench_kit_root()
+
+
+def fairbench_available(project=None):
+    return fairbench_project_root(project) is not None
+
+
+def build_fairbench_params(project, item=None, fairbench_root=None):
+    root = Path(fairbench_root) if fairbench_root else fairbench_project_root(project)
+    if not root or not (root / FAIRBENCH_RUNNER).is_file():
+        raise ValueError("FairBench Kit was not found. Set LUNA_FAIRBENCH_KIT or place fairbench-kit beside Studio.")
+    item = item or {}
+    game = Path(project.get("game") or "")
+    if not game.is_file():
+        raise ValueError("Pick the game executable before running FairBench Kit.")
+    slug = item.get("slug") or project.get("only") or ""
+    resolved = resolve_build(project, slug) if slug else None
+    exe_value = item.get("exe_path") or (str(resolved["exe"]) if resolved else "")
+    if not exe_value:
+        raise ValueError("Select or import a build for the FairBench queue item first.")
+    exe = Path(exe_value)
+    if not exe.is_file():
+        raise ValueError(f"The build executable was not found: {exe}")
+    info = resolved["info"] if resolved else {}
+    prefix = detect_env_prefix(str(exe), source=item.get("source", ""), name=item.get("name") or slug, info=info)
+    family = detect_build_family(str(exe), source=item.get("source", ""), name=item.get("name") or slug, info=info)
+    profile = normalize_profile(item.get("profile") or project.get("profile") or "series-s")
+    build_name = item.get("name") or (resolved["name"] if resolved else exe.stem) or slug or exe.stem
+    commit = item.get("revision") or info.get("commit") or info.get("version") or project.get("ref") or "unknown"
+    params = {"ExePath": str(exe), "GameExe": str(game), "Profile": profile,
+              "BuildName": str(build_name), "CommitId": str(commit), "Prefix": prefix}
+    runtime = project.get("runtime_dir") or (exe.parent if (exe.parent / "SDL3.dll").is_file() else "")
+    if runtime:
+        params["RuntimeDir"] = str(runtime)
+    if project.get("cache_dir"):
+        params["CacheDir"] = str(project["cache_dir"])
+    if project.get("fairbench_pass_seconds"):
+        params["PassDurationSec"] = int(project["fairbench_pass_seconds"])
+    if project.get("fairbench_world_timeout"):
+        params["WorldTimeoutSec"] = int(project["fairbench_world_timeout"])
+    if project.get("fairbench_stall_threshold"):
+        params["StallThresholdSec"] = int(project["fairbench_stall_threshold"])
+    return {"root": str(root), "params": params, "family": family, "profile": profile,
+            "exe": str(exe), "slug": slug or exe.stem, "build_name": build_name}
+
+
+def _fairbench_wrapper_body(root, payload, log_path):
+    return r"""$ErrorActionPreference = 'Continue'
+$d = Get-Content -LiteralPath '__PAYLOAD__' -Raw | ConvertFrom-Json
+$params = @{}
+foreach ($prop in $d.params.PSObject.Properties) { $params[$prop.Name] = $prop.Value }
+$outLog = [string]$d.log
+$runner = [string]$d.runner
+$ok = $true
+$global:LASTEXITCODE = 0
+try {
+    & $runner @params *> $outLog
+    $ok = $?
+} catch {
+    Add-Content -LiteralPath $outLog -Value $_.Exception.Message
+    $ok = $false
+}
+$ec = $LASTEXITCODE
+if (-not $ec -and -not $ok) { $ec = 1 }
+exit $ec
+""".replace("__PAYLOAD__", str(payload).replace("'", "''"))
+
+
+def start_fairbench_run(project, item=None, *, elevated=False, fairbench_root=None):
+    plan = build_fairbench_params(project, item, fairbench_root)
+    root = Path(plan["root"])
+    kit_root = Path(project["root"])
+    scripts = kit_root / "scripts"
+    logs = kit_root / "studio-logs"
+    scripts.mkdir(parents=True, exist_ok=True)
+    logs.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+    payload = scripts / f".luna-fairbench-{stamp}.json"
+    wrapper = scripts / f".luna-fairbench-{stamp}.ps1"
+    log_path = logs / f"fairbench_{stamp}.log"
+    write_json(payload, {"runner": str(root / FAIRBENCH_RUNNER), "log": str(log_path), "params": plan["params"]})
+    atomic_text(wrapper, _fairbench_wrapper_body(root, payload, log_path), "utf-8-sig")
+    args = ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(wrapper)]
+    _record_run_marker(root)
+    started = time.time()
+    if elevated:
+        quoted_file = '"' + str(wrapper).replace('"', '""') + '"'
+        escaped = quoted_file.replace("'", "''")
+        escaped_root = str(root).replace("'", "''")
+        broker = (
+            "try { $p = Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') "
+            f"-ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-File','{escaped}') "
+            f"-WorkingDirectory '{escaped_root}' "
+            "-Verb RunAs -Wait -PassThru -ErrorAction Stop; exit $p.ExitCode } catch { exit 1 }"
+        )
+        proc = subprocess.Popen([POWERSHELL, "-NoProfile", "-Command", broker], cwd=root, creationflags=HIDDEN)
+    else:
+        proc = subprocess.Popen([POWERSHELL, *args], cwd=root, creationflags=HIDDEN)
+    return {"proc": proc, "log": log_path, "root": root, "params": plan["params"],
+            "payload": payload, "wrapper": wrapper, "started": started,
+            "item_id": (item or {}).get("id", ""), "project_root": str(kit_root),
+            "profile": plan["profile"], "slug": plan["slug"], "build_name": plan["build_name"]}
+
+
+def wait_for_file_stable(path, timeout=15, settle=0.4):
+    path = Path(path)
+    deadline = time.monotonic() + timeout
+    last_size = -1
+    stable_since = None
+    while time.monotonic() < deadline:
+        try:
+            size = path.stat().st_size
+            with path.open("rb") as stream:
+                stream.read(1)
+        except OSError:
+            time.sleep(0.15)
+            continue
+        if size == last_size:
+            stable_since = stable_since if stable_since is not None else time.monotonic()
+            if time.monotonic() - stable_since >= settle and not Path(str(path) + ".tmp").exists():
+                return True
+        else:
+            last_size = size
+            stable_since = None
+        time.sleep(0.15)
+    return path.exists()
+
+
+def parse_fairbench_output(text):
+    clean = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", text or "")
+    zips = re.findall(r"(?mi)^\s*FAIRBENCH_ZIP\s*=\s*(.+?)\s*$", clean)
+    cancelled = re.findall(r"(?mi)^\s*FAIRBENCH_CANCELLED\s*=\s*(.+?)\s*$", clean)
+    def clean_path(values):
+        if not values:
+            return ""
+        return values[-1].strip().strip('"').strip("'")
+    return {"zip": clean_path(zips), "cancelled": clean_path(cancelled)}
+
+
+def _latest_fairbench_ready(zip_path, since=0.0):
+    folder = Path(zip_path).parent if zip_path else None
+    if not folder or not folder.is_dir():
+        return None
+    ready = [p for p in folder.glob("*.ready") if p.is_file() and p.stat().st_mtime >= since - 2]
+    return max(ready, key=lambda p: p.stat().st_mtime) if ready else None
+
+
+def collect_fairbench_result(run_info, exit_code, project=None):
+    log_path = Path(run_info["log"])
+    root = Path(run_info["root"])
+    wait_for_file_stable(log_path, timeout=6, settle=0.25)
+    text = read_text(log_path) if log_path.is_file() else ""
+    parsed = parse_fairbench_output(text)
+    zip_path = Path(parsed["zip"]) if parsed["zip"] else None
+    failed_dir = Path(parsed["cancelled"]) if parsed["cancelled"] else None
+    base = {"log": str(log_path), "root": str(root), "exit_code": exit_code,
+            "item_id": run_info.get("item_id", ""), "log_text": text}
+    if exit_code != 0 or parsed["cancelled"]:
+        if not failed_dir or not failed_dir.is_dir():
+            failed_root = root / "failed_runs"
+            dirs = [p for p in failed_root.glob("*") if p.is_dir() and p.stat().st_mtime >= run_info.get("started", 0) - 5]
+            failed_dir = max(dirs, key=lambda p: p.stat().st_mtime) if dirs else None
+        status = "CANCELLED" if (parsed["cancelled"] or exit_code != 0) else "INVALID"
+        return {**base, "status": status,
+                "zip_path": "", "failed_run_dir": str(failed_dir) if failed_dir else "",
+                "reason": (f"FairBench cancelled; see failed_runs logs" if parsed["cancelled"]
+                           else f"FairBench run ended with exit code {exit_code}")}
+    if zip_path and zip_path.suffix.lower() == ".tmp":
+        final_zip = zip_path.with_suffix("")
+        deadline = time.monotonic() + 20
+        while not final_zip.is_file() and time.monotonic() < deadline:
+            time.sleep(0.15)
+        zip_path = final_zip if final_zip.is_file() else zip_path
+    if not zip_path or not zip_path.is_file():
+        # Fallback: pull from runner output directory using atomic .ready markers / newest zip.
+        for folder in (root / "out", root / "zips"):
+            if not folder.is_dir():
+                continue
+            ready_files = sorted((p for p in folder.glob("*.ready") if p.is_file()
+                                  and p.stat().st_mtime >= run_info.get("started", 0) - 5),
+                                 key=lambda p: p.stat().st_mtime, reverse=True)
+            if ready_files:
+                ready_data = read_json(ready_files[0], {}) or {}
+                candidate = Path(ready_data.get("zipPath") or "")
+                if candidate.is_file():
+                    zip_path = candidate
+                    break
+            zips = sorted((p for p in folder.glob("*.zip") if p.is_file()
+                           and p.stat().st_mtime >= run_info.get("started", 0) - 5),
+                          key=lambda p: p.stat().st_mtime, reverse=True)
+            if zips:
+                zip_path = zips[0]
+                break
+    if not zip_path or not zip_path.is_file():
+        return {**base, "status": "INVALID", "zip_path": "", "failed_run_dir": "",
+                "reason": "FairBench finished without a final result ZIP."}
+    wait_for_file_stable(zip_path, timeout=20, settle=0.4)
+    ready_path = _latest_fairbench_ready(zip_path, since=run_info.get("started", 0))
+    ready = read_json(ready_path, {}) if ready_path else {}
+    if ready and ready.get("overallStatus") not in (None, "COMPLETED"):
+        failed_root = root / "failed_runs"
+        failed_dir = Path(ready.get("failedRunDir", "")) if ready.get("failedRunDir") else None
+        return {**base, "status": "CANCELLED", "zip_path": "", "failed_run_dir": str(failed_dir or failed_root),
+                "reason": f"FairBench run status {ready.get('overallStatus')}", "overall_status": ready.get("overallStatus")}
+    if not zipfile.is_zipfile(zip_path):
+        return {**base, "status": "INVALID", "zip_path": "", "failed_run_dir": "",
+                "reason": "FairBench result ZIP is not readable.", "overall_status": ready.get("overallStatus", "")}
+    return {**base, "status": "COMPLETED", "zip_path": str(zip_path),
+            "failed_run_dir": "", "overall_status": ready.get("overallStatus", "COMPLETED"),
+            "ready_path": str(ready_path) if ready_path else "", "reason": "completed"}
+
+
+def pull_fairbench_result(project, result):
+    if not result or result.get("status") != "COMPLETED" or not result.get("zip_path"):
+        return ""
+    source = Path(result["zip_path"])
+    if not source.is_file() or not zipfile.is_zipfile(source):
+        raise ValueError("FairBench result ZIP is not ready or is incomplete.")
+    destination = zip_output_folder(project) if project else None
+    imported = source
+    if destination:
+        session = destination / f"fairbench-{datetime.now().strftime('%Y%m%d-%H%M%S')}"
+        if copy_result_zips([source], session) != 1:
+            raise RuntimeError("Could not copy the FairBench result ZIP.")
+        imported = session / source.name
+    if project is not None:
+        imports = list(dict.fromkeys([*project.get("imports", []), str(imported)]))
+        project["imports"] = imports
+        project["fairbench_last"] = {key: result.get(key, "") for key in
+                                     ("status", "zip_path", "failed_run_dir", "reason", "overall_status")}
+    return str(imported)
+
+
+def fairbench_failed_runs(root_or_project=None, limit=20):
+    if isinstance(root_or_project, dict):
+        root = fairbench_project_root(root_or_project) or Path(".")
+    elif root_or_project is None:
+        root = fairbench_kit_root()
+    else:
+        root = Path(root_or_project)
+    if not root:
+        return []
+    folder = root / "failed_runs"
+    if not folder.is_dir():
+        return []
+    rows = []
+    for item in folder.iterdir():
+        if not item.is_dir():
+            continue
+        summary = read_json(item / "CANCELLED.json", {}) or read_json(item / "run_summary.json", {})
+        rows.append({"name": item.name, "path": str(item),
+                     "status": summary.get("overallStatus", "CANCELLED"),
+                     "failureKind": summary.get("failureKind", "CANCELLED"),
+                     "stopReason": summary.get("stopReason", ""),
+                     "mtime": item.stat().st_mtime})
+    rows.sort(key=lambda row: row["mtime"], reverse=True)
+    return rows[:limit]
+
+
+def read_fairbench_gates(source):
+    """Read gate_receipt.json and fair.json from a result folder or ZIP."""
+    if not source:
+        return {}
+    source = Path(source)
+    if source.is_dir():
+        gate = read_json(source / "gate_receipt.json", {}) or {}
+        fair = read_json(source / "fair.json", {}) or {}
+    elif source.is_file() and source.suffix.lower() == ".zip":
+        gate, fair = {}, {}
+        try:
+            with zipfile.ZipFile(source) as archive:
+                names = set(archive.namelist())
+                if "gate_receipt.json" in names:
+                    gate = json.loads(archive.read("gate_receipt.json").decode("utf-8-sig"))
+                if "fair.json" in names:
+                    fair = json.loads(archive.read("fair.json").decode("utf-8-sig"))
+        except (OSError, ValueError, KeyError, zipfile.BadZipFile):
+            return {}
+    else:
+        return {}
+    gates = gate.get("gates") if isinstance(gate, dict) else {}
+    if not isinstance(gates, dict):
+        gates = {}
+    return {"gate_overall": gate.get("overall", "") if isinstance(gate, dict) else "",
+            "run_status": gate.get("runStatus", "") if isinstance(gate, dict) else "",
+            "gates": {key: (gates.get(key) or {}).get("status", "") if isinstance(gates.get(key), dict) else ""
+                      for key in FAIRBENCH_GATE_KEYS},
+            "console_values_held": fair.get("consoleValuesHeld") if isinstance(fair, dict) else None,
+            "gate_receipt": gate if isinstance(gate, dict) else {},
+            "fair": fair if isinstance(fair, dict) else {}}
+
+
 def repair_activity_pass_launcher(root):
     path = root / "scripts" / "bench.ps1"
     if not path.is_file():
@@ -1622,10 +2346,43 @@ def repair_activity_start_launcher(root):
         atomic_text(path, repaired, "utf-8-sig")
 
 
+def repair_activity_input_hold(root):
+    """Bundled activity kit: hold synthetic key taps >= 80ms, never 0ms, and verify focus with retries."""
+    path = Path(root) / "scripts" / "bench.ps1"
+    if not path.is_file():
+        return
+    source = read_text(path)
+    repaired = source
+    old_alt = "[BenchWin]::keybd_event(0x12, 0, 0, [UIntPtr]::Zero); [BenchWin]::keybd_event(0x12, 0, 2, [UIntPtr]::Zero)"
+    new_alt = "[BenchWin]::keybd_event(0x12, 0, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 60; [BenchWin]::keybd_event(0x12, 0, 2, [UIntPtr]::Zero)"
+    if old_alt in repaired:
+        repaired = repaired.replace(old_alt, new_alt, 1)
+    focus_fn = (
+        "function Focus($p) {\n"
+        "    if (-not $p) { return $false }\n"
+        "    $p.Refresh(); $h = $p.MainWindowHandle\n"
+        "    if ($h -eq [IntPtr]::Zero -or [BenchWin]::IsIconic($h)) { return $false }\n"
+        "    for ($attempt = 0; $attempt -lt 3; $attempt++) {\n"
+        "        if ([BenchWin]::GetForegroundWindow() -eq $h) { return $true }\n"
+        "        [BenchWin]::keybd_event(0x12, 0, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 60; "
+        "[BenchWin]::keybd_event(0x12, 0, 2, [UIntPtr]::Zero)\n"
+        "        [void][BenchWin]::SetForegroundWindow($h); Start-Sleep -Milliseconds 150\n"
+        "    }\n"
+        "    return ([BenchWin]::GetForegroundWindow() -eq $h)\n"
+        "}"
+    )
+    repaired = re.sub(r"function Focus\(\$p\) \{.*?\n\}", lambda _: focus_fn, repaired, count=1, flags=re.S)
+    repaired = repaired.replace("Start-Sleep -Milliseconds 150; Key 0x0D $false",
+                                "Start-Sleep -Milliseconds 150; Key 0x0D $false", 1)
+    if repaired != source:
+        atomic_text(path, repaired, "utf-8-sig")
+
+
 def start_activity(root, code, only, elevated, fresh):
     # Launch via a plain-text script + JSON payload instead of -EncodedCommand to avoid AV false positives.
     repair_activity_pass_launcher(root)
     repair_activity_start_launcher(root)
+    repair_activity_input_hold(root)
     (root / "STOP").unlink(missing_ok=True)
     scripts_dir = root / "scripts"
     scripts_dir.mkdir(parents=True, exist_ok=True)
@@ -1925,6 +2682,17 @@ def result_records(file_names, read, group, run):
     return records
 
 
+def _attach_gate_extras(records, extras):
+    if not extras or not records:
+        return records
+    for record in records:
+        record["gates"] = dict(extras.get("gates") or {})
+        record["gate_overall"] = extras.get("gate_overall", "")
+        record["console_values_held"] = extras.get("console_values_held")
+        record["fairbench"] = {"gate_receipt": extras.get("gate_receipt", {}), "fair": extras.get("fair", {})}
+    return records
+
+
 def folder_results(folder, scope, label=""):
     if not folder.is_dir():
         return []
@@ -1933,7 +2701,8 @@ def folder_results(folder, scope, label=""):
             return read_text(folder / name)
         except (UnicodeError, OSError):
             return None
-    return result_records((p.name for p in folder.iterdir() if p.is_file()), load, scope, label or folder.name)
+    records = result_records((p.name for p in folder.iterdir() if p.is_file()), load, scope, label or folder.name)
+    return _attach_gate_extras(records, read_fairbench_gates(folder))
 
 
 def zip_results(path):
@@ -1952,7 +2721,7 @@ def zip_results(path):
                 return archive.read(entry).decode("utf-8-sig", errors="replace")
             suffix = "" if parent == PurePosixPath(".") else f" / {parent.name}"
             output.extend(result_records(names, load, "Imported", path.stem + suffix))
-        return output
+    return _attach_gate_extras(output, read_fairbench_gates(path))
 
 
 def results(project):
@@ -2454,6 +3223,30 @@ def _check_git_source_update(repo=APP_REPO, timeout=12):
     return None
 
 
+def _latest_release_via_api(repo, headers, timeout=12):
+    """(tag, asset_url) from the releases API, or (None, ''). Used when the
+    /releases/latest redirect lags behind a freshly published release."""
+    try:
+        req = urllib.request.Request(
+            f"https://api.github.com/repos/{repo}/releases/latest",
+            headers={**headers, "Accept": "application/vnd.github+json"})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            item = json.loads(resp.read(1024 * 1024).decode("utf-8", errors="replace"))
+        if not isinstance(item, dict) or item.get("draft") or item.get("prerelease"):
+            return None, ""
+        tag = str(item.get("tag_name") or "").strip()
+        if not tag:
+            return None, ""
+        version = tag.lstrip("vV")
+        preferred = _platform_release_asset(version)
+        for asset in item.get("assets") or []:
+            if isinstance(asset, dict) and asset.get("name") == preferred:
+                return tag, str(asset.get("browser_download_url") or "")
+        return tag, ""
+    except (OSError, urllib.error.URLError, ValueError):
+        return None, ""
+
+
 def check_app_update(current_version=APP_VERSION, repo=APP_REPO, timeout=12, local_sha=None, channel="stable"):
     headers = {"User-Agent": f"LUNA-Benchmark-Studio/{current_version}"}
     prerelease = str(channel or "").strip().lower() in ("prerelease", "pre-release", "beta", "preview", "all")
@@ -2510,6 +3303,16 @@ def check_app_update(current_version=APP_VERSION, repo=APP_REPO, timeout=12, loc
     local_ver = parse_semver(current_version)
     remote_key = version_key(tag)
     local_key = version_key(current_version)
+    if (not prerelease and remote_ver and local_ver and remote_key <= local_key):
+        # The /releases/latest redirect can lag a fresh publish; cross-check the API.
+        api_tag, api_asset_url = _latest_release_via_api(repo, headers, timeout)
+        if api_tag and version_key(api_tag) > local_key:
+            tag = api_tag
+            version = tag.lstrip("vV")
+            remote_ver = parse_semver(tag)
+            remote_key = version_key(tag)
+            asset_name = _platform_release_asset(version)
+            asset_url_override = api_asset_url
     if not remote_ver or not local_ver or remote_key < local_key:
         return None
     base = f"https://github.com/{repo}/releases/download/{tag}"

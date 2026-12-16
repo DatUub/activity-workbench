@@ -1038,6 +1038,32 @@ class StudioTests(unittest.TestCase):
             self.assertEqual([g["name"] for g in got], ["new-sx.zip", "old-ss.zip"])
             self.assertEqual(got[0]["size"], len(b"newer-data"))
 
+    def test_latest_release_via_api_picks_platform_asset(self):
+        class FakeResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self, n=-1):
+                return json.dumps({
+                    "tag_name": "v0.1.6", "draft": False, "prerelease": False,
+                    "assets": [
+                        {"name": "Benchmark-Studio-0.1.6-win-x64.zip",
+                         "browser_download_url": "https://example.invalid/Benchmark-Studio-0.1.6-win-x64.zip"},
+                        {"name": "SHA256SUMS.txt", "browser_download_url": "https://example.invalid/SHA256SUMS.txt"},
+                    ],
+                }).encode()
+
+        with mock.patch.object(core.urllib.request, "urlopen", return_value=FakeResp()):
+            tag, url = core._latest_release_via_api("ScikuVRC/luna-benchmark-studio", {})
+        self.assertEqual(tag, "v0.1.6")
+        self.assertTrue(url.endswith("Benchmark-Studio-0.1.6-win-x64.zip"))
+        with mock.patch.object(core.urllib.request, "urlopen",
+                               side_effect=core.urllib.error.URLError("offline")):
+            self.assertEqual(core._latest_release_via_api("ScikuVRC/luna-benchmark-studio", {}), (None, ""))
+
     def test_start_activity_elevated_preserves_working_directory(self):
         with tempfile.TemporaryDirectory(prefix="Benchmark Studio ") as tmp:
             root = Path(tmp)
@@ -1194,6 +1220,202 @@ class StudioTests(unittest.TestCase):
             with mock.patch.object(core, "DATA", data):
                 with self.assertRaises(RuntimeError):
                     core._extract_update_zip(no_internal)
+
+
+    def _temp_project(self, tmp):
+        root = Path(tmp) / "kit"
+        (root / "builds").mkdir(parents=True)
+        (root / "builds" / "catalog.txt").write_text("# name|display|source|version|gpu|launcher\n", encoding="utf-8")
+        (root / "queue.txt").write_text("# queue\n", encoding="utf-8")
+        return {"name": "test kit", "root": str(root), "mode": "activity", "build_dir": str(Path(tmp) / "builds"),
+                "game": "", "presentmon": "", "source": "", "ref": "", "code": "", "only": "",
+                "test_kit": "standard", "run_queue": [], "local_builds": [], "imports": []}
+
+    def test_batch_source_entries_and_catalog_sources(self):
+        entries = core.parse_source_entries(
+            "https://github.com/Owner/One, https://github.com/Owner/Two@v1.2.3\n"
+            "https://github.com/Owner/Three/tree/main; # ignored\nnot-a-url")
+        self.assertEqual(entries[0], ("https://github.com/Owner/One", ""))
+        self.assertEqual(entries[1], ("https://github.com/Owner/Two", "v1.2.3"))
+        self.assertEqual(len(entries), 4)
+        with tempfile.TemporaryDirectory() as tmp:
+            project = self._temp_project(tmp)
+            slugs = core.add_catalog_sources(project, "https://github.com/acme/larp-rtx, https://github.com/acme/funk-larp@v2")
+            self.assertEqual(len(slugs), 2)
+            rows = core.catalog(Path(project["root"]))
+            self.assertEqual({row[0] for row in rows}, set(slugs))
+            self.assertEqual([(r[2], r[3]) for r in rows], [("https://github.com/acme/larp-rtx", ""),
+                                                             ("https://github.com/acme/funk-larp", "v2")])
+            self.assertEqual(slugs, ["larp-rtx", "funk-larp"])
+
+    def test_run_queue_reorder_pause_remove_and_test_kit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            project = self._temp_project(tmp)
+            core.set_project_test_kit(project, "FairBench Kit")
+            self.assertEqual(core.project_test_kit(project), "fairbench")
+            a = core.queue_add_item(project, "a", name="A", revision="v1", profile="sx", test_kit="fairbench")
+            b = core.queue_add_item(project, "b", name="B", revision="v2", profile="series-s", test_kit="standard")
+            self.assertEqual(a["profile"], "series-x")
+            self.assertEqual([i["id"] for i in project["run_queue"]], [a["id"], b["id"]])
+            core.queue_move_item(project, b["id"], -1)
+            self.assertEqual([i["slug"] for i in project["run_queue"]], ["b", "a"])
+            core.queue_set_paused(project, a["id"], True)
+            self.assertEqual([i["slug"] for i in core.runnable_queue_items(project)], ["b"])
+            core.queue_update_item(project, b["id"], profile="series-x", test_kit="fairbench")
+            self.assertEqual(project["run_queue"][0]["profile"], "series-x")
+            self.assertEqual(project["run_queue"][0]["test_kit"], "fairbench")
+            core.queue_remove_item(project, a["id"])
+            self.assertEqual(len(project["run_queue"]), 1)
+
+    def test_import_kit_extracts_visible_folder_beside_game_exe(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            game = root / "game" / "game.exe"
+            game.parent.mkdir()
+            game.write_bytes(b"game")
+            source = root / "my-kit.zip"
+            with zipfile.ZipFile(source, "w") as archive:
+                archive.writestr("kit/benchkit.json", json.dumps(core.starter_manifest()))
+                archive.writestr("kit/saves/readme.txt", "save")
+            project = core.import_kit(source, "My Kit", game_exe=str(game))
+            kit_root = Path(project["root"])
+            self.assertEqual(kit_root.parent, game.parent.resolve())
+            self.assertTrue(kit_root.name.startswith("LunaKit-"))
+            self.assertTrue(project["visible"])
+            self.assertTrue((kit_root / "benchkit.json").is_file())
+            self.assertTrue((kit_root / "saves" / "readme.txt").is_file())
+
+    def test_register_local_build_relocates_by_sha(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            project = self._temp_project(tmp)
+            first = Path(tmp) / "download" / "larp-rtx.exe"
+            first.parent.mkdir()
+            first.write_bytes(b"compiled-larp-build")
+            slug = core.register_local_build(project, first)
+            entry = core.find_local_build(project, slug)
+            self.assertEqual(entry["family"], "larp")
+            self.assertEqual(entry["exe"], str(first.resolve()))
+            moved = Path(tmp) / "organized" / "renamed.exe"
+            moved.parent.mkdir()
+            first.rename(moved)
+            same_slug = core.register_local_build(project, moved)
+            self.assertEqual(same_slug, slug)
+            self.assertEqual(len(core.local_builds(project)), 1)
+            self.assertEqual(Path(core.find_local_build(project, slug)["exe"]), moved.resolve())
+            self.assertIn(str(first.resolve()), core.find_local_build(project, slug)["previousPaths"])
+            self.assertEqual(core.resolve_build(project, slug)["exe"], moved.resolve())
+
+    def test_larp_family_and_prefix_detection(self):
+        self.assertEqual(core.detect_build_family("F:/games/larp-rtx.exe"), "larp")
+        self.assertEqual(core.detect_build_family("funk-larp.exe", name="Funk Larp"), "larp")
+        self.assertEqual(core.detect_env_prefix("Larp.exe"), "LARP")
+        self.assertEqual(core.detect_env_prefix("LarpRTX.exe"), "LARP")
+        self.assertEqual(core.detect_env_prefix("funk-larp.exe"), "FUNK_LARP")
+        self.assertEqual(core.detect_env_prefix("x.exe", info={"envPrefix": "clancy"}), "CLANCY")
+        self.assertEqual(core.detect_env_prefix("victory-rtx.exe"), "VICTORY")
+
+    def test_recent_failed_runs_and_gate_receipt_parse(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            failed = root / "failed_runs" / "fairbench_x_1_series-s_2026"
+            failed.mkdir(parents=True)
+            core.write_json(failed / "CANCELLED.json", {"overallStatus": "CANCELLED", "failureKind": "CRASHED",
+                                                       "stopReason": "Process exited unexpectedly"})
+            rows = core.fairbench_failed_runs(root)
+            self.assertEqual(rows[0]["name"], failed.name)
+            self.assertEqual(rows[0]["failureKind"], "CRASHED")
+            archive_path = root / "result.zip"
+            with zipfile.ZipFile(archive_path, "w") as archive:
+                archive.writestr("gate_receipt.json", json.dumps({
+                    "overall": "PASS", "runStatus": "COMPLETED",
+                    "gates": {key: {"status": "PASS"} for key in core.FAIRBENCH_GATE_KEYS}}))
+                archive.writestr("fair.json", json.dumps({"consoleValuesHeld": True}))
+                archive.writestr("openworld.json", json.dumps({"avg_fps": 60, "frame_times": {"avg_fps": 60, "p99_ms": 16}}))
+            gates = core.read_fairbench_gates(archive_path)
+            self.assertEqual(gates["gate_overall"], "PASS")
+            self.assertEqual(gates["gates"]["G4"], "PASS")
+            self.assertTrue(gates["console_values_held"])
+            records = core.zip_results(archive_path)
+            self.assertTrue(records)
+            self.assertEqual(records[0]["gates"]["Item5"], "PASS")
+            self.assertTrue(records[0]["console_values_held"])
+
+    def test_fairbench_output_parse_and_cancel_collection(self):
+        text = "\x1b[32mFAIRBENCH_ZIP=D:\\out\\fairbench_x.zip\x1b[0m\n"
+        self.assertEqual(core.parse_fairbench_output(text)["zip"], "D:\\out\\fairbench_x.zip")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            log = root / "run.log"
+            failed = root / "failed_runs" / "run1"
+            failed.mkdir(parents=True)
+            log.write_text(f"FAIRBENCH_CANCELLED={failed}\n", encoding="utf-8")
+            result = core.collect_fairbench_result({"log": log, "root": root, "started": 0}, 0)
+            self.assertEqual(result["status"], "CANCELLED")
+            self.assertEqual(result["failed_run_dir"], str(failed))
+            project = self._temp_project(tmp)
+            self.assertEqual(core.pull_fairbench_result(project, result), "")
+            self.assertEqual(project["imports"], [])
+            log.write_text("FAIRBENCH_CANCELLED=x\n", encoding="utf-8")
+            result = core.collect_fairbench_result({"log": log, "root": root, "started": 0}, 2)
+            self.assertEqual(result["status"], "CANCELLED")
+
+    def test_repair_activity_input_hold_patches_zero_ms_alt_tap(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            script = root / "scripts" / "bench.ps1"
+            script.parent.mkdir()
+            script.write_text(
+                "[BenchWin]::keybd_event(0x12, 0, 0, [UIntPtr]::Zero); "
+                "[BenchWin]::keybd_event(0x12, 0, 2, [UIntPtr]::Zero)\n", encoding="utf-8")
+            core.repair_activity_input_hold(root)
+            patched = script.read_text(encoding="utf-8-sig")
+            self.assertIn("Start-Sleep -Milliseconds 60", patched)
+            self.assertNotIn("[UIntPtr]::Zero); [BenchWin]::keybd_event", patched)
+
+    def test_import_fairbench_kit_visible_and_selectable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            game = root / "game" / "game.exe"
+            game.parent.mkdir()
+            game.write_bytes(b"g")
+            source = root / "fairbench.zip"
+            with zipfile.ZipFile(source, "w") as archive:
+                archive.writestr("fairbench-kit/run_fairbench.ps1", "# runner\n")
+                archive.writestr("fairbench-kit/config/series_s.json", "{}")
+                archive.writestr("fairbench-kit/config/series_x.json", "{}")
+            project = core.import_kit(source, "FairBench Kit", game_exe=str(game))
+            self.assertEqual(project["kit_mode"], "fairbench")
+            self.assertEqual(project["test_kit"], "fairbench")
+            self.assertEqual(Path(project["fairbench_root"]), Path(project["root"]))
+            self.assertEqual(Path(project["root"]).parent, game.parent.resolve())
+            self.assertTrue((Path(project["root"]) / "benchkit.json").is_file())
+            self.assertEqual(core.fairbench_project_root(project), Path(project["root"]).resolve())
+
+    def test_fairbench_params_passes_larp_prefix_and_profile(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            kit_root = root / "fairbench-kit"
+            kit_root.mkdir()
+            (kit_root / core.FAIRBENCH_RUNNER).write_text("# runner\n", encoding="utf-8")
+            game = root / "game.exe"
+            game.write_bytes(b"game")
+            build = root / "larp-rtx.exe"
+            build.write_bytes(b"larp")
+            project = self._temp_project(tmp)
+            project["game"] = str(game)
+            project["fairbench_pass_seconds"] = 12
+            slug = core.register_local_build(project, build)
+            item = core.queue_add_item(project, slug, name="Larp RTX", revision="abc123",
+                                       profile="series-x", test_kit="fairbench")
+            with mock.patch.dict(core.os.environ, {"LUNA_FAIRBENCH_KIT": str(kit_root)}):
+                self.assertEqual(core.fairbench_kit_root(), kit_root.resolve())
+                plan = core.build_fairbench_params(project, item)
+            self.assertEqual(plan["profile"], "series-x")
+            self.assertEqual(plan["params"]["Prefix"], "LARP")
+            self.assertEqual(plan["params"]["ExePath"], str(build.resolve()))
+            self.assertEqual(plan["params"]["Profile"], "series-x")
+            self.assertEqual(plan["params"]["PassDurationSec"], 12)
+            self.assertEqual(plan["family"], "larp")
 
 
 if __name__ == "__main__":
