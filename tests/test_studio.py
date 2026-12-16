@@ -18,6 +18,7 @@ sys.path.insert(0, str(ROOT))
 
 import bench_core as core
 from bench_art import Image as ArtImage, fade_opacity, grade_lunar_orbit
+from bench_nebula import nebula_backdrop, nebula_glass, nebula_sky, nebula_slice
 from benchdesk import DEFAULT_THEME, THEMES, Studio, theme_name
 
 
@@ -59,7 +60,7 @@ class StudioTests(unittest.TestCase):
                 self.assertEqual(graded.mode, "RGBA")
 
     def test_theme_registry_keeps_the_legacy_palette_and_layout(self):
-        self.assertEqual(list(THEMES), ["Lunar Dark", "Vice City Nights"])
+        self.assertEqual(list(THEMES), ["Lunar Dark", "Vice City Nights", "Lunar Studio"])
         legacy = THEMES[DEFAULT_THEME]
         self.assertEqual(vars(legacy.palette), {
             "bg": "#101820", "side": "#141e28", "panel": "#1a2632", "line": "#334455",
@@ -83,7 +84,7 @@ class StudioTests(unittest.TestCase):
             self.assertEqual(theme_name(value), value)
 
     def test_theme_palette_and_layout_tokens_are_complete(self):
-        legacy, vice = THEMES.values()
+        legacy, vice, nebula = THEMES.values()
         for name, theme in THEMES.items():
             with self.subTest(theme=name):
                 for value in vars(theme.palette).values():
@@ -102,6 +103,40 @@ class StudioTests(unittest.TestCase):
         self.assertEqual((vice.palette.bg, vice.palette.panel, vice.palette.accent),
                          ("#150A2E", "#221142", "#35E0FF"))
         self.assertEqual((vice.palette.action_solid, vice.palette.action_pressed), ("#FF3E9A", "#FF8A3D"))
+        self.assertEqual(nebula.layout, vice.layout)
+
+    def test_nebula_scene_and_glass_slices(self):
+        if ArtImage is None:
+            self.skipTest("Pillow unavailable")
+        p = THEMES["Lunar Studio"].palette
+        source = ArtImage.new("RGB", (64, 24), "white")
+        sky = nebula_sky(source, (40, 30), p.bg)
+        scene = nebula_backdrop(sky, (80, 60), (8, 2, 78, 24), p.bg, fade_opacity)
+        self.assertEqual((scene.size, scene.mode), ((40, 30), "RGB"))
+        tinted = nebula_glass(scene, p.panel)
+        raw = nebula_slice(scene, (8, 10, 38, 24), p.bg)
+        glass = nebula_slice(tinted, (8, 10, 38, 24), p.panel)
+        self.assertEqual((glass.size, glass.mode), ((30, 14), "RGB"))
+        self.assertLess(sum(glass.getpixel((20, 10))), sum(raw.getpixel((20, 10))))
+        outside = nebula_slice(tinted, (80, 60, 81, 61), p.panel)
+        self.assertEqual(outside.getpixel((0, 0)), (20, 16, 46))
+
+    def test_nebula_text_contrast(self):
+        def luminance(color):
+            srgb = [int(color[i:i + 2], 16) / 255 for i in (1, 3, 5)]
+            linear = [c / 12.92 if c <= .04045 else ((c + .055) / 1.055) ** 2.4 for c in srgb]
+            return sum(c * weight for c, weight in zip(linear, (.2126, .7152, .0722)))
+
+        p = THEMES["Lunar Studio"].palette
+        # 24% of the brightest possible source pixel over the panel tint.
+        glass_max = "#4C495F"
+        for foreground, background in (
+            (p.text, p.field), (p.text, p.select), (p.text, glass_max), (p.muted, glass_max),
+            (p.accent, glass_max), (p.action_text, p.action_solid), (p.action_text, p.action_pressed),
+        ):
+            with self.subTest(foreground=foreground, background=background):
+                dark, light = sorted((luminance(foreground), luminance(background)))
+                self.assertGreaterEqual((light + .05) / (dark + .05), 4.5)
 
     def test_theme_view_capture_carries_editor_history(self):
         class FakeWidget:
@@ -138,6 +173,20 @@ class StudioTests(unittest.TestCase):
         self.assertEqual(editor_view[1], "edited")
         self.assertEqual(editor_view[5], [("old", "1.0"), ("edited", "1.0")])
         self.assertEqual(editor_view[6], 1)
+
+    def test_theme_view_capture_preserves_build_filter_variable(self):
+        studio = object.__new__(Studio)
+        studio.tk = None
+        studio.page = "Builds"
+        studio.state = {"active": 0, "projects": [{"mode": "activity"}]}
+        studio.build_filter = mock.Mock(spec=["get"])
+        studio.build_filter.get.return_value = "mini"
+        studio.build_canvas = mock.Mock()
+        studio.build_canvas.yview.return_value = (.25, .75)
+        studio.build_status = mock.Mock()
+        studio.build_status.cget.return_value = "Build status"
+        self.assertEqual(studio._theme_view_capture(), (None, (.25, "Build status"), None))
+        self.assertEqual(studio.find_build, "mini")
 
     def test_theme_view_capture_tolerates_missing_widgets(self):
         studio = object.__new__(Studio)

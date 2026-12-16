@@ -21,7 +21,8 @@ from tkinter import filedialog, messagebox, simpledialog, ttk
 from typing import NamedTuple
 
 import bench_core as core
-from bench_art import AssetSheet, gradient_logo, sunset_foreground, sway_palms
+from bench_art import AssetSheet, VICE_LOGO_STOPS, gradient_logo, sunset_foreground, sway_palms
+from bench_nebula import nebula_beacon
 
 @dataclass(frozen=True)
 class Palette:
@@ -67,6 +68,8 @@ class Theme:
 
 
 DEFAULT_THEME = "Lunar Dark"
+LUNAR_THEME = "Lunar Studio"
+NEBULA_LOGO_STOPS = ((0, "#8B7CF6"), (.52, "#2DD4BF"), (1, "#C9D6E8"))
 THEMES = {
     DEFAULT_THEME: Theme(
         Palette(
@@ -89,6 +92,18 @@ THEMES = {
             action_text="#150A2E", action_hover="#9AEEFF", action_solid="#FF3E9A",
             action_pressed="#FF8A3D", disabled="#A391BE",
             success="#8CE6C2", warning="#FFD166",
+        ),
+        Layout(272, 22, 176, 188, 2, (22, 16), 39, 5, "stacked"),
+    ),
+    LUNAR_THEME: Theme(
+        Palette(
+            bg="#070512", side="#100C24", panel="#14102E", line="#65588A",
+            text="#EDEAFF", muted="#C9D6E8", accent="#7DD3FC", field="#0D0A20",
+            alt="#191531", select="#382D67", button="#252049", danger="#FFB2CA",
+            chart=("#7DD3FC", "#A99AFF", "#2DD4BF", "#FFC88D", "#F5A9DD"),
+            action_text="#070512", action_hover="#B6A9FF", action_solid="#8B7CF6",
+            action_pressed="#A99AFF", disabled="#9187AB",
+            success="#2DD4BF", warning="#FFD28F",
         ),
         Layout(272, 22, 176, 188, 2, (22, 16), 39, 5, "stacked"),
     ),
@@ -149,6 +164,177 @@ def build_diagnostic(error, job_log, candidates):
         if fallback == job_log:
             fallback = path
     return BuildFailure(str(error)[:480], fallback)
+
+
+class NebulaSurfaces:
+    """Coordinate static backdrop slices with the settled Tk layout."""
+
+    def __init__(self, studio):
+        self.studio = studio
+        self.timer = None
+        self.cards = ()
+        self.sidebar_size = None
+        self._drawn_page = None
+
+    def cancel(self):
+        if self.timer is not None:
+            self.studio.after_cancel(self.timer)
+            self.timer = None
+
+    def schedule(self):
+        if self.studio.nebula:
+            self.cancel()
+            self.timer = self.studio.after(55, self.draw)
+
+    def watch(self, widget, *, moves=False):
+        geometry = None
+
+        def configured(event):
+            nonlocal geometry
+            size = event.width, event.height
+            if moves:
+                size += event.x, event.y
+            if size != geometry:
+                geometry = size
+                self.schedule()
+
+        widget.bind("<Configure>", configured, add="+")
+
+    @staticmethod
+    def box(widget, origin, offset=(0, 0)):
+        x = widget.winfo_rootx() - origin.winfo_rootx() + offset[0]
+        y = widget.winfo_rooty() - origin.winfo_rooty() + offset[1]
+        return x, y, x + widget.winfo_width(), y + widget.winfo_height()
+
+    def draw(self):
+        self.timer = None
+        app = self.studio
+        if not app.nebula or not app.winfo_viewable():
+            return
+        width, height = app.winfo_width(), app.winfo_height()
+        sidebar_size = width, app.sidebar.winfo_height()
+        canvas, hero = app.home_canvas, app.hero
+        if canvas is None and sidebar_size == self.sidebar_size and self._drawn_page == app.page:
+            return
+        p = app.palette
+        body = app.body
+        if canvas is not None:
+            offset = self.box(canvas, app)[:2]
+            hero_box = self.box(hero, body, offset)
+            scene_bottom = offset[1] + body.winfo_height()
+        else:
+            left = app.sidebar.winfo_width() + 25
+            hero_box = left, 20, max(left + 1, width - 25), 20 + app.theme.layout.hero_height
+            scene_bottom = height
+        size = ((width + 15) // 16 * 16, (max(1120, height, scene_bottom) + 15) // 16 * 16)
+        if not app.art.prepare_nebula(size, hero_box, p.bg, p.panel):
+            if hero is not None:
+                self.hero_picture(hero, None)
+            return
+
+        self.paint_panel(app.sidebar, app, (0, 0), p.side)
+        self.sidebar_size = sidebar_size
+        self._drawn_page = app.page
+        if canvas is None:
+            # Builds/Results/Settings: backdrop behind the body plus glass slices
+            # on every top-level card/toolbar surface, so transparency reads on
+            # every scene, not just Home.
+            self.paint_image(body, self.box(body, app, (0, 0)))
+            for frame, base in self._surface_frames(body):
+                self.paint_panel(frame, app, (0, 0), base)
+            for frame, base in self._surface_frames(app.main, skip=body):
+                self.paint_panel(frame, app, (0, 0), base)
+            return
+        self.paint_image(body, self.box(body, body, offset))
+        for card in self.cards:
+            self.paint_panel(card, body, offset, p.panel)
+        canvas.delete("nebula_floor")
+        bottom = body.winfo_height()
+        if bottom < canvas.winfo_height():
+            x, y = offset
+            canvas.nebula_floor = app.art.nebula_photo(
+                (x, y + bottom, x + canvas.winfo_width(), y + canvas.winfo_height()))
+            canvas.create_image(0, bottom, image=canvas.nebula_floor, anchor="nw", tags="nebula_floor")
+        else:
+            canvas.nebula_floor = None
+        self.hero_picture(hero, hero_box)
+
+    def _surface_frames(self, root, skip=None):
+        found = []
+
+        def visit(widget):
+            for child in widget.winfo_children():
+                if child is skip or not child.winfo_manager():
+                    continue
+                if isinstance(child, tk.Frame) and child.cget("bg") in (self.studio.palette.panel, self.studio.palette.bg):
+                    found.append((child, child.cget("bg")))
+                elif isinstance(child, tk.Frame):
+                    visit(child)
+
+        visit(root)
+        return found
+
+    def paint_panel(self, panel, origin, offset, base):
+        box = self.box(panel, origin, offset)
+        self.paint_image(panel, box, glass=True)
+        plate = getattr(panel, "nebula_plate", None)
+        for child in panel.winfo_children():
+            if child is plate or not child.winfo_manager():
+                continue
+            if isinstance(child, tk.Frame) and child.cget("bg") == base:
+                # Navigation rows already carry solid, independently styled controls.
+                if panel is not self.studio.sidebar:
+                    self.paint_panel(child, origin, offset, base)
+            elif isinstance(child, (tk.Label, ttk.Checkbutton)):
+                self.sample_widget(child, origin, offset)
+            elif child is getattr(self.studio, "nebula_logo", None):
+                child.nebula_picture = self.studio.art.nebula_photo(self.box(child, origin, offset), glass=True)
+                child.itemconfigure("plate", image=child.nebula_picture)
+
+    def sample_widget(self, widget, origin, offset):
+        left, top, right, bottom = self.box(widget, origin, offset)
+        color = self.studio.art.nebula_color((left + right) // 2, (top + bottom) // 2)
+        if isinstance(widget, ttk.Checkbutton):
+            self.studio.style.configure("Nebula.TCheckbutton", background=color)
+            widget.configure(style="Nebula.TCheckbutton")
+        else:
+            widget.configure(bg=color)
+
+    def paint_image(self, widget, box, *, glass=False):
+        inset = int(widget.cget("highlightthickness"))
+        left, top, right, bottom = box
+        inner = left + inset, top + inset, right - inset, bottom - inset
+        if inner[2] <= inner[0] or inner[3] <= inner[1]:
+            return
+        plate = getattr(widget, "nebula_plate", None)
+        if plate is None or not plate.winfo_exists():
+            plate = widget.nebula_plate = tk.Label(widget, bd=0, highlightthickness=0)
+            plate.lower()
+        plate.picture = self.studio.art.nebula_photo(inner, glass=glass)
+        plate.configure(image=plate.picture)
+        plate.place(x=inset, y=inset, width=inner[2] - inner[0], height=inner[3] - inner[1], bordermode="ignore")
+
+    def hero_picture(self, hero, box):
+        app = self.studio
+        hero.delete("art", "beacon", "station_label")
+        hero.beacon_lit = False
+        if box is None:
+            size = (max(16, round(hero.winfo_width() * .82 / 16) * 16), max(1, hero.winfo_height() - 2))
+            hero.picture = app.art.photo("hero", size, background=app.palette.field)
+            item = hero.create_image(hero.winfo_width() - 1, hero.winfo_height() / 2,
+                                     anchor="e", image=hero.picture, tags="art")
+        else:
+            left, top, right, bottom = box
+            hero.picture = app.art.nebula_photo((left + 1, top + 1, right - 1, bottom - 1))
+            item = hero.create_image(1, 1, anchor="nw", image=hero.picture, tags="art")
+            x, y, scale = nebula_beacon(box)
+            x, y = x - left, y - top
+            radius = 6 * scale
+            hero.create_oval(x - radius, y - radius, x + radius, y + radius, outline=app.palette.accent,
+                             state="hidden", tags="beacon")
+            hero.create_text(x - 70 * scale, y + 16 * scale, text="ORB-01", anchor="e", fill=app.palette.text,
+                             font=app.font(7, "bold"), tags="station_label")
+        hero.tag_lower(item)
 
 
 class Studio(tk.Tk):
@@ -218,17 +404,20 @@ class Studio(tk.Tk):
         self.hero = None
         self.nav_started = None
         self.motion_timer = None
+        self.nebula_surfaces = NebulaSurfaces(self)
         self.protocol("WM_DELETE_WINDOW", self.close)
         self.status = tk.StringVar(value="Ready")
         self.sidebar = tk.Frame(self, pady=20, highlightthickness=1)
         self.sidebar.pack(side="left", fill="y")
         self.sidebar.pack_propagate(False)
+        self.nebula_surfaces.watch(self.sidebar)
         self.build_sidebar()
         self.right = tk.Frame(self, bg=self.palette.bg)
         self.right.pack(side="left", fill="both", expand=True)
         self.update_banner = tk.Frame(self.right, bg=self.palette.bg)
         self.main = tk.Frame(self.right, bg=self.palette.bg, padx=25, pady=20)
         self.main.pack(side="top", fill="both", expand=True)
+        self.nebula_surfaces.watch(self.main, moves=True)
         self.show("Workspace")
         self.bind("<MouseWheel>", self.scroll_page, add="+")
         self.bind("<Button-4>", self.scroll_page, add="+")
@@ -249,13 +438,15 @@ class Studio(tk.Tk):
     def palette(self):
         return self.theme.palette
 
-    # NOTE: palette and layout are deliberately coupled in `roomy`: Vice City
-    # Nights is currently the only stacked/roomy theme, so this also selects
-    # its hero art, logo and solid action buttons. A theme mixing layouts
-    # would need separate flags here.
+    # The stacked layout shares sizing, typography and solid action button metrics.
+    # Nebula selects its own artwork independently of these layout metrics.
     @property
     def roomy(self):
         return self.theme.layout.home_layout == "stacked"
+
+    @property
+    def nebula(self):
+        return self.theme is THEMES[LUNAR_THEME]
 
     def font(self, size, weight="normal", family="Segoe UI"):
         if core.PLATFORM == "linux":
@@ -298,6 +489,7 @@ class Studio(tk.Tk):
 
     def build_sidebar(self):
         layout = self.theme.layout
+        self.nebula_surfaces.sidebar_size = None
         for child in self.sidebar.winfo_children():
             child.destroy()
         self.sidebar.configure(bg=self.palette.side, width=layout.sidebar_width, padx=layout.sidebar_padding,
@@ -307,7 +499,15 @@ class Studio(tk.Tk):
         except Exception:
             self.logo_image = tk.PhotoImage(width=1, height=1)
             self.logo_image.transparency_set(0, 0)
-        tk.Label(self.sidebar, image=self.logo_image, bg=self.palette.side, bd=0).pack(pady=(1, 14))
+        self.nebula_logo = None
+        if self.nebula:
+            logo = self.nebula_logo = tk.Canvas(self.sidebar, width=layout.logo_size, height=layout.logo_size,
+                                                bg=self.palette.side, highlightthickness=0)
+            logo.create_image(0, 0, anchor="nw", tags="plate")
+            logo.create_image(layout.logo_size / 2, layout.logo_size / 2, image=self.logo_image)
+        else:
+            logo = tk.Label(self.sidebar, image=self.logo_image, bg=self.palette.side, bd=0)
+        logo.pack(pady=(1, 14))
         self.separator(self.sidebar).pack(fill="x", pady=(0, 15))
         self.nav = {}
         self.nav_art = {}
@@ -417,6 +617,8 @@ class Studio(tk.Tk):
     def window_visibility(self, event):
         if event.widget == self:
             self.sync_motion()
+            if self.nebula and self.winfo_viewable():
+                self.nebula_surfaces.schedule()
 
     def sync_motion(self):
         allowed = self.moving_allowed()
@@ -461,6 +663,12 @@ class Studio(tk.Tk):
 
     def paint_hero(self, elapsed, moving=True):
         hero = self.hero
+        if self.nebula:
+            lit = moving and elapsed % 2.4 < .35
+            if lit != hero.beacon_lit:
+                hero.itemconfigure("beacon", state="normal" if lit else "hidden")
+                hero.beacon_lit = lit
+            return
         if not hero.find_withtag("art") or (not moving and not hero.motion_active):
             return
         hero.motion_active = moving
@@ -482,9 +690,10 @@ class Studio(tk.Tk):
         asset = core.APP / "assets" / "luna-logo.png"
         if self.roomy:
             try:
-                key = ("vice", self.theme.layout.logo_size)
+                stops = NEBULA_LOGO_STOPS if self.nebula else VICE_LOGO_STOPS
+                key = (stops, self.theme.layout.logo_size)
                 if key not in self._logo_cache:
-                    self._logo_cache[key] = gradient_logo(asset, self.theme.layout.logo_size)
+                    self._logo_cache[key] = gradient_logo(asset, self.theme.layout.logo_size, stops)
                 return self._logo_cache[key]
             except Exception:
                 pass  # fall through to the monochrome rendering below
@@ -534,7 +743,8 @@ class Studio(tk.Tk):
                              activeforeground=self.palette.action_text,
                              activebackground=self.palette.action_pressed,
                              disabledforeground=self.palette.disabled, relief="flat", bd=0,
-                             highlightthickness=2, highlightbackground=self.palette.accent,
+                             highlightthickness=2, highlightbackground=(
+                                 self.palette.action_solid if self.nebula else self.palette.accent),
                              highlightcolor=self.palette.accent, takefocus=True,
                              font=self.font(14 if action_style == "Run" else 10, "bold"),
                              padx=14, pady=13 if action_style == "Run" else 7 + self.theme.layout.font_delta)
@@ -578,8 +788,9 @@ class Studio(tk.Tk):
                                list(history.get("states") or []), history.get("pos", 0))
             elif self.page == "Builds" and self.activity:
                 canvas = getattr(self, "build_canvas", None)
-                if alive(canvas) and alive(getattr(self, "build_filter", None)) and alive(getattr(self, "build_status", None)):
-                    self.find_build = self.build_filter.get()
+                query = getattr(self, "build_filter", None)
+                if query is not None and alive(canvas) and alive(getattr(self, "build_status", None)):
+                    self.find_build = query.get()
                     build_view = canvas.yview()[0], self.build_status.cget("text")
             elif self.page == "Results":
                 rows = getattr(self, "result_rows", None)
@@ -637,11 +848,10 @@ class Studio(tk.Tk):
             raise
 
         def rebuild(theme):
+            self.nebula_surfaces.cancel()
             self.theme = theme
             self.configure_theme()
-            cache = getattr(getattr(self, "art", None), "_photo_cache", None)
-            if isinstance(cache, dict):
-                cache.clear()
+            self.art.clear_cache()
             self.build_sidebar()
             for widget in (self.right, self.main, self.update_banner):
                 widget.configure(bg=self.palette.bg)
@@ -703,6 +913,7 @@ class Studio(tk.Tk):
         self.destroy()
 
     def destroy(self):
+        self.nebula_surfaces.cancel()
         for name in ("motion_timer", "poll_timer", "hardware_timer", "app_update_timer"):
             timer = getattr(self, name, None)
             if timer is not None:
@@ -715,11 +926,15 @@ class Studio(tk.Tk):
             self.save()
         self.fields.clear()
         self.field_values.clear()
+        self.nebula_surfaces.cancel()
+        self.nebula_surfaces.cards = ()
         self.hero = None
         for child in self.main.winfo_children():
             child.destroy()
         animate_nav = not self.roomy and page != self.page and self.moving_allowed()
         self.page = page
+        nebula_home = self.nebula and page == "Workspace"
+        self.main.configure(padx=0 if nebula_home else 25, pady=0 if nebula_home else 20)
         self.nav_started = time.monotonic() if animate_nav else None
         for name, (button, indicator) in self.nav.items():
             selected = page == name
@@ -727,6 +942,8 @@ class Studio(tk.Tk):
                 nav_bg = self.palette.select if selected else self.palette.side
                 button.configure(bg=nav_bg, fg=self.palette.text, highlightbackground=nav_bg,
                                  activebackground=nav_bg, activeforeground=self.palette.text)
+                if self.nebula:
+                    indicator.configure(bg=self.palette.action_solid if selected else nav_bg)
                 continue
             color = self.palette.select if selected and not animate_nav else self.palette.side
             button.configure(bg=color, fg=self.palette.accent if page == name else self.palette.text, highlightbackground=color)
@@ -744,9 +961,18 @@ class Studio(tk.Tk):
         if page == "Workspace" and self.roomy:
             self.home_canvas, self.body = self.scroll_area(self.body, self.palette.bg, hide_when_full=True)
             self.home_canvas.configure(yscrollincrement=24)
-        self.safely({"Workspace": self.workspace, "Builds": lambda: self.builds(scan=not restyle),
-                     "Settings": lambda: self.settings(editor_view), "Results": self.result_page}[page])
+            if nebula_home:
+                self.body.configure(padx=25, pady=20)
+                self.nebula_surfaces.watch(self.home_canvas)
+                self.nebula_surfaces.watch(self.body)
+        render_page = {"Workspace": self.workspace, "Builds": lambda: self.builds(scan=not restyle),
+                       "Settings": lambda: self.settings(editor_view), "Results": self.result_page}[page]
+        if restyle:
+            render_page()
+        else:
+            self.safely(render_page)
         self.sync_motion()
+        self.nebula_surfaces.schedule()
 
     def card(self, parent, title=None):
         padx, pady = self.theme.layout.card_padding
@@ -962,10 +1188,19 @@ class Studio(tk.Tk):
         hero = tk.Canvas(self.body, height=self.theme.layout.hero_height, bg=self.palette.field, highlightthickness=1,
                          highlightbackground=self.palette.line)
         self.hero = hero
+        hero.beacon_lit = False
         self.hero_started = time.monotonic()
         hero.pack(fill="x", pady=(0, 13))
 
         def draw_hero(event):
+            if self.nebula:
+                hero.delete("caption")
+                title = hero.create_text(26, 58, anchor="w", text="LUNA Benchmark", fill=self.palette.text,
+                                         font=self.font(30, "bold"), tags="caption")
+                edge = hero.bbox(title)[2] + 20
+                hero.create_text(28, 103, anchor="w", text=self.project["name"], fill=self.palette.muted,
+                                 width=max(1, edge - 28), font=self.font(12), tags="caption")
+                return
             if getattr(hero, "drawn_size", None) == (event.width, event.height) and hero.find_withtag("art"):
                 return
             hero.drawn_size = (event.width, event.height)
@@ -1009,8 +1244,12 @@ class Studio(tk.Tk):
             self.sync_motion()
 
         hero.bind("<Configure>", draw_hero)
-        upper = tk.Frame(self.body, bg=self.palette.bg)
-        upper.pack(fill="x", pady=(0, 13))
+        if self.nebula:
+            # Pack the three glass cards directly against the scrollable scene.
+            upper = self.body
+        else:
+            upper = tk.Frame(self.body, bg=self.palette.bg)
+            upper.pack(fill="x", pady=(0, 13))
         specs = self.card(upper, "System specs")
         if not self.roomy:
             upper.grid_columnconfigure(0, weight=2, uniform="overview")
@@ -1025,7 +1264,10 @@ class Studio(tk.Tk):
             category.pack(side="left", anchor="n", padx=(0, 5))
             value = self.hardware.get(name, "Unavailable") if self.hardware is not None else "Detecting…"
             widget = self.label(line, value, 10, self.palette.text, True)
-            widget.pack(side="left", fill="x", expand=True)
+            if self.nebula:
+                widget.pack(side="left")
+            else:
+                widget.pack(side="left", fill="x", expand=True)
             line.bind("<Configure>", lambda event, label=widget, key=category:
                       label.configure(wraplength=max(70, event.width - key.winfo_reqwidth() - 5)))
             self.hardware_labels[name] = widget
@@ -1035,7 +1277,7 @@ class Studio(tk.Tk):
         controls = self.card(upper)
         if self.roomy:
             controls.pack(fill="x", pady=(0, 13))
-            specs.pack(fill="x")
+            specs.pack(fill="x", pady=(0, 13) if self.nebula else 0)
         else:
             controls.grid(row=0, column=1, sticky="nsew", padx=(7, 0))
         primary = self.button(controls, "▶   Run benchmark", lambda: self.run(True), True, action_style="Run")
@@ -1093,6 +1335,10 @@ class Studio(tk.Tk):
             self.button(actions, "Browse review list",
                         lambda: self.open_add_source_dialog(focus_review=True)).pack(side="left", padx=(8, 0))
             self.button(actions, "Add source to builds", self.add_source).pack(side="left", padx=(8, 0))
+        if self.nebula:
+            self.nebula_surfaces.cards = controls, specs, inputs
+            for card in self.nebula_surfaces.cards:
+                self.nebula_surfaces.watch(card)
 
     def save_notice(self):
         self.save()
