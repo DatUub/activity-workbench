@@ -363,6 +363,78 @@ class NebulaSurfaces:
         hero.tag_lower(item)
 
 
+class SidebarDropdown(tk.Menubutton):
+    """Reliable menu dropdown used in the sidebar (native menus always open)."""
+
+    def __init__(self, parent, values, value, command, **kwargs):
+        super().__init__(parent, text=str(value), anchor="w", indicatoron=True, relief="flat",
+                         bd=1, padx=9, pady=5, cursor="hand2", **kwargs)
+        self._values = [str(v) for v in values]
+        self._command = command
+        self._menu = tk.Menu(self, tearoff=0)
+        self.configure(menu=self._menu)
+        self._style_menu()
+        self._rebuild()
+
+    def _style_menu(self, **colors):
+        opts = {"bg": colors.get("bg", self.cget("bg")), "fg": colors.get("fg", self.cget("fg")),
+                "activebackground": colors.get("activebackground", self.cget("bg")),
+                "activeforeground": colors.get("activeforeground", self.cget("fg"))}
+        self._menu.configure(**opts)
+
+    def apply_colors(self, bg, fg, activebackground, activeforeground):
+        self.configure(bg=bg, fg=fg, activebackground=activebackground, activeforeground=activeforeground,
+                       highlightbackground=bg)
+        self._menu.configure(bg=activebackground, fg=fg, activebackground=activebackground,
+                             activeforeground=fg)
+
+    def _rebuild(self):
+        self._menu.delete(0, "end")
+        for value in self._values:
+            self._menu.add_command(label=value, command=lambda v=value: self._choose(v))
+
+    def _choose(self, value):
+        self.set(value)
+        if self._command:
+            self._command()
+
+    def get(self):
+        return self.cget("text")
+
+    def set(self, value):
+        self.configure(text=str(value))
+
+    def current(self, index=None):
+        if index is None:
+            try:
+                return self._values.index(self.get())
+            except ValueError:
+                return -1
+        if isinstance(index, int) and 0 <= index < len(self._values):
+            self.set(self._values[index])
+        return index
+
+    def configure(self, cnf=None, **kwargs):
+        if isinstance(cnf, dict) and "values" in cnf:
+            cnf = dict(cnf)
+            values = cnf.pop("values")
+            self._values = [str(v) for v in values]
+            self._rebuild()
+            if not cnf and not kwargs:
+                return None
+        if "values" in kwargs:
+            values = kwargs.pop("values")
+            self._values = [str(v) for v in values]
+            self._rebuild()
+        if cnf is not None and kwargs:
+            return super().configure(cnf, **kwargs)
+        if cnf is not None:
+            return super().configure(cnf)
+        return super().configure(**kwargs)
+
+    config = configure
+
+
 class Studio(tk.Tk):
     def __init__(self, test_patch=None):
         super().__init__()
@@ -578,20 +650,26 @@ class Studio(tk.Tk):
         self.separator(self.sidebar).pack(fill="x", pady=(14 if self.roomy else 18, 12))
         caption = self.palette.accent if self.roomy else self.palette.muted
         self.label(self.sidebar, "Theme", 10, caption, True).pack(anchor="w", pady=(0, 7))
-        self.theme_picker = ttk.Combobox(self.sidebar, state="readonly", width=15, values=list(THEMES))
-        self.theme_picker.set(theme_name(self.state.get("theme")))
+        self.theme_picker = SidebarDropdown(
+            self.sidebar, list(THEMES), theme_name(self.state.get("theme")),
+            lambda: self.safely(self.switch_theme))
+        self.theme_picker.apply_colors(self.palette.field, self.palette.text, self.palette.select,
+                                       self.palette.text)
         self.theme_picker.pack(fill="x")
-        self.theme_picker.bind("<<ComboboxSelected>>", lambda _: self.safely(self.switch_theme))
         self.label(self.sidebar, "Project kit", 10, caption, True).pack(anchor="w", pady=(10, 7))
-        self.project_picker = ttk.Combobox(self.sidebar, state="readonly", width=15)
+        self.project_picker = SidebarDropdown(
+            self.sidebar, [p["name"] for p in self.state["projects"]], "",
+            lambda: self.safely(self.activate_selection))
+        self.project_picker.apply_colors(self.palette.field, self.palette.text, self.palette.select,
+                                         self.palette.text)
         self.project_picker.pack(fill="x")
-        self.project_picker.bind("<<ComboboxSelected>>", self.switch_project)
         self.label(self.sidebar, "Run kit", 10, caption, True).pack(anchor="w", pady=(10, 7))
-        self.test_kit_picker = ttk.Combobox(
-            self.sidebar, state="readonly", width=15,
-            values=[label for _, label in core.TEST_KITS])
+        self.test_kit_picker = SidebarDropdown(
+            self.sidebar, [label for _, label in core.TEST_KITS], "",
+            lambda: self.safely(self.switch_test_kit))
+        self.test_kit_picker.apply_colors(self.palette.field, self.palette.text, self.palette.select,
+                                          self.palette.text)
         self.test_kit_picker.pack(fill="x")
-        self.test_kit_picker.bind("<<ComboboxSelected>>", lambda _: self.safely(self.switch_test_kit))
         self.button(self.sidebar, "+ Add bench kit", self.choose_kit).pack(fill="x", pady=(8, 0))
         options = {"font": self.font(10)} if self.roomy else {}
         tk.Label(self.sidebar, textvariable=self.status, bg=self.palette.side, fg=self.palette.muted,
@@ -974,8 +1052,9 @@ class Studio(tk.Tk):
             self.test_kit_picker.set(core.test_kit_label(core.project_test_kit(self.project)))
 
     def switch_test_kit(self):
+        choice = self.test_kit_picker.get()
         self.save()
-        core.set_project_test_kit(self.project, self.test_kit_picker.get())
+        core.set_project_test_kit(self.project, choice)
         if "test_kit" in self.fields:
             self.fields["test_kit"].set(core.test_kit_label(self.project.get("test_kit")))
         self.save()
