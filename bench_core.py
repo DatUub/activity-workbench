@@ -1,4 +1,4 @@
-"""Local project, kit and result handling for Benchmark Studio."""
+﻿"""Local project, kit and result handling for Benchmark Studio."""
 from __future__ import annotations
 
 import csv
@@ -27,7 +27,7 @@ from datetime import datetime
 from pathlib import Path, PurePosixPath
 from urllib.parse import unquote, urlsplit
 
-APP_VERSION = '0.1.9'
+APP_VERSION = '0.1.10'
 APP_REPO = "ScikuVRC/luna-benchmark-studio"
 APP = Path(__file__).resolve().parent
 BUNDLE = APP / "assets" / "activity-bench-kit.zip"
@@ -2769,7 +2769,7 @@ def _check_file_sha(key, name, category, path, expected="", recorded="", missing
     if expected:
         ok = actual == expected
         status = "verified" if ok else "mismatch"
-        detail = "Matches expected SHA-256" if ok else f"Expected {expected[:12]}…"
+        detail = "Matches expected SHA-256" if ok else f"Expected {expected[:12]}â€¦"
         return _sha_record(key, name, category, target, status, actual, expected, detail)
     if recorded:
         ok = actual == recorded
@@ -2847,7 +2847,7 @@ def _check_git_commit_sha(work, slug, row, info):
         return _sha_record(f"build_commit:{slug}", f"{row[1]} (git HEAD)", "Build commit", src_dir,
                            "unpinned", actual_commit, "", "No recorded commit SHA")
     ok = actual_commit == expected_commit
-    detail = "Matches recorded commit" if ok else f"Expected {expected_commit[:12]}…"
+    detail = "Matches recorded commit" if ok else f"Expected {expected_commit[:12]}â€¦"
     return _sha_record(f"build_commit:{slug}", f"{row[1]} (git HEAD)", "Build commit", src_dir,
                        "verified" if ok else "mismatch", actual_commit, expected_commit, detail)
 
@@ -2868,7 +2868,7 @@ def _check_build_runtime_dlls(work, slug, display, manifest):
         return []
     failures = []
     for rel, sha in pairs:
-        rec = _check_file_sha(f"build_dll:{slug}:{rel}", f"{display} · {rel}", "Build DLL",
+        rec = _check_file_sha(f"build_dll:{slug}:{rel}", f"{display} Â· {rel}", "Build DLL",
                               base_dir / rel, expected=sha)
         if rec["status"] != "verified":
             failures.append(rec)
