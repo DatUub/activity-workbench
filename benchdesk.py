@@ -24,6 +24,7 @@ from typing import NamedTuple
 import bench_core as core
 from bench_art import AssetSheet, VICE_LOGO_STOPS, gradient_logo, sunset_foreground, sway_palms
 from bench_nebula import nebula_beacon
+from bench_scroll import SmoothScrolling
 
 @dataclass(frozen=True)
 class Palette:
@@ -366,6 +367,7 @@ class NebulaSurfaces:
 class Studio(tk.Tk):
     def __init__(self, test_patch=None):
         super().__init__()
+        self.smooth_scrolling = SmoothScrolling(self)
         self.test_patch = test_patch
         self.withdraw()
         self.title(f"LUNA Benchmark Studio {core.APP_VERSION}")
@@ -454,9 +456,6 @@ class Studio(tk.Tk):
         self.main.pack(side="top", fill="both", expand=True)
         self.nebula_surfaces.watch(self.main, moves=True)
         self.show("Workspace")
-        self.bind("<MouseWheel>", self.scroll_page, add="+")
-        self.bind("<Button-4>", self.scroll_page, add="+")
-        self.bind("<Button-5>", self.scroll_page, add="+")
         self.bind("<FocusIn>", self.reveal_home_focus, add="+")
         self.bind("<Map>", self.window_visibility, add="+")
         self.bind("<Unmap>", self.window_visibility, add="+")
@@ -1012,7 +1011,6 @@ class Studio(tk.Tk):
         self.home_canvas = None
         if page == "Workspace" and self.roomy:
             self.home_canvas, self.body = self.scroll_area(self.body, self.palette.bg, hide_when_full=True)
-            self.home_canvas.configure(yscrollincrement=24)
             if nebula_home:
                 self.body.configure(padx=25, pady=20)
                 self.nebula_surfaces.watch(self.home_canvas)
@@ -1056,6 +1054,7 @@ class Studio(tk.Tk):
 
     def scroll_area(self, parent, background, *, hide_when_full=False):
         canvas = tk.Canvas(parent, bg=background, highlightthickness=0)
+        canvas.smooth_scroll = True
         scrollbar = ttk.Scrollbar(parent, orient="vertical", command=canvas.yview)
         scrollbar.pack(side="right", fill="y")
         canvas.pack(side="left", fill="both", expand=True)
@@ -1583,17 +1582,6 @@ class Studio(tk.Tk):
         self.refresh_build_transfer()
         self.sync_motion()
         thread.start()
-
-    def scroll_page(self, event):
-        if self.home_canvas is not None and str(event.widget).startswith(str(self.home_canvas)):
-            direction = {4: -1, 5: 1}.get(event.num, -int(event.delta / 120))
-            self.home_canvas.yview_scroll(direction * 3, "units")
-            return "break"
-        if self.page == "Builds" and self.activity and hasattr(self, "build_list"):
-            widget = str(event.widget)
-            if widget == str(self.build_canvas) or widget.startswith(str(self.build_list)):
-                self.build_canvas.yview_scroll(-int(event.delta / 120) * 3, "units")
-                return "break"
 
     def reveal_home_focus(self, event):
         canvas = self.home_canvas
