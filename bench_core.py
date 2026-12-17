@@ -27,7 +27,7 @@ from datetime import datetime
 from pathlib import Path, PurePosixPath
 from urllib.parse import unquote, urlsplit
 
-APP_VERSION = '0.2.1'
+APP_VERSION = '0.3.0'
 APP_REPO = "ScikuVRC/luna-benchmark-studio"
 APP = Path(__file__).resolve().parent
 BUNDLE = APP / "assets" / "activity-bench-kit.zip"
@@ -2301,11 +2301,13 @@ def read_fairbench_gates(source):
     if not source:
         return {}
     source = Path(source)
+    screen = {}
     if source.is_dir():
         gate = read_json(source / "gate_receipt.json", {}) or {}
         fair = read_json(source / "fair.json", {}) or {}
+        screen = read_json(source / "results_screen.json", {}) or {}
     elif source.is_file() and source.suffix.lower() == ".zip":
-        gate, fair = {}, {}
+        gate, fair, screen = {}, {}, {}
         try:
             with zipfile.ZipFile(source) as archive:
                 names = set(archive.namelist())
@@ -2313,6 +2315,8 @@ def read_fairbench_gates(source):
                     gate = json.loads(archive.read("gate_receipt.json").decode("utf-8-sig"))
                 if "fair.json" in names:
                     fair = json.loads(archive.read("fair.json").decode("utf-8-sig"))
+                if "results_screen.json" in names:
+                    screen = json.loads(archive.read("results_screen.json").decode("utf-8-sig"))
         except (OSError, ValueError, KeyError, zipfile.BadZipFile):
             return {}
     else:
@@ -2326,7 +2330,8 @@ def read_fairbench_gates(source):
                       for key in FAIRBENCH_GATE_KEYS},
             "console_values_held": fair.get("consoleValuesHeld") if isinstance(fair, dict) else None,
             "gate_receipt": gate if isinstance(gate, dict) else {},
-            "fair": fair if isinstance(fair, dict) else {}}
+            "fair": fair if isinstance(fair, dict) else {},
+            "results_screen": screen if isinstance(screen, dict) else {}}
 
 
 def repair_activity_pass_launcher(root):
@@ -2751,7 +2756,8 @@ def _attach_gate_extras(records, extras):
         record["gates"] = dict(extras.get("gates") or {})
         record["gate_overall"] = extras.get("gate_overall", "")
         record["console_values_held"] = extras.get("console_values_held")
-        record["fairbench"] = {"gate_receipt": extras.get("gate_receipt", {}), "fair": extras.get("fair", {})}
+        record["fairbench"] = {"gate_receipt": extras.get("gate_receipt", {}), "fair": extras.get("fair", {}),
+                               "results_screen": extras.get("results_screen", {})}
     return records
 
 

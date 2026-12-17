@@ -98,3 +98,9 @@ The app uses the supplied `assets/luna-asset-sheet.png` for the Home banner, Win
 The built-in ImageGen tool generated `assets/lunar-orbit.png` from this prompt.
 
 > Use case: photorealistic-natural. Create a 3:1 landscape background banner for a desktop PC benchmark dashboard. Cinematic realistic lunar orbit seen from space. A large, cratered waxing crescent moon on the far right at about 80 percent of the image width, centered vertically, lit by a cool blue-white rim. Indigo-black skies, a few subtle stars, and understated cold blue atmospheric haze around the moon. Left half almost uniformly dark navy with generous negative space for high-contrast overlay text. Crisp lunar surface details. Dark lower edge. No graphics, no interface, no text, no logos, no watermark.
+
+## FairBench Director + Results Screen (0.3.0)
+
+- FairBench Kit now ships an injected `fairbench_director.dll` companion (`\\.\pipe\fairbench_director`) with Record Mode hotkeys (`F9` start/stop, `F10` marker), Catmull-Rom timeline replay, weather/follow-entity/firefight/explosion triggers (seed 1337), and clean `input_fallback` when a build has no director exports.
+- `audit_gates.ps1` now requires all RT counters for G2, requires both `DispatchMesh` and `ExecuteIndirect` for G4, and holds Item 5 when `sdk_presented_frames` is absent; console parity fails on missing expected readback keys and shader-replacement findings.
+- Every completed run writes a cyberpunk-style `results_screen.json` + `results_screen.png` into the ZIP; Luna's Results page renders the sections, per-pass breakdown, and integrity gate strip.

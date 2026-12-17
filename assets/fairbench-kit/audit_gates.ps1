@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
   Automated 4-Gate + Item 5 parser for fairbench-kit -> gate_receipt.json.
 
@@ -201,7 +201,8 @@ $rtMemLinesAll = [regex]::Matches($combinedLog, '(?im)^.*\bRT:\s*memory:.*$').Co
 
 # Refused: supports "refused=0", "refused = none", "refused builds=0", or nonzero/non-none
 $g2RefusedBad = 0
-foreach ($m in [regex]::Matches($combinedLog, '(?i)refused(?:\s+builds)?\s*[=:]\s*([^\s,;]+)')) {
+$g2RefusedMatches = @([regex]::Matches($combinedLog, '(?i)refused(?:\s+builds)?\s*[=:]\s*([^\s,;]+)'))
+foreach ($m in $g2RefusedMatches) {
     $val = $m.Groups[1].Value.Trim().ToLowerInvariant()
     if ($val -notin @('0', 'none', 'false')) { $g2RefusedBad++ }
 }
@@ -209,7 +210,9 @@ $g2InstMisses = Get-IntMatches $combinedLog 'instance[_ ]misses[=:\s]+(\d+)'
 $g2SkippedTot = Get-IntMatches $combinedLog 'skipped\s+total[=:\s]+(\d+)'
 $g2WhySum     = Get-IntMatches $combinedLog 'why_sum[=:\s]+(\d+)'
 $g2GeomSkipped = New-Object System.Collections.Generic.List[long]
-foreach ($m in [regex]::Matches($combinedLog, '(?i)\bgeom[=:](\d+(?:/\d+)*)')) {
+$g2GeomMatches = @([regex]::Matches($combinedLog, '(?i)\bgeom[=:](\d+(?:/\d+)*)'))
+$g2GeomMatchesCount = $g2GeomMatches.Count
+foreach ($m in $g2GeomMatches) {
     foreach ($part in ($m.Groups[1].Value -split '/')) {
         $v = 0L; if ([long]::TryParse($part, [ref]$v)) { $g2GeomSkipped.Add($v) }
     }
@@ -251,6 +254,16 @@ if ($maxLruEvicted -gt 0) { $g2Violations += "lru_evicted=$maxLruEvicted" }
 if ($maxRtDispDrop -gt 0) { $g2Violations += "dispatches_dropped_not_ready=$maxRtDispDrop" }
 if ($maxFailAlloc -gt 0) { $g2Violations += "title_failed_allocations=$maxFailAlloc" }
 
+$g2MissingCounters = @()
+if ($g2RefusedMatches.Count -eq 0) { $g2MissingCounters += 'refused' }
+if ($g2InstMisses.Count -eq 0) { $g2MissingCounters += 'instance_misses' }
+if ($g2SkippedTot.Count -eq 0) { $g2MissingCounters += 'skipped_total' }
+if ($g2WhySum.Count -eq 0) { $g2MissingCounters += 'why_sum' }
+if ($g2GeomMatchesCount -eq 0) { $g2MissingCounters += 'geom' }
+if ($g2RemapActiveMiss.Count -eq 0) { $g2MissingCounters += 'remap_active_miss' }
+if ($g2LruEvicted.Count -eq 0) { $g2MissingCounters += 'lru_evicted' }
+if ($rtMemMbVals.Count -eq 0) { $g2MissingCounters += 'live_rt_memory' }
+
 $g2Status = 'PASS'
 $g2Detail = ''
 if ($g2Violations.Count -gt 0) {
@@ -259,6 +272,9 @@ if ($g2Violations.Count -gt 0) {
 } elseif ($rtLinesAll -eq 0) {
     $g2Status = 'HOLD'
     $g2Detail = 'no RT 10s telemetry lines emitted'
+} elseif ($g2MissingCounters.Count -gt 0) {
+    $g2Status = 'HOLD'
+    $g2Detail = "missing required RT counters: $($g2MissingCounters -join ', ')"
 } elseif ($rtMemMaxMb -le 0) {
     $g2Status = 'HOLD'
     $g2Detail = "live RT memory <= 0 MiB in $rtMemScopeName (rt_10s_lines=$rtLinesAll)"
@@ -273,6 +289,7 @@ $g2 = [ordered]@{
     rtMemoryLines   = $rtMemLinesAll
     rtMemoryScope   = $rtMemScopeName
     rtMemoryMaxMb   = $rtMemMaxMb
+    missingCounters = @($g2MissingCounters)
     counts          = [ordered]@{
         refused_bad                  = $g2RefusedBad
         instance_misses              = $maxInstMiss
@@ -398,9 +415,9 @@ if ($g4Violations.Count -gt 0) {
 } elseif ($g4CounterLines -eq 0 -or -not $p3Text) {
     $g4Status = 'HOLD'
     $g4Detail = if (-not $p3Text) { 'pass3_city log missing; G4 mesh/indirect city check incomplete' } else { 'no G4 counter receipt emitted (loops_stopped / mesh_yz_ignored / indirect_dropped / DispatchMesh / ExecuteIndirect)' }
-} elseif (($dmSum -le 0) -and ($eiSum -le 0)) {
+} elseif (($dmSum -le 0) -or ($eiSum -le 0)) {
     $g4Status = 'HOLD'
-    $g4Detail = "DispatchMesh and ExecuteIndirect counts are 0 or not emitted in $meshScopeName"
+    $g4Detail = "both DispatchMesh and ExecuteIndirect must be non-zero in $meshScopeName (DispatchMesh=$dmSum, ExecuteIndirect=$eiSum)"
 } else {
     $g4Detail = "loops_stopped=0, mesh_yz_ignored=0, indirect_dropped=0, DispatchMesh=$dmSum, ExecuteIndirect=$eiSum ($meshScopeName)"
 }
@@ -461,8 +478,8 @@ if ($fgEnabledDetected) {
         }
     }
 } else {
-    $item5Status = 'PASS'
-    $item5Detail = 'fg_enabled=false by default (no active FG; sdk_presented_frames counter not emitted)'
+    $item5Status = 'HOLD'
+    $item5Detail = 'fg_enabled=false, but sdk_presented_frames counter was not emitted; cannot verify Item 5'
 }
 
 $item5 = [ordered]@{

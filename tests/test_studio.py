@@ -1361,15 +1361,21 @@ class StudioTests(unittest.TestCase):
                     "overall": "PASS", "runStatus": "COMPLETED",
                     "gates": {key: {"status": "PASS"} for key in core.FAIRBENCH_GATE_KEYS}}))
                 archive.writestr("fair.json", json.dumps({"consoleValuesHeld": True}))
+                archive.writestr("results_screen.json", json.dumps({
+                    "schema": "fairbench_results_screen_v1",
+                    "results": {"Average FPS": 60.0, "Number of Frames": 5400},
+                    "integrityGateStrip": {"G1": "PASS", "fairbench_director.dll SHA-256": "ABC"}}))
                 archive.writestr("openworld.json", json.dumps({"avg_fps": 60, "frame_times": {"avg_fps": 60, "p99_ms": 16}}))
             gates = core.read_fairbench_gates(archive_path)
             self.assertEqual(gates["gate_overall"], "PASS")
             self.assertEqual(gates["gates"]["G4"], "PASS")
             self.assertTrue(gates["console_values_held"])
+            self.assertEqual(gates["results_screen"]["results"]["Average FPS"], 60.0)
             records = core.zip_results(archive_path)
             self.assertTrue(records)
             self.assertEqual(records[0]["gates"]["Item5"], "PASS")
             self.assertTrue(records[0]["console_values_held"])
+            self.assertEqual(records[0]["fairbench"]["results_screen"]["results"]["Number of Frames"], 5400)
 
     def test_fairbench_output_parse_and_cancel_collection(self):
         text = "\x1b[32mFAIRBENCH_ZIP=D:\\out\\fairbench_x.zip\x1b[0m\n"
@@ -1426,6 +1432,8 @@ class StudioTests(unittest.TestCase):
         bundled = core.APP / "assets" / "fairbench-kit"
         self.assertTrue((bundled / core.FAIRBENCH_RUNNER).is_file())
         self.assertTrue((bundled / "config" / "series_s.json").is_file())
+        self.assertTrue((bundled / "tools" / "fairbench_director.dll").is_file())
+        self.assertTrue((bundled / "timelines" / "pass3_city_spline.json").is_file())
         self.assertEqual(core.fairbench_kit_root(), bundled.resolve())
 
     def test_fairbench_params_passes_larp_prefix_and_profile(self):

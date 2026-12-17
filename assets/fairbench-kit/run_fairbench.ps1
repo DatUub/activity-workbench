@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
   FairBench-Kit unified runner: 4-pass parity benchmark with fail-fast abort,
   crash-safe unbuffered logging, TDR forensics, 4-Gate + Item 5 audit, and
@@ -27,7 +27,10 @@ param(
     [string]$CityTraversal = 'sprint_pan',
     [switch]$AllowNoEtw,
     [switch]$SkipColdCacheWipe,
-    [switch]$NoInput
+    [switch]$NoInput,
+    [string]$DirectorDll = '',
+    [string]$TimelineDir = '',
+    [switch]$NoDirector
 )
 
 $ErrorActionPreference = 'Continue'
@@ -243,6 +246,55 @@ public static class FairBenchNvApi {
 '@
 }
 
+if (-not ('FairBenchDirectorInjector' -as [type])) {
+    Add-Type @'
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+public static class FairBenchDirectorInjector {
+    [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr VirtualAllocEx(IntPtr proc, IntPtr addr, UIntPtr size, uint type, uint protect);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool WriteProcessMemory(IntPtr proc, IntPtr addr, byte[] buffer, UIntPtr size, out UIntPtr written);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr CreateRemoteThread(IntPtr proc, IntPtr attrs, UIntPtr stack, IntPtr start, IntPtr param, uint flags, IntPtr tid);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern uint WaitForSingleObject(IntPtr handle, uint ms);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool GetExitCodeThread(IntPtr thread, out uint code);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool CloseHandle(IntPtr handle);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool VirtualFreeEx(IntPtr proc, IntPtr addr, UIntPtr size, uint type);
+    [DllImport("kernel32.dll", CharSet = CharSet.Ansi, SetLastError = true)] static extern IntPtr GetModuleHandle(string name);
+    [DllImport("kernel32.dll", CharSet = CharSet.Ansi, SetLastError = true)] static extern IntPtr GetProcAddress(IntPtr module, string name);
+
+    public static string Inject(int pid, string dllPath) {
+        IntPtr proc = OpenProcess(0x1F0FFF, false, pid);
+        if (proc == IntPtr.Zero) return "OpenProcess failed: " + Marshal.GetLastWin32Error();
+        IntPtr mem = IntPtr.Zero;
+        try {
+            byte[] bytes = Encoding.Unicode.GetBytes(dllPath + "\0");
+            mem = VirtualAllocEx(proc, IntPtr.Zero, (UIntPtr)bytes.Length, 0x3000, 0x04);
+            if (mem == IntPtr.Zero) return "VirtualAllocEx failed: " + Marshal.GetLastWin32Error();
+            UIntPtr written;
+            if (!WriteProcessMemory(proc, mem, bytes, (UIntPtr)bytes.Length, out written))
+                return "WriteProcessMemory failed: " + Marshal.GetLastWin32Error();
+            IntPtr kernel = GetModuleHandle("kernel32.dll");
+            IntPtr loadLib = GetProcAddress(kernel, "LoadLibraryW");
+            if (loadLib == IntPtr.Zero) return "LoadLibraryW address not found";
+            IntPtr thread = CreateRemoteThread(proc, IntPtr.Zero, UIntPtr.Zero, loadLib, mem, 0, IntPtr.Zero);
+            if (thread == IntPtr.Zero) return "CreateRemoteThread failed: " + Marshal.GetLastWin32Error();
+            uint wait = WaitForSingleObject(thread, 5000);
+            uint code = 0;
+            GetExitCodeThread(thread, out code);
+            CloseHandle(thread);
+            if (wait != 0) return "LoadLibrary thread timed out";
+            if (code == 0) return "LoadLibrary returned null in target process";
+            return "";
+        } finally {
+            if (mem != IntPtr.Zero) VirtualFreeEx(proc, mem, UIntPtr.Zero, 0x8000);
+            CloseHandle(proc);
+        }
+    }
+}
+'@
+}
+
 # ==============================================================================
 # Helpers
 # ==============================================================================
@@ -305,6 +357,236 @@ function Release-AllHeldInput {
     }
     $script:HeldMouseButtons.Clear()
     return ,@($released.ToArray())
+}
+
+function Disconnect-Director {
+    try { $script:DirectorWriter.Dispose() } catch { }
+    try { $script:DirectorReader.Dispose() } catch { }
+    try { $script:DirectorPipe.Dispose() } catch { }
+    $script:DirectorWriter = $null
+    $script:DirectorReader = $null
+    $script:DirectorPipe = $null
+}
+
+function Send-DirectorCommand([hashtable]$Payload) {
+    if ($null -eq $script:DirectorWriter -or $null -eq $script:DirectorReader) { return $null }
+    try {
+        $json = $Payload | ConvertTo-Json -Compress -Depth 6
+        $script:DirectorWriter.WriteLine($json)
+        $script:DirectorWriter.Flush()
+        $line = $script:DirectorReader.ReadLine()
+        if (-not $line) { return $null }
+        return ($line | ConvertFrom-Json)
+    } catch {
+        $script:DirectorReason = "director IPC error: $($_.Exception.Message)"
+        return $null
+    }
+}
+
+function Connect-Director([int]$targetPid) {
+    $script:DirectorMode = 'input_fallback'
+    if ($NoDirector) { $script:DirectorReason = 'disabled by -NoDirector'; return $false }
+    if ($script:DirectorUnsupported) { $script:DirectorReason = 'build already reported unsupported director exports'; return $false }
+    if (-not (Test-Path -LiteralPath $script:DirectorDllPath)) {
+        $script:DirectorReason = "director DLL missing: $($script:DirectorDllPath)"
+        return $false
+    }
+    try {
+        $err = [FairBenchDirectorInjector]::Inject($targetPid, $script:DirectorDllPath)
+        if ($err) { $script:DirectorReason = "inject failed: $err"; return $false }
+        $pipe = New-Object System.IO.Pipes.NamedPipeClientStream('.', 'fairbench_director', [System.IO.Pipes.PipeDirection]::InOut, [System.IO.Pipes.PipeOptions]::None)
+        $pipe.Connect(4000)
+        $script:DirectorPipe = $pipe
+        $script:DirectorReader = New-Object System.IO.StreamReader($pipe, [System.Text.Encoding]::ASCII, $false, 8192, $true)
+        $script:DirectorWriter = New-Object System.IO.StreamWriter($pipe, [System.Text.Encoding]::ASCII, 8192, $true)
+        $script:DirectorWriter.AutoFlush = $true
+        $hello = Send-DirectorCommand @{ cmd = 'hello' }
+        if ($hello -and $hello.supported) {
+            $script:DirectorMode = 'director'
+            $script:DirectorReason = if ($hello.reason) { [string]$hello.reason } else { 'host director exports available' }
+            Write-Host "  Director connected: $($script:DirectorReason)" -ForegroundColor Green
+            return $true
+        }
+        $script:DirectorUnsupported = $true
+        $script:DirectorReason = if ($hello -and $hello.reason) { [string]$hello.reason } else { 'director hello failed' }
+        Disconnect-Director
+        return $false
+    } catch {
+        $script:DirectorReason = "director connect failed: $($_.Exception.Message)"
+        Disconnect-Director
+        return $false
+    }
+}
+
+function Write-ResultsScreenArtifacts {
+    $runDir = $script:ResultsRunDir
+    $manifest = $script:ResultsManifest
+    $fairObj = $script:ResultsFair
+    $cfg = $script:ResultsCfg
+    $profile = $script:ResultsProfile
+    $passResults = $script:ResultsPasses
+    $metrics = @()
+    foreach ($sm in $saveMap) {
+        $mp = Join-Path $runDir "metrics_pass$($sm.index).json"
+        $data = $null
+        if (Test-Path -LiteralPath $mp) { try { $data = Get-Content -LiteralPath $mp -Raw | ConvertFrom-Json } catch { } }
+        $st = $passResults[$sm.name]
+        $pm = if ($data -and $data.presentmon) { $data.presentmon } else { $null }
+        $frames = 0
+        $avg = $null; $minF = $null; $maxF = $null; $low1 = $null; $low01 = $null
+        if ($pm) {
+            $frames = if ($null -ne $pm.totalRows) { [int]$pm.totalRows } elseif ($null -ne $pm.validFrames) { [int]$pm.validFrames } else { 0 }
+            $avg = $pm.avgFps
+            if ($pm.maxMs -and [double]$pm.maxMs -gt 0) { $minF = [math]::Round(1000.0 / [double]$pm.maxMs, 2) }
+            if ($pm.minMs -and [double]$pm.minMs -gt 0) { $maxF = [math]::Round(1000.0 / [double]$pm.minMs, 2) }
+            $low1 = $pm.low1Fps; $low01 = $pm.low01Fps
+        }
+        $metrics += [pscustomobject]@{
+            pass = $sm.name; index = $sm.index; status = $st.status; timeSec = [double]$st.elapsedSec
+            frames = $frames; avgFps = $avg; minFps = $minF; maxFps = $maxF; low1Fps = $low1; low01Fps = $low01
+        }
+    }
+    $totalFrames = 0; $totalTime = 0.0; $weighted = 0.0
+    foreach ($m in $metrics) { $totalFrames += [int]$m.frames; $totalTime += [double]$m.timeSec; if ($m.avgFps -and $m.timeSec -gt 0) { $weighted += [double]$m.avgFps * [double]$m.timeSec } }
+    $avgFps = if ($totalTime -gt 0 -and $weighted -gt 0) { [math]::Round($weighted / $totalTime, 2) } elseif ($totalFrames -gt 0 -and $totalTime -gt 0) { [math]::Round($totalFrames / $totalTime, 2) } else { $null }
+    $mins = @($metrics | Where-Object { $_.minFps } | ForEach-Object { [double]$_.minFps })
+    $maxs = @($metrics | Where-Object { $_.maxFps } | ForEach-Object { [double]$_.maxFps })
+    $l1 = @($metrics | Where-Object { $_.low1Fps } | ForEach-Object { [double]$_.low1Fps })
+    $l01 = @($metrics | Where-Object { $_.low01Fps } | ForEach-Object { [double]$_.low01Fps })
+    $minFps = if ($mins.Count) { [math]::Round(($mins | Measure-Object -Minimum).Minimum, 2) } else { $null }
+    $maxFps = if ($maxs.Count) { [math]::Round(($maxs | Measure-Object -Maximum).Maximum, 2) } else { $null }
+    $low1Fps = if ($l1.Count) { [math]::Round(($l1 | Measure-Object -Minimum).Minimum, 2) } else { $null }
+    $low01Fps = if ($l01.Count) { [math]::Round(($l01 | Measure-Object -Minimum).Minimum, 2) } else { $null }
+
+    $cpuModel = ''; $sysMemMb = 0; $gpuMemMb = 0
+    try { $cpu = Get-CimInstance Win32_Processor -ErrorAction SilentlyContinue | Select-Object -First 1; if ($cpu) { $cpuModel = "$($cpu.Name)".Trim() } } catch { }
+    try { $cs = Get-CimInstance Win32_ComputerSystem -ErrorAction SilentlyContinue | Select-Object -First 1; if ($cs -and $cs.TotalPhysicalMemory) { $sysMemMb = [math]::Round([double]$cs.TotalPhysicalMemory / 1MB) } } catch { }
+    try { $gpu = Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | Where-Object { $_.Name -match 'NVIDIA|AMD|Radeon|GeForce|Intel' } | Select-Object -First 1; if ($gpu -and $gpu.AdapterRAM) { $gpuMemMb = [math]::Round([double]$gpu.AdapterRAM / 1MB) } } catch { }
+    if (-not $gpuMemMb -and $manifest.gpuMemoryMb) { $gpuMemMb = [int]$manifest.gpuMemoryMb }
+    $os = Get-CimInstance Win32_OperatingSystem -ErrorAction SilentlyContinue | Select-Object -First 1
+    $gate = $null
+    $gp = Join-Path $runDir 'gate_receipt.json'
+    if (Test-Path -LiteralPath $gp) { try { $gate = Get-Content -LiteralPath $gp -Raw | ConvertFrom-Json } catch { } }
+    $gates = if ($gate -and $gate.gates) { $gate.gates } else { $null }
+    $gateVal = { param($name) if ($gates -and $gates.$name) { "$($gates.$name.status)" } else { '—' } }
+    $heldVal = if ($fairObj.consoleValuesHeld -is [bool]) { if ($fairObj.consoleValuesHeld) { 'true' } else { 'false' } } else { '—' }
+    $presetName = if ($profile -eq 'series-x') { 'Series X' } elseif ($profile -eq 'series-s') { 'Series S' } else { 'Custom' }
+    $upscaler = "$($cfg.upscaler)"
+    $fgReport = if ($env:FAIRBENCH_FRAME_GENERATION -match '^(1|true|yes|on)$' -or $fairObj.frameGeneration -eq $true) { 'Yes' } else { 'No' }
+    $resScaling = if ($upscaler -and $upscaler -notin @('off', 'none', 'false', '0', '')) { "Yes ($upscaler)" } else { 'No' }
+    $rtEnabled = ($cfg.rtTier -and $cfg.rtTier.rt_dynamic_shadows -ne 'off') -or ($cfg.rtTier -and $cfg.rtTier.bvh_quality -notin @('off', '', $null))
+    $sync = "$($cfg.settingsIni.sync_interval)"
+    $vSync = if ($sync -match '^1\b') { 'On' } else { 'Off' }
+    $texQ = if ($cfg.settingsIni.texture_quality) { "$($cfg.settingsIni.texture_quality)" } else { "$($cfg.switches | Where-Object { $_.name -eq 'TEXTURE_DETAIL' } | ForEach-Object { $_.value })" }
+    $maxFpsSetting = if ($cfg.frameRate) { [string]$cfg.frameRate } else { "$($cfg.settingsIni.frame_rate)" }
+    $totalTimeOut = [math]::Round($totalTime, 2)
+    $perPass = @($metrics | ForEach-Object {
+        [ordered]@{ pass = $_.pass; avgFps = $_.avgFps; minFps = $_.minFps; maxFps = $_.maxFps; low1Fps = $_.low1Fps; low01Fps = $_.low01Fps; frames = $_.frames; timeSec = [math]::Round($_.timeSec, 2); status = $_.status }
+    })
+    $screen = [ordered]@{
+        schema = 'fairbench_results_screen_v1'
+        generatedUtc = ([DateTime]::UtcNow.ToString('o'))
+        runId = $manifest.runId
+        results = [ordered]@{
+            'Average FPS' = $avgFps
+            'Min FPS' = $minFps
+            'Max FPS' = $maxFps
+            '1% Low FPS' = $low1Fps
+            '0.1% Low FPS' = $low01Fps
+            'Time' = $totalTimeOut
+            'Number of Frames' = $totalFrames
+            'Per-Pass Breakdown' = $perPass
+        }
+        systemSpecification = [ordered]@{
+            'Game Version' = "v$($manifest.commitId)"
+            'Build Commit & Tag' = "$($manifest.buildName) @ $($manifest.commitId)"
+            'GPU Model' = [string]$manifest.gpuName
+            'GPU Memory (MB)' = $gpuMemMb
+            'GPU Driver Version' = [string]$manifest.gpuDriver
+            'CPU Model' = $cpuModel
+            'System Memory (MB)' = $sysMemMb
+            'OS Name' = if ($os) { [string]$os.Caption } else { '' }
+            'OS Version' = if ($os) { "$($os.Version) build $($os.BuildNumber)" } else { [string]$manifest.osBuild }
+        }
+        settings = [ordered]@{
+            'Preset Name' = $presetName
+            'Texture Quality' = $texQ
+            'Resolution' = [string]$cfg.resolution
+            'Windowed Mode' = 'No (fullscreen)'
+            'Vertical Sync' = $vSync
+            'Maximum FPS' = $maxFpsSetting
+        }
+        frameGeneration = [ordered]@{ 'Frame Generation' = $fgReport }
+        resolutionScaling = [ordered]@{ 'Resolution Scaling' = $resScaling }
+        rayTracing = [ordered]@{
+            'Ray Tracing Enabled' = if ($rtEnabled) { 'Yes' } else { 'No' }
+            'Ray-Traced Reflections' = if ($cfg.settingsIni.reflection_quality) { "$($cfg.settingsIni.reflection_quality)" } else { if ($rtEnabled) { 'On' } else { 'Off' } }
+            'Ray-Traced Sun Shadows' = if ($cfg.rtTier.rt_directional_shadows) { "$($cfg.rtTier.rt_directional_shadows)" } else { 'off' }
+            'Ray-Traced Local Shadows' = if ($cfg.rtTier.rt_local_shadows) { "$($cfg.rtTier.rt_local_shadows)" } else { 'off' }
+            'Ray-Traced Lighting' = if ($cfg.rtTier.bvh_quality) { "$($cfg.rtTier.bvh_quality)" } else { 'off' }
+            'Path Tracing' = 'Off'
+        }
+        integrityGateStrip = [ordered]@{
+            G1 = (& $gateVal 'G1'); G2 = (& $gateVal 'G2'); G3 = (& $gateVal 'G3'); G4 = (& $gateVal 'G4'); 'Item 5' = (& $gateVal 'Item5')
+            consoleValuesHeld = $heldVal
+            'directorMode' = $script:DirectorMode
+            'fairbench_director.dll SHA-256' = [string]$script:DirectorDllSha
+            'Active Timeline SHA-256' = [string]$script:DirectorTimelineSha
+            'Active Timeline JSON' = [string]$script:DirectorTimelinePath
+            'Timelines' = $script:DirectorTimelineByPass
+        }
+    }
+    Write-AtomicJson $screen (Join-Path $runDir 'results_screen.json') 8
+    # Cyberpunk-style PNG snapshot (standalone-safe, no Python needed)
+    try {
+        Add-Type -AssemblyName System.Drawing
+        $bmp = New-Object System.Drawing.Bitmap(1440, 1080)
+        $g = [System.Drawing.Graphics]::FromImage($bmp)
+        $g.Clear([System.Drawing.Color]::FromArgb(8, 10, 22))
+        $cyan = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(0, 240, 255), 2)
+        $magenta = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(255, 40, 180), 2)
+        $textBrush = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(235, 242, 255))
+        $mutedBrush = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(140, 160, 190))
+        $titleFont = [System.Drawing.Font]::new('Consolas', 30, [System.Drawing.FontStyle]::Bold)
+        $headFont = [System.Drawing.Font]::new('Consolas', 15, [System.Drawing.FontStyle]::Bold)
+        $bodyFont = New-Object System.Drawing.Font('Consolas', 12)
+        $bigFont = [System.Drawing.Font]::new('Consolas', 22, [System.Drawing.FontStyle]::Bold)
+        $g.DrawString('LUNA BENCHMARK // FAIRBENCH RESULTS', $titleFont, $textBrush, 42, 30)
+        $g.DrawLine($magenta, 42, 86, 1398, 86)
+        $g.DrawString("RUN $($screen.runId)   PROFILE $presetName   DIRECTOR $($script:DirectorMode)", $headFont, [System.Drawing.Brushes]::Magenta, 44, 98)
+        $y = 146
+        $g.DrawString('RESULTS', $headFont, [System.Drawing.Brushes]::Cyan, 44, $y); $y += 28
+        $lines = @(
+            "Average FPS: $($screen.results['Average FPS'])    Min FPS: $($screen.results['Min FPS'])    Max FPS: $($screen.results['Max FPS'])",
+            "1% Low FPS: $($screen.results['1% Low FPS'])    0.1% Low FPS: $($screen.results['0.1% Low FPS'])",
+            "Time: $($screen.results['Time']) s    Frames: $($screen.results['Number of Frames'])"
+        )
+        foreach ($ln in $lines) { $g.DrawString($ln, $bodyFont, $textBrush, 56, $y); $y += 24 }
+        foreach ($pp in $perPass) {
+            $g.DrawString(("  {0,-16} {1,8:N2} avg FPS  {2,9} frames  {3,7:N1}s  [{4}]" -f $pp.pass, [double]$pp.avgFps, $pp.frames, [double]$pp.timeSec, $pp.status), $bodyFont, $mutedBrush, 56, $y); $y += 21
+        }
+        $y += 16; $g.DrawLine($cyan, 42, $y, 1398, $y); $y += 14
+        $left = @('SYSTEM SPECIFICATION') + @($screen.systemSpecification.GetEnumerator() | ForEach-Object { "$($_.Key): $($_.Value)" })
+        $right = @('SETTINGS (PARITY LOCKED)') + @($screen.settings.GetEnumerator() | ForEach-Object { "$($_.Key): $($_.Value)" }) + @('', 'FRAME GENERATION') + @($screen.frameGeneration.GetEnumerator() | ForEach-Object { "$($_.Key): $($_.Value)" }) + @('', 'RESOLUTION SCALING') + @($screen.resolutionScaling.GetEnumerator() | ForEach-Object { "$($_.Key): $($_.Value)" })
+        $yy = $y
+        foreach ($ln in $left) { $g.DrawString($ln, $bodyFont, $(if ($ln -match '^[A-Z ]+$') { [System.Drawing.Brushes]::Cyan } else { $textBrush }), 44, $yy); $yy += 21 }
+        $yy = $y
+        foreach ($ln in $right) { $g.DrawString($ln, $bodyFont, $(if ($ln -match '^[A-Z ()]+$') { [System.Drawing.Brushes]::Cyan } else { $textBrush }), 760, $yy); $yy += 21 }
+        $y = [math]::Max($yy, 620) + 18; $g.DrawLine($cyan, 42, $y, 1398, $y); $y += 14
+        $g.DrawString('RAY TRACING', $headFont, [System.Drawing.Brushes]::Cyan, 44, $y); $y += 26
+        $rtLine = ($screen.rayTracing.GetEnumerator() | ForEach-Object { "$($_.Key): $($_.Value)" }) -join '    '
+        $g.DrawString($rtLine, $bodyFont, $textBrush, 56, $y); $y += 34
+        $g.DrawString('INTEGRITY GATES', $headFont, [System.Drawing.Brushes]::Cyan, 44, $y); $y += 26
+        $strip = "G1 $($screen.integrityGateStrip.G1)   G2 $($screen.integrityGateStrip.G2)   G3 $($screen.integrityGateStrip.G3)   G4 $($screen.integrityGateStrip.G4)   Item 5 $($screen.integrityGateStrip.'Item 5')   consoleValuesHeld $($screen.integrityGateStrip.consoleValuesHeld)"
+        $g.DrawString($strip, $bigFont, $textBrush, 56, $y); $y += 33
+        $g.DrawString("director DLL SHA-256: $($screen.integrityGateStrip.'fairbench_director.dll SHA-256')", $bodyFont, $mutedBrush, 56, $y); $y += 21
+        $g.DrawString("timeline SHA-256:     $($screen.integrityGateStrip.'Active Timeline SHA-256')", $bodyFont, $mutedBrush, 56, $y)
+        $g.DrawRectangle($cyan, 20, 20, 1400, 1040)
+        $bmp.Save($script:ResultsPngPath, [System.Drawing.Imaging.ImageFormat]::Png)
+        $g.Dispose(); $bmp.Dispose()
+    } catch {
+        Write-Host "WARNING: results PNG render skipped: $($_.Exception.Message)" -ForegroundColor Yellow
+    }
 }
 
 function Focus-Window($procObj) {
@@ -523,14 +805,17 @@ function Test-ConsoleParity([string]$logText) {
                 $k, $v = $kv -split '=', 2
                 if ($k) { $got[$k] = $v }
             }
+            $missing = New-Object System.Collections.Specialized.OrderedDictionary
             foreach ($prop in $cfg.expect.PSObject.Properties) {
-                if ($got.ContainsKey($prop.Name) -and $got[$prop.Name] -ne [string]$prop.Value) {
+                if (-not $got.ContainsKey($prop.Name)) {
+                    $missing[$prop.Name] = "expected $($prop.Value), missing from readback"
+                } elseif ($got[$prop.Name] -ne [string]$prop.Value) {
                     $wrong[$prop.Name] = "want $($prop.Value), got $($got[$prop.Name])"
                 }
             }
-            if ($wrong.Count -gt 0) {
+            if ($wrong.Count -gt 0 -or $missing.Count -gt 0) {
                 $held = $false
-                $findingsList.Add([pscustomobject]@{ kind = 'console_values_not_held'; wrong = $wrong })
+                $findingsList.Add([pscustomobject]@{ kind = 'console_values_not_held'; wrong = $wrong; missing = $missing })
             }
         }
     }
@@ -544,7 +829,7 @@ function Test-ConsoleParity([string]$logText) {
                 $snippet = $m.Value.Substring(0, [math]::Min(180, $m.Value.Length))
                 $findingsList.Add([pscustomobject]@{ kind = 'shortcut_or_override'; what = $cut.what; match = $snippet })
                 if ($cut.what -match 'downscale') { $downscaleDetected = $true; $held = $false }
-                if ($cut.what -match 'shader replacement') { $shaderReplacementDetected = $true }
+                if ($cut.what -match 'shader replacement') { $shaderReplacementDetected = $true; $held = $false }
             }
         }
     }
@@ -725,6 +1010,22 @@ $activePmProc = $null
 $activeTelProc = $null
 $activeStopFile = ''
 
+# Director companion state (injected named-pipe controller; falls back to 80ms input path)
+$script:DirectorMode = 'input_fallback'
+$script:DirectorReason = if ($NoDirector) { 'disabled by -NoDirector' } else { 'not attempted' }
+$script:DirectorDllPath = if ($DirectorDll) { $DirectorDll } else { Join-Path $KitRoot 'tools\fairbench_director.dll' }
+$script:DirectorDllSha = if (Test-Path -LiteralPath $script:DirectorDllPath) { (Get-FileHash -LiteralPath $script:DirectorDllPath -Algorithm SHA256).Hash } else { '' }
+$script:DirectorTimelinePath = ''
+$script:DirectorTimelineSha = ''
+$script:DirectorTimelineByPass = [ordered]@{}
+$script:DirectorPassTimeline = ''
+$script:DirectorReplayStarted = $false
+$script:DirectorUnsupported = $false
+$script:DirectorPipe = $null
+$script:DirectorReader = $null
+$script:DirectorWriter = $null
+$timelineRoot = if ($TimelineDir) { $TimelineDir } else { Join-Path $KitRoot 'timelines' }
+
 Clear-OrphanEtw
 
 Write-Host "=== FairBench-Kit Run: $runId ===" -ForegroundColor Cyan
@@ -890,6 +1191,29 @@ try {
         $rootPid = $activeLogPump.ProcessId
         Write-Host "  Launched PID=$rootPid ($exeStem)"
 
+        # Connect/inject FairBench Director companion (per pass process); writes mode even if fallback.
+        Disconnect-Director
+        $script:DirectorPassTimeline = ''
+        $script:DirectorReplayStarted = $false
+        if (-not $NoDirector -and -not $script:DirectorUnsupported) {
+            if (Connect-Director $rootPid) {
+                $candTimeline = Join-Path $timelineRoot ("${passName}_spline.json")
+                if (Test-Path -LiteralPath $candTimeline) {
+                    $script:DirectorPassTimeline = $candTimeline
+                    $script:DirectorTimelinePath = $candTimeline
+                    $script:DirectorTimelineSha = (Get-FileHash -LiteralPath $candTimeline -Algorithm SHA256).Hash
+                    $script:DirectorTimelineByPass[$passName] = [ordered]@{ path = $candTimeline; sha256 = $script:DirectorTimelineSha }
+                } else {
+                    $script:DirectorMode = 'input_fallback'
+                    $script:DirectorReason = "timeline missing: $candTimeline"
+                    Disconnect-Director
+                }
+            }
+        }
+        $passResults[$passName].directorMode = $script:DirectorMode
+        $passResults[$passName].directorReason = $script:DirectorReason
+        Write-Host "  Director mode: $($script:DirectorMode) ($($script:DirectorReason))" -ForegroundColor Cyan
+
         # Start 1 Hz hardware telemetry collector
         $telScript = Join-Path $KitRoot 'collect_telemetry.ps1'
         $activeTelProc = Start-Process powershell -ArgumentList @(
@@ -1018,6 +1342,21 @@ try {
                     $worldReachedAt = $nowUtc
                     $passResults[$passName].reachedWorld = $true
                     Write-Host ("  In world after {0:N1}s (draws={1}, fps={2})" -f $elapsedSec, $draws, $fps) -ForegroundColor Green
+                    if ($script:DirectorMode -eq 'director' -and $script:DirectorPassTimeline) {
+                        $replayResp = Send-DirectorCommand @{ cmd = 'replay'; timeline = $script:DirectorPassTimeline; duration = [double]$PassDurationSec }
+                        if ($replayResp -and $replayResp.ok) {
+                            $script:DirectorReplayStarted = $true
+                            $passResults[$passName].directorMode = 'director'
+                            Write-Host "  Director replay started (Catmull-Rom, seeded 1337): $($script:DirectorPassTimeline)" -ForegroundColor Green
+                        } else {
+                            $script:DirectorMode = 'input_fallback'
+                            $script:DirectorReason = if ($replayResp -and $replayResp.reason) { [string]$replayResp.reason } else { 'director replay rejected' }
+                            $passResults[$passName].directorMode = 'input_fallback'
+                            $passResults[$passName].directorReason = $script:DirectorReason
+                            Disconnect-Director
+                            Write-Host "  Director replay unavailable ($($script:DirectorReason)); falling back to input path" -ForegroundColor Yellow
+                        }
+                    }
                 } elseif ($elapsedSec -ge $WorldTimeoutSec) {
                     $why = "World load timeout exceeded (${WorldTimeoutSec}s)"
                     Write-Host "  HUNG_TIMEOUT: $why" -ForegroundColor Red
@@ -1043,7 +1382,7 @@ try {
                     $completedElapsedSec = $elapsedSec
                     break
                 }
-                if (-not $NoInput) {
+                if (-not $NoInput -and $script:DirectorMode -ne 'director') {
                     if (Focus-Window $winProc) {
                         if ($passIdx -eq 3) {
                             # Deterministic pass3_city traversal: forward sidewalk sprint/throttle + fixed camera pan pulses.
@@ -1218,6 +1557,8 @@ finally {
     $inputReleaseUtc = ([DateTime]::UtcNow.ToString('o'))
     try { $inputFinalReleaseReport = Release-AllHeldInput } catch { $inputFinalReleaseReport = @() }
     if ($null -eq $inputFinalReleaseReport) { $inputFinalReleaseReport = @() }
+    try { if ($script:DirectorMode -eq 'director') { [void](Send-DirectorCommand @{ cmd = 'replay_stop' }) } } catch { }
+    Disconnect-Director
 
     # Ensure every pass has a final status file; anything still PENDING is skipped by the cancelled run.
     foreach ($sm in $saveMap) {
@@ -1283,6 +1624,19 @@ finally {
     $fairObj['playScriptAllowlist'] = @($playAllowlist)
     $fairObj['cacheClean'] = $cacheCleanReport
     $fairObj['findings'] = @($findingsList.ToArray())
+    $fairObj['mode'] = $script:DirectorMode
+    $fairObj['director'] = [ordered]@{
+        dll = $script:DirectorDllPath
+        dllSha256 = $script:DirectorDllSha
+        pipe = '\\.\pipe\fairbench_director'
+        mode = $script:DirectorMode
+        reason = $script:DirectorReason
+        seed = 1337
+        timelines = $script:DirectorTimelineByPass
+        activeTimeline = $script:DirectorTimelinePath
+        activeTimelineSha256 = $script:DirectorTimelineSha
+        fallback = ($script:DirectorMode -eq 'input_fallback')
+    }
     $fairObj['cityTraversal'] = [pscustomobject]@{
         pass = 'pass3_city'
         mode = $CityTraversal
@@ -1441,6 +1795,23 @@ finally {
     } else {
         Write-StudioCompatSummary 0 'pass0_prologue' 'run.json'
     }
+
+    # 5c. Write Cyberpunk-style results screen JSON + PNG snapshot (inside zip when publishable)
+    $script:ResultsRunDir = $runDir
+    $script:ResultsManifest = $manifest
+    $script:ResultsFair = $fairObj
+    $script:ResultsCfg = $cfg
+    $script:ResultsProfile = $Profile
+    $script:ResultsPasses = $passResults
+    $script:ResultsPngPath = Join-Path $runDir 'results_screen.png'
+    $manifest['directorMode'] = $script:DirectorMode
+    $manifest['directorDllSha256'] = $script:DirectorDllSha
+    $manifest['directorReason'] = $script:DirectorReason
+    $manifest['directorTimelineSha256'] = $script:DirectorTimelineSha
+    $manifest['directorTimelines'] = $script:DirectorTimelineByPass
+    $manifest['resultsScreen'] = [ordered]@{ json = 'results_screen.json'; png = 'results_screen.png' }
+    Write-AtomicJson $manifest (Join-Path $runDir 'manifest.json') 6
+    try { Write-ResultsScreenArtifacts } catch { Write-Host "WARNING: results_screen generation failed: $($_.Exception.Message)" -ForegroundColor Yellow }
 
     # 6. Delivery decision:
     #    COMPLETED (all 4 passes clean + consoleValuesHeld=true) -> atomic zip.tmp -> zip in out/ + mirrors + .ready.

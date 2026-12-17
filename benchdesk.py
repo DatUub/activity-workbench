@@ -3990,6 +3990,21 @@ class Studio(tk.Tk):
             value.pack(anchor="w")
             self.label(cell, caption, 8, self.palette.muted).pack(anchor="w")
             self.gate_labels[key] = value
+        screen_card = tk.Frame(self.body, bg="#080A16", padx=12, pady=10,
+                               highlightbackground="#00F0FF", highlightthickness=1)
+        screen_card.pack(fill="x", pady=(0, 10))
+        self.label(screen_card, "FAIRBENCH // CYBERPUNK RESULTS SCREEN", 12, "#00F0FF", True).pack(anchor="w")
+        self.results_screen_text = tk.Text(screen_card, height=22, bg="#080A16", fg="#E8F3FF", bd=0,
+                                           wrap="word", font=("Consolas", 9), insertbackground="#FF28B4",
+                                           highlightthickness=0, selectbackground="#1A2440")
+        self.results_screen_text.pack(fill="x", pady=(6, 0))
+        self.results_screen_text.tag_configure("title", foreground="#00F0FF", font=("Consolas", 11, "bold"))
+        self.results_screen_text.tag_configure("section", foreground="#FF28B4", font=("Consolas", 9, "bold"))
+        self.results_screen_text.tag_configure("value", foreground="#E8F3FF", font=("Consolas", 9))
+        self.results_screen_text.tag_configure("muted", foreground="#8FA3BE", font=("Consolas", 9))
+        self.results_screen_text.tag_configure("pass", foreground="#F0FF4A", font=("Consolas", 9, "bold"))
+        self.results_screen_text.tag_configure("fail", foreground="#FF4D6D", font=("Consolas", 9, "bold"))
+        self.results_screen_text.tag_configure("hold", foreground="#FFB347", font=("Consolas", 9, "bold"))
         tools = self.card(self.body, engraved=not self.macabre)
         tools.pack(fill="x", pady=(0, 9))
         controls = tk.Frame(tools, bg=self.palette.panel)
@@ -4132,6 +4147,68 @@ class Studio(tk.Tk):
                 label.configure(text=text, fg=colors.get(text, self.palette.muted))
             except tk.TclError:
                 pass
+
+        try:
+            self.render_results_screen(record)
+        except (tk.TclError, KeyError, TypeError, ValueError):
+            pass
+
+    def render_results_screen(self, record):
+        widget = getattr(self, "results_screen_text", None)
+        if widget is None:
+            return
+        try:
+            if not widget.winfo_exists():
+                return
+        except tk.TclError:
+            return
+        widget.configure(state="normal")
+        widget.delete("1.0", "end")
+        screen = ((record or {}).get("fairbench") or {}).get("results_screen") or {}
+        if not isinstance(screen, dict) or not screen:
+            widget.insert("end", "No FairBench results screen in this result. Run the FairBench Kit to generate results_screen.json / results_screen.png inside the ZIP.\n", "muted")
+            widget.configure(state="disabled")
+            return
+        def line(text, tag="value"):
+            widget.insert("end", str(text) + "\n", tag)
+        def section(title):
+            line("")
+            line("// " + title, "section")
+        screen_results = screen.get("results") or {}
+        line(f"RUN {screen.get('runId', '')}", "title")
+        section("RESULTS")
+        line(f"Average FPS: {screen_results.get('Average FPS', '—')}    Min FPS: {screen_results.get('Min FPS', '—')}    Max FPS: {screen_results.get('Max FPS', '—')}")
+        line(f"1% Low FPS: {screen_results.get('1% Low FPS', '—')}    0.1% Low FPS: {screen_results.get('0.1% Low FPS', '—')}")
+        line(f"Time: {screen_results.get('Time', '—')} s    Number of Frames: {screen_results.get('Number of Frames', '—')}")
+        for row in screen_results.get("Per-Pass Breakdown") or []:
+            if isinstance(row, dict):
+                line(f"  {row.get('pass', ''):<16} avg {row.get('avgFps', '—')} FPS | low1 {row.get('low1Fps', '—')} | frames {row.get('frames', '—')} | {row.get('status', '')}", "pass")
+        section("SYSTEM SPECIFICATION")
+        for key, value in (screen.get("systemSpecification") or {}).items():
+            line(f"{key}: {value}")
+        section("SETTINGS (PARITY LOCKED)")
+        for key, value in (screen.get("settings") or {}).items():
+            line(f"{key}: {value}")
+        section("FRAME GENERATION / RESOLUTION SCALING")
+        for group_key in ("frameGeneration", "resolutionScaling"):
+            for key, value in (screen.get(group_key) or {}).items():
+                line(f"{key}: {value}")
+        section("RAY TRACING")
+        for key, value in (screen.get("rayTracing") or {}).items():
+            line(f"{key}: {value}")
+        section("INTEGRITY GATE STRIP")
+        strip = screen.get("integrityGateStrip") or {}
+        badges = []
+        for key in ("G1", "G2", "G3", "G4", "Item 5", "consoleValuesHeld"):
+            val = str(strip.get(key, "—"))
+            tag = "pass" if val in ("PASS", "true") else "fail" if val in ("FAIL", "false") else "hold" if val == "HOLD" else "value"
+            badges.append((f"{key}={val}", tag))
+        for idx, (text, tag) in enumerate(badges):
+            widget.insert("end", text + ("    " if idx < len(badges) - 1 else "\n"), tag)
+        line(f"fairbench_director.dll SHA-256: {strip.get('fairbench_director.dll SHA-256', '—')}", "muted")
+        line(f"Active Timeline SHA-256: {strip.get('Active Timeline SHA-256', '—')}", "muted")
+        line(f"Director Mode: {strip.get('directorMode', '—')}    Active Timeline: {strip.get('Active Timeline JSON', '—')}", "muted")
+        widget.configure(state="disabled")
 
     def draw(self):
         self.render_gate_summary()
