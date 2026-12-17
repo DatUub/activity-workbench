@@ -14,12 +14,16 @@ param(
     [string]$RepoPath = '',
     [ValidateSet('auto', 'larp', 'victory')][string]$Family = 'auto',
     [string]$Prefix = '',
+    [string[]]$Prefixes = @(),
     [string]$PlayScript = '',
     [int]$PassDurationSec = 90,
     [int]$WorldTimeoutSec = 2400,
     [int]$StallThresholdSec = 15,
     [int[]]$Passes = @(0, 1, 2, 3),
-    [string[]]$TitleArgs = @('-skipToIIS'),
+    [string[]]$TitleArgs = @(),
+    [string[]]$LaunchArgs = @(),
+    [object]$SettingsIni = $true,
+    [string[]]$MenuDismiss = @(),
     [string]$RuntimeDir = '',
     [string]$CacheDir = '',
     [string]$StudioZipDir = '',
@@ -28,6 +32,7 @@ param(
     [switch]$AllowNoEtw,
     [switch]$SkipColdCacheWipe,
     [switch]$NoInput,
+    [switch]$NoLegacyFamilyDefaults,
     [string]$DirectorDll = '',
     [string]$TimelineDir = '',
     [switch]$NoDirector
@@ -348,6 +353,94 @@ function Send-KeyTap([byte]$vk, [int]$holdMs = 120) {
     try { Start-Sleep -Milliseconds ([math]::Max(80, $holdMs)) } finally { Send-KeyUp $vk }
 }
 
+function ConvertTo-SettingBool([object]$Value, [bool]$Default = $true) {
+    if ($null -eq $Value) { return $Default }
+    if ($Value -is [bool]) { return [bool]$Value }
+    $text = "$Value".Trim().ToLowerInvariant()
+    if ($text -in @('1', 'true', 'yes', 'on')) { return $true }
+    if ($text -in @('0', 'false', 'no', 'off')) { return $false }
+    return $Default
+}
+
+function ConvertTo-StringList([object]$Value) {
+    $items = New-Object System.Collections.Generic.List[string]
+    if ($null -eq $Value) { return ,@() }
+    if ($Value -is [string]) {
+        $text = $Value.Trim()
+        if ($text.StartsWith('[')) {
+            try {
+                $parsed = $text | ConvertFrom-Json
+                foreach ($entry in @($parsed)) { if ($null -ne $entry) { $items.Add([string]$entry) } }
+                return ,@($items.ToArray())
+            } catch { }
+        }
+        if ($text) { $items.Add($text) }
+    } elseif ($Value -is [System.Collections.IEnumerable]) {
+        foreach ($entry in $Value) { if ($null -ne $entry) { $items.Add([string]$entry) } }
+    } else {
+        $items.Add([string]$Value)
+    }
+    return ,@($items.ToArray())
+}
+
+function Normalize-PrefixList([object]$Value) {
+    $out = New-Object System.Collections.Generic.List[string]
+    foreach ($item in @(ConvertTo-StringList $Value)) {
+        foreach ($part in ("$item" -split ',')) {
+            $norm = ($part.Trim() -replace '[^A-Za-z0-9_]', '_').ToUpperInvariant()
+            if ($norm -and -not $out.Contains($norm)) { $out.Add($norm) }
+        }
+    }
+    return ,@($out.ToArray())
+}
+
+function Get-OptionalProperty($Obj, [string[]]$Names) {
+    if ($null -eq $Obj) { return $null }
+    foreach ($name in $Names) {
+        $prop = $Obj.PSObject.Properties[$name]
+        if ($prop) { return $prop.Value }
+    }
+    return $null
+}
+
+function Get-DetectedPrefixes([string]$exeFull, [string]$fam, $buildInfoHint = $null) {
+    $out = New-Object System.Collections.Generic.List[string]
+    if ($buildInfoHint) {
+        $envPrefix = Get-OptionalProperty $buildInfoHint @('envPrefix')
+        if ("$envPrefix") {
+            $norm = ("$envPrefix" -replace '[^A-Za-z0-9_]', '_').ToUpperInvariant()
+            if ($norm -and -not $out.Contains($norm)) { $out.Add($norm) }
+        }
+        $prefixes = Get-OptionalProperty $buildInfoHint @('prefixes')
+        if ($null -ne $prefixes) {
+            foreach ($p in @(Normalize-PrefixList $prefixes)) {
+                if ($p -and -not $out.Contains($p)) { $out.Add($p) }
+            }
+        }
+    }
+    if ($out.Count -gt 0) { return ,@($out.ToArray()) }
+    $single = Get-DetectedPrefix $exeFull $fam $buildInfoHint
+    if ($single) { return ,@($single) }
+    return ,@()
+}
+
+function ConvertTo-VirtualKey([string]$Name) {
+    $k = "$Name".Trim().ToLowerInvariant()
+    if ($k -in @('esc', 'escape')) { return 0x1B }
+    if ($k -in @('enter', 'return')) { return 0x0D }
+    if ($k -eq 'tab') { return 0x09 }
+    if ($k -eq 'space') { return 0x20 }
+    if ($k -eq 'up') { return 0x26 }
+    if ($k -eq 'down') { return 0x28 }
+    if ($k -eq 'left') { return 0x25 }
+    if ($k -eq 'right') { return 0x27 }
+    if ($k.Length -eq 1) {
+        $ch = [int][char]::ToUpperInvariant($k[0])
+        if (($ch -ge 48 -and $ch -le 57) -or ($ch -ge 65 -and $ch -le 90)) { return $ch }
+    }
+    return -1
+}
+
 function Send-MouseMoveRel([int]$dx, [int]$dy = 0) {
     if ($dx -eq 0 -and $dy -eq 0) { return }
     try { [FairBenchWin]::mouse_event(0x0001, $dx, $dy, 0, [UIntPtr]::Zero) } catch { }
@@ -480,7 +573,35 @@ function Write-ResultsScreenArtifacts {
     $cpuModel = ''; $sysMemMb = 0; $gpuMemMb = 0
     try { $cpu = Get-CimInstance Win32_Processor -ErrorAction SilentlyContinue | Select-Object -First 1; if ($cpu) { $cpuModel = "$($cpu.Name)".Trim() } } catch { }
     try { $cs = Get-CimInstance Win32_ComputerSystem -ErrorAction SilentlyContinue | Select-Object -First 1; if ($cs -and $cs.TotalPhysicalMemory) { $sysMemMb = [math]::Round([double]$cs.TotalPhysicalMemory / 1MB) } } catch { }
-    try { $gpu = Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | Where-Object { $_.Name -match 'NVIDIA|AMD|Radeon|GeForce|Intel' } | Select-Object -First 1; if ($gpu -and $gpu.AdapterRAM) { $gpuMemMb = [math]::Round([double]$gpu.AdapterRAM / 1MB) } } catch { }
+    # Prefer real API total VRAM (nvidia-smi / amd-smi / registry qwMemorySize) over the 32-bit WMI AdapterRAM cap.
+    if (Get-Command nvidia-smi -ErrorAction SilentlyContinue) {
+        try {
+            $nvTotal = (& nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits 2>$null | Select-Object -First 1)
+            if ("$nvTotal" -match '^\s*(\d+)') { $gpuMemMb = [int]$Matches[1] }
+        } catch { }
+    }
+    if (-not $gpuMemMb -and (Get-Command amd-smi -ErrorAction SilentlyContinue)) {
+        $amdOut = [IO.Path]::GetTempFileName(); $amdErr = [IO.Path]::GetTempFileName(); $amdProc = $null
+        try {
+            $amdProc = Start-Process -FilePath (Get-Command amd-smi).Path -ArgumentList @('metric', '--gpu', '0', '--mem-usage', '--json') -NoNewWindow -PassThru -RedirectStandardOutput $amdOut -RedirectStandardError $amdErr -ErrorAction Stop
+            if ($amdProc.WaitForExit(2000)) {
+                if ($amdProc.ExitCode -eq 0) {
+                    $amdJson = Get-Content -LiteralPath $amdOut -Raw -ErrorAction SilentlyContinue | ConvertFrom-Json
+                    $flat = $amdJson | ConvertTo-Json -Depth 8 -Compress
+                    if ($flat -match '"total[^"]*":\s*([\d.]+)') { $gpuMemMb = [int]$Matches[1]; if ($gpuMemMb -gt 1048576) { $gpuMemMb = [math]::Round($gpuMemMb / 1MB) } }
+                }
+            } else { try { $amdProc.Kill() } catch { } }
+        } catch { } finally { Remove-Item -LiteralPath $amdOut, $amdErr -Force -ErrorAction SilentlyContinue }
+    }
+    if (-not $gpuMemMb) {
+        try { $gpu = Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | Where-Object { $_.Name -match 'NVIDIA|AMD|Radeon|GeForce|Intel' } | Select-Object -First 1; if ($gpu -and $gpu.AdapterRAM) { $gpuMemMb = [math]::Round([double]$gpu.AdapterRAM / 1MB) } } catch { }
+    }
+    if (-not $gpuMemMb -or $gpuMemMb -eq 4095 -or $gpuMemMb -eq 4096) {
+        try {
+            $qKeys = Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}\0*' -Name HardwareInformation.qwMemorySize -ErrorAction SilentlyContinue
+            foreach ($qk in @($qKeys)) { $qMem = $qk.'HardwareInformation.qwMemorySize'; if ($qMem -and [double]$qMem -gt 0) { $qMb = [math]::Round([double]$qMem / 1MB); if ($qMb -gt $gpuMemMb) { $gpuMemMb = [int]$qMb } } }
+        } catch { }
+    }
     if (-not $gpuMemMb -and $manifest.gpuMemoryMb) { $gpuMemMb = [int]$manifest.gpuMemoryMb }
     $os = Get-CimInstance Win32_OperatingSystem -ErrorAction SilentlyContinue | Select-Object -First 1
     $gate = $null
@@ -499,6 +620,8 @@ function Write-ResultsScreenArtifacts {
     $texQ = if ($cfg.settingsIni.texture_quality) { "$($cfg.settingsIni.texture_quality)" } else { "$($cfg.switches | Where-Object { $_.name -eq 'TEXTURE_DETAIL' } | ForEach-Object { $_.value })" }
     $maxFpsSetting = if ($cfg.frameRate) { [string]$cfg.frameRate } else { "$($cfg.settingsIni.frame_rate)" }
     $totalTimeOut = [math]::Round($totalTime, 2)
+    $gameVersion = [string]$manifest.commitId
+    if ($gameVersion -match '^[vV]+') { $gameVersion = 'v' + ($gameVersion -replace '^[vV]+', '') } elseif ($gameVersion -match '^\d') { $gameVersion = "v$gameVersion" }
     $perPass = @($metrics | ForEach-Object {
         [ordered]@{ pass = $_.pass; avgFps = $_.avgFps; minFps = $_.minFps; maxFps = $_.maxFps; low1Fps = $_.low1Fps; low01Fps = $_.low01Fps; frames = $_.frames; timeSec = [math]::Round($_.timeSec, 2); status = $_.status }
     })
@@ -517,7 +640,7 @@ function Write-ResultsScreenArtifacts {
             'Per-Pass Breakdown' = $perPass
         }
         systemSpecification = [ordered]@{
-            'Game Version' = "v$($manifest.commitId)"
+            'Game Version' = $gameVersion
             'Build Commit & Tag' = "$($manifest.buildName) @ $($manifest.commitId)"
             'GPU Model' = [string]$manifest.gpuName
             'GPU Memory (MB)' = $gpuMemMb
@@ -901,7 +1024,46 @@ $buildInfoHint = $null
 if (-not $BuildName) { $BuildName = $exeStem }
 $buildInfoHint = Get-SiblingBuildInfo $ExePath $BuildName
 $detectedFamily = if ($Family -ne 'auto') { $Family } else { Get-DetectedFamily $ExePath $buildInfoHint }
-$detectedPrefix = if ($Prefix) { ($Prefix -replace '[^A-Za-z0-9_]', '_').ToUpperInvariant() } else { Get-DetectedPrefix $ExePath $detectedFamily $buildInfoHint }
+$detectedPrefixes = @()
+if ($Prefixes -and @($Prefixes).Count -gt 0) { $detectedPrefixes = @(Normalize-PrefixList $Prefixes) }
+if ($detectedPrefixes.Count -eq 0 -and $Prefix -and "$Prefix".Trim()) { $detectedPrefixes = @(Normalize-PrefixList @($Prefix)) }
+if ($detectedPrefixes.Count -eq 0) { $detectedPrefixes = @(Get-DetectedPrefixes $ExePath $detectedFamily $buildInfoHint) }
+if ($detectedPrefixes.Count -eq 0) {
+    $fallbackPrefix = Get-DetectedPrefix $ExePath $detectedFamily $buildInfoHint
+    if ($fallbackPrefix) { $detectedPrefixes = @($fallbackPrefix) }
+}
+$detectedPrefix = if ($detectedPrefixes.Count -gt 0) { $detectedPrefixes[0] } else { Get-DetectedPrefix $ExePath $detectedFamily $buildInfoHint }
+$effectiveSettingsIni = if ($PSBoundParameters.ContainsKey('SettingsIni')) {
+    ConvertTo-SettingBool $SettingsIni $true
+} else {
+    $biSettingsIni = Get-OptionalProperty $buildInfoHint @('settings_ini', 'settingsIni')
+    if ($null -ne $biSettingsIni) { ConvertTo-SettingBool $biSettingsIni $true } else { $true }
+}
+$effectiveTitleArgs = @()
+if ($PSBoundParameters.ContainsKey('TitleArgs')) {
+    $effectiveTitleArgs = @(ConvertTo-StringList $TitleArgs)
+} elseif ($buildInfoHint) {
+    $biTitleArgs = Get-OptionalProperty $buildInfoHint @('title_args', 'titleArgs')
+    if ($null -ne $biTitleArgs) {
+        $effectiveTitleArgs = @(ConvertTo-StringList $biTitleArgs)
+    } elseif (-not $NoLegacyFamilyDefaults -and "$($buildInfoHint.family)" -eq 'larp') {
+        $effectiveTitleArgs = @('-skipToIIS')
+    }
+}
+$effectiveLaunchArgs = @()
+if ($PSBoundParameters.ContainsKey('LaunchArgs')) {
+    $effectiveLaunchArgs = @(ConvertTo-StringList $LaunchArgs)
+} elseif ($buildInfoHint) {
+    $biLaunchArgs = Get-OptionalProperty $buildInfoHint @('launch_args', 'launchArgs')
+    if ($null -ne $biLaunchArgs) { $effectiveLaunchArgs = @(ConvertTo-StringList $biLaunchArgs) }
+}
+$effectiveMenuDismiss = @()
+if ($PSBoundParameters.ContainsKey('MenuDismiss')) {
+    $effectiveMenuDismiss = @(ConvertTo-StringList $MenuDismiss)
+} elseif ($buildInfoHint) {
+    $biMenuDismiss = Get-OptionalProperty $buildInfoHint @('menu_dismiss', 'menuDismiss')
+    if ($null -ne $biMenuDismiss) { $effectiveMenuDismiss = @(ConvertTo-StringList $biMenuDismiss) }
+}
 $safeBuild = ($BuildName -replace '[^A-Za-z0-9._-]', '_')
 
 if (-not $CommitId -and $RepoPath -and (Test-Path -LiteralPath $RepoPath)) {
@@ -975,6 +1137,11 @@ $manifest = [ordered]@{
     commitId        = $CommitId
     family          = $detectedFamily
     envPrefix       = $detectedPrefix
+    envPrefixes     = @($detectedPrefixes)
+    settingsIni     = [bool]$effectiveSettingsIni
+    titleArgs       = @($effectiveTitleArgs)
+    launchArgs      = @($effectiveLaunchArgs)
+    menuDismiss     = @($effectiveMenuDismiss)
     exePath         = $ExePath
     exeSizeBytes    = $exeItem.Length
     exeSha256       = $exeSha
@@ -1049,7 +1216,7 @@ Clear-OrphanEtw
 
 Write-Host "=== FairBench-Kit Run: $runId ===" -ForegroundColor Cyan
 Write-Host "Exe: $ExePath ($exeSha)"
-Write-Host "Profile: $Profile ($($cfg.resolution)) | Prefix: $detectedPrefix | Passes: $($Passes -join ',')"
+Write-Host "Profile: $Profile ($($cfg.resolution)) | Prefix: $detectedPrefix | Prefixes: $($detectedPrefixes -join ',') | Passes: $($Passes -join ',')"
 
 # ==============================================================================
 # Execution Loop inside try / catch / finally (Fail-Fast + Guaranteed Packaging)
@@ -1110,13 +1277,17 @@ try {
             New-Item -ItemType Directory -Force -Path $stage7952 | Out-Null
             Copy-Item -Path "$($sm.dir)\7952987A\*" -Destination $stage7952 -Recurse -Force
 
-            # Make save slot blobs read-only in staging too, while writing locked settings.ini
+            # Make save slot blobs read-only in staging too, while writing locked settings.ini when enabled
             Get-ChildItem -LiteralPath (Join-Path $stage7952 'saves') -Recurse -File -ErrorAction SilentlyContinue | ForEach-Object { $_.IsReadOnly = $true }
-            $iniPath = Join-Path $stage7952 'settings.ini'
-            if (Test-Path -LiteralPath $iniPath) { (Get-Item -LiteralPath $iniPath).IsReadOnly = $false }
-            $iniLines = foreach ($prop in $cfg.settingsIni.PSObject.Properties) { "$($prop.Name)=$($prop.Value)" }
-            $iniLines | Set-Content -LiteralPath $iniPath -Encoding ascii
-            (Get-Item -LiteralPath $iniPath).IsReadOnly = $true
+            if ($effectiveSettingsIni) {
+                $iniPath = Join-Path $stage7952 'settings.ini'
+                if (Test-Path -LiteralPath $iniPath) { (Get-Item -LiteralPath $iniPath).IsReadOnly = $false }
+                $iniLines = foreach ($prop in $cfg.settingsIni.PSObject.Properties) { "$($prop.Name)=$($prop.Value)" }
+                $iniLines | Set-Content -LiteralPath $iniPath -Encoding ascii
+                (Get-Item -LiteralPath $iniPath).IsReadOnly = $true
+            } else {
+                Write-Host "  settings.ini override disabled for this run" -ForegroundColor DarkGray
+            }
         } catch {
             $errMsg = "Setup/save-restore failed: $($_.Exception.Message)"
             Write-Host "  SETUP_FAILED: $errMsg" -ForegroundColor Red
@@ -1140,9 +1311,8 @@ try {
         $psi.RedirectStandardError = $true
 
         $argTokens = @('run', "`"$GameExe`"", '--execute', '--console', $Profile)
-        if ($detectedFamily -eq 'larp' -and $TitleArgs.Count -gt 0) {
-            $argTokens += @('--') + $TitleArgs
-        }
+        if ($effectiveLaunchArgs.Count -gt 0) { $argTokens += @($effectiveLaunchArgs) }
+        if ($effectiveTitleArgs.Count -gt 0) { $argTokens += @('--') + @($effectiveTitleArgs) }
         $psi.Arguments = ($argTokens -join ' ')
 
         # Wipe all fork-specific env prefixes unless in published play.ps1 allowlist
@@ -1170,26 +1340,30 @@ try {
                 $appliedEnvVars[$k] = $v
             }
         }
-        foreach ($sw in $cfg.switches) {
-            & $setEnv "${detectedPrefix}_$($sw.name)" ([string]$sw.value)
-        }
-        & $setEnv "${detectedPrefix}_RESOLUTION" ([string]$cfg.resolution)
-        & $setEnv "${detectedPrefix}_DEVICE_TYPE" ([string]$cfg.deviceType)
-        & $setEnv "${detectedPrefix}_DATA_DIR" $stageDataDir
-        & $setEnv "${detectedPrefix}_CACHE_DIR" $workCacheDir
-        & $setEnv "${detectedPrefix}_CONTROLS" 'mnk'
-        & $setEnv "${detectedPrefix}_NO_MODS" '1'
-        & $setEnv "${detectedPrefix}_MFG_UNLOCKER" '0'
-        & $setEnv "${detectedPrefix}_NVPROFILE" '0'
-        & $setEnv "${detectedPrefix}_SUBRENDER_WORKERS" '8'
         $bindFile = Join-Path (Split-Path -Parent $KitRoot) 'activity-bench-test-kit-3\builds\bindings.ini'
-        if (Test-Path -LiteralPath $bindFile) { & $setEnv "${detectedPrefix}_MNK_BINDINGS" $bindFile }
+        foreach ($pfx in $detectedPrefixes) {
+            foreach ($sw in $cfg.switches) {
+                & $setEnv "${pfx}_$($sw.name)" ([string]$sw.value)
+            }
+            & $setEnv "${pfx}_RESOLUTION" ([string]$cfg.resolution)
+            & $setEnv "${pfx}_DEVICE_TYPE" ([string]$cfg.deviceType)
+            & $setEnv "${pfx}_DATA_DIR" $stageDataDir
+            & $setEnv "${pfx}_CACHE_DIR" $workCacheDir
+            & $setEnv "${pfx}_CONTROLS" 'mnk'
+            & $setEnv "${pfx}_NO_MODS" '1'
+            & $setEnv "${pfx}_MFG_UNLOCKER" '0'
+            & $setEnv "${pfx}_NO_MFG_UNLOCKER" '1'
+            & $setEnv "${pfx}_NVPROFILE" '0'
+            & $setEnv "${pfx}_NZPROFILE" '0'
+            & $setEnv "${pfx}_SUBRENDER_WORKERS" '8'
+            if (Test-Path -LiteralPath $bindFile) { & $setEnv "${pfx}_MNK_BINDINGS" $bindFile }
 
-        if ($RuntimeDir -and (Test-Path -LiteralPath $RuntimeDir)) {
-            if (Test-Path -LiteralPath (Join-Path $RuntimeDir 'dlss')) { & $setEnv "${detectedPrefix}_DLSS_PATH" (Join-Path $RuntimeDir 'dlss') }
-            if (Test-Path -LiteralPath (Join-Path $RuntimeDir 'fsr')) { & $setEnv "${detectedPrefix}_FSR_PATH" (Join-Path $RuntimeDir 'fsr') }
-            if (Test-Path -LiteralPath (Join-Path $RuntimeDir 'streamline')) { & $setEnv "${detectedPrefix}_STREAMLINE_DIR" (Join-Path $RuntimeDir 'streamline') }
-            if (Test-Path -LiteralPath (Join-Path $RuntimeDir 'SDL3.dll')) { & $setEnv "${detectedPrefix}_SDL_PATH" $RuntimeDir }
+            if ($RuntimeDir -and (Test-Path -LiteralPath $RuntimeDir)) {
+                if (Test-Path -LiteralPath (Join-Path $RuntimeDir 'dlss')) { & $setEnv "${pfx}_DLSS_PATH" (Join-Path $RuntimeDir 'dlss') }
+                if (Test-Path -LiteralPath (Join-Path $RuntimeDir 'fsr')) { & $setEnv "${pfx}_FSR_PATH" (Join-Path $RuntimeDir 'fsr') }
+                if (Test-Path -LiteralPath (Join-Path $RuntimeDir 'streamline')) { & $setEnv "${pfx}_STREAMLINE_DIR" (Join-Path $RuntimeDir 'streamline') }
+                if (Test-Path -LiteralPath (Join-Path $RuntimeDir 'SDL3.dll')) { & $setEnv "${pfx}_SDL_PATH" $RuntimeDir }
+            }
         }
 
         # 3. Launch target process with unbuffered log pump
@@ -1279,6 +1453,8 @@ try {
         $lastTelemetryVram = -1
         $winProc = $null
         $nextEnterUtc = ([DateTime]::UtcNow).AddSeconds(12)
+        $nextMenuDismissSec = 10.0
+        $menuDismissIndex = 0
         $wDown = $false
         $nextMoveNudge = 0.0
         $passAborted = $false
@@ -1402,6 +1578,21 @@ try {
                     $stopReason = $why
                     $passAborted = $true
                     break
+                } elseif (-not $NoInput -and $effectiveMenuDismiss.Count -gt 0 -and $menuDismissIndex -lt $effectiveMenuDismiss.Count -and $elapsedSec -ge $nextMenuDismissSec -and $draws -ge 0 -and $draws -lt 50) {
+                    $dismissKey = [string]$effectiveMenuDismiss[$menuDismissIndex]
+                    $dismissVk = ConvertTo-VirtualKey $dismissKey
+                    if ($dismissVk -lt 0) {
+                        Write-Host "  Menu dismiss: ignoring unknown key '$dismissKey'" -ForegroundColor Yellow
+                        $menuDismissIndex++
+                        $nextMenuDismissSec = $elapsedSec + 1
+                    } elseif (Focus-Window $winProc) {
+                        Send-KeyTap ([byte]$dismissVk) 120
+                        Write-Host ("  Menu dismiss: sent {0} (vk=0x{1:X2}) [{2}/{3}]" -f $dismissKey, [int]$dismissVk, ($menuDismissIndex + 1), $effectiveMenuDismiss.Count) -ForegroundColor DarkGray
+                        $menuDismissIndex++
+                        $nextMenuDismissSec = $elapsedSec + 3
+                    } else {
+                        $nextMenuDismissSec = $elapsedSec + 2
+                    }
                 } elseif (-not $NoInput -and $nowUtc -ge $nextEnterUtc -and $draws -ge 0 -and $draws -lt 50) {
                     if (Focus-Window $winProc) { Send-KeyTap 0x0D 120 }
                     $nextEnterUtc = $nowUtc.AddSeconds(8)

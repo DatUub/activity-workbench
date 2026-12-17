@@ -1214,32 +1214,54 @@ def detect_build_family(exe_path="", source="", name="", info=None):
     return "larp"
 
 
-def detect_env_prefix(exe_path="", source="", name="", info=None):
+def _normalize_env_prefixes(values):
+    out = []
+    def add(value):
+        for part in str(value or "").split(","):
+            norm = re.sub(r"[^A-Za-z0-9_]", "_", part.strip()).upper()
+            if norm and norm not in out:
+                out.append(norm)
+    if isinstance(values, (list, tuple, set)):
+        for value in values:
+            add(value)
+    else:
+        add(values)
+    return out
+
+
+def detect_env_prefixes(exe_path="", source="", name="", info=None):
     if isinstance(info, dict):
+        values = []
         if str(info.get("envPrefix") or "").strip():
-            return re.sub(r"[^A-Za-z0-9_]", "_", str(info["envPrefix"]).strip()).upper()
+            values.append(info.get("envPrefix"))
         prefixes = info.get("prefixes")
-        if isinstance(prefixes, list):
-            for prefix in prefixes:
-                if str(prefix or "").strip():
-                    return re.sub(r"[^A-Za-z0-9_]", "_", str(prefix).strip()).upper()
+        if isinstance(prefixes, (list, tuple)):
+            values.extend(prefixes)
+        elif prefixes:
+            values.append(prefixes)
+        normalized = _normalize_env_prefixes(values)
+        if normalized:
+            return normalized
     leaf = Path(str(exe_path or name or "")).stem.upper()
     for prefix in ("MOTHERCORE", "CLANCY", "OREOMC", "OREO", "AURA", "XCL", "KAIXA", "VICTYX", "VICTORY"):
         if prefix.lower() in leaf.lower():
-            return prefix
+            return [prefix]
     text = " ".join([str(source or ""), str(exe_path or ""), str(name or "")]).lower()
     if re.search(r"victory|vertex|qfv|revive|vesper|hyphen|miranda|foxhound|leila|echidna", text):
-        return "VICTORY"
+        return ["VICTORY"]
     if "mothercore" in text:
-        return "MOTHERCORE"
+        return ["MOTHERCORE"]
     if "clancy" in text:
-        return "CLANCY"
+        return ["CLANCY"]
     if "kaixabank" in text or "kaixa" in text:
-        return "KAIXABANK"
+        return ["KAIXABANK"]
     if "funk" in text:
-        return "FUNK_LARP"
-    return "LARP"
+        return ["FUNK_LARP"]
+    return ["LARP"]
 
+
+def detect_env_prefix(exe_path="", source="", name="", info=None):
+    return detect_env_prefixes(exe_path, source=source, name=name, info=info)[0]
 
 def detect_local_build_exe(path):
     target = Path(path).resolve()
@@ -2559,13 +2581,49 @@ def build_fairbench_params(project, item=None, fairbench_root=None):
     info = resolved["info"] if resolved else {}
     if reason := unsafe_build_reason(slug or exe.stem, item.get("source") or info.get("source") or ""):
         raise ValueError(reason)
-    prefix = detect_env_prefix(str(exe), source=item.get("source", ""), name=item.get("name") or slug, info=info)
+    prefixes = detect_env_prefixes(str(exe), source=item.get("source", ""), name=item.get("name") or slug, info=info)
+    prefix = prefixes[0]
     family = detect_build_family(str(exe), source=item.get("source", ""), name=item.get("name") or slug, info=info)
     profile = normalize_profile(item.get("profile") or project.get("profile") or "series-s")
     build_name = item.get("name") or (resolved["name"] if resolved else exe.stem) or slug or exe.stem
     commit = item.get("revision") or info.get("commit") or info.get("version") or project.get("ref") or "unknown"
     params = {"ExePath": str(exe), "GameExe": str(game), "Profile": profile,
-              "BuildName": str(build_name), "CommitId": str(commit), "Prefix": prefix}
+              "BuildName": str(build_name), "CommitId": str(commit), "Prefix": prefix,
+              "Prefixes": prefixes}
+    bench_profile = None
+    for candidate in (item, project):
+        if isinstance(candidate, dict) and isinstance(candidate.get("bench_profile"), dict):
+            bench_profile = candidate["bench_profile"]
+            break
+    if bench_profile is None and isinstance(project, dict):
+        registry = project.get("build_registry")
+        if isinstance(registry, dict):
+            record = registry.get(slug)
+            if isinstance(record, dict):
+                if isinstance(record.get("bench_profile"), dict):
+                    bench_profile = record["bench_profile"]
+                elif isinstance(record.get("benchProfile"), dict):
+                    bench_profile = record["benchProfile"]
+    if isinstance(bench_profile, dict):
+        params["NoLegacyFamilyDefaults"] = True
+        bp_prefixes = _normalize_env_prefixes(bench_profile.get("prefixes"))
+        if bp_prefixes:
+            params["Prefixes"] = bp_prefixes
+            params["Prefix"] = bp_prefixes[0]
+        for param_key, keys in (("TitleArgs", ("title_args", "titleArgs")),
+                                ("LaunchArgs", ("launch_args", "launchArgs")),
+                                ("MenuDismiss", ("menu_dismiss", "menuDismiss"))):
+            value = next((bench_profile[k] for k in keys if k in bench_profile), None)
+            if isinstance(value, (list, tuple)):
+                params[param_key] = [str(v) for v in value]
+            elif isinstance(value, str) and value.strip():
+                params[param_key] = value
+        settings_value = next((bench_profile[k] for k in ("settings_ini", "settingsIni") if k in bench_profile), None)
+        if settings_value is not None:
+            if isinstance(settings_value, str):
+                params["SettingsIni"] = settings_value.strip().lower() in ("1", "true", "yes", "on")
+            else:
+                params["SettingsIni"] = bool(settings_value)
     runtime = project.get("runtime_dir") or (exe.parent if (exe.parent / "SDL3.dll").is_file() else "")
     if runtime:
         params["RuntimeDir"] = str(runtime)
