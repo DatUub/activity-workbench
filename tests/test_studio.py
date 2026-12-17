@@ -649,12 +649,12 @@ class StudioTests(unittest.TestCase):
         self.assertEqual(core.parse_semver("v0.1.2"), (0, 1, 2, 0))
         self.assertLess(core.parse_semver("0.1.1"), core.parse_semver("v0.1.2"))
         self.assertIsNone(core.parse_semver("not-a-version"))
-        self.assertEqual(core.parse_semver("0.1.3-beta.1"), (0, 1, 3, 0))
-        self.assertLess(core.version_key("0.1.3-beta.1"), core.version_key("0.1.3-beta.2"))
-        self.assertLess(core.version_key("0.1.3-beta.2"), core.version_key("0.1.3"))
-        self.assertLess(core.version_key("0.1.2"), core.version_key("0.1.3-beta.1"))
-        self.assertIs(core.is_prerelease_version("0.1.3-beta.1"), True)
-        self.assertIs(core.is_prerelease_version("0.1.3"), False)
+        self.assertEqual(core.parse_semver("0.3.0-beta.1"), (0, 3, 0, 0))
+        self.assertLess(core.version_key("0.3.0-beta.1"), core.version_key("0.3.0-beta.2"))
+        self.assertLess(core.version_key("0.3.0-beta.2"), core.version_key("0.3.0"))
+        self.assertLess(core.version_key("0.2.1"), core.version_key("0.3.0-beta.1"))
+        self.assertIs(core.is_prerelease_version("0.3.0-beta.1"), True)
+        self.assertIs(core.is_prerelease_version("0.3.0"), False)
         self.assertIs(core.is_prerelease_version("not-a-version"), False)
 
         sha = "a" * 64
@@ -997,10 +997,10 @@ class StudioTests(unittest.TestCase):
         self.assertNotIn("'-fSL',", script)
 
     def test_parse_semver_four_segment(self):
-        self.assertEqual(core.parse_semver("0.1.3.1"), (0, 1, 3, 1))
-        self.assertGreater(core.version_key("0.1.3.1"), core.version_key("0.1.3"))
-        self.assertLess(core.version_key("0.1.3.1"), core.version_key("0.1.4"))
-        self.assertEqual(core.parse_semver("0.1.3.1-beta.1"), (0, 1, 3, 1))
+        self.assertEqual(core.parse_semver("0.3.0.1"), (0, 3, 0, 1))
+        self.assertGreater(core.version_key("0.3.0.1"), core.version_key("0.3.0"))
+        self.assertLess(core.version_key("0.3.0.1"), core.version_key("0.3.1"))
+        self.assertEqual(core.parse_semver("0.3.0.1-beta.1"), (0, 3, 0, 1))
 
     def test_open_path_stringifies(self):
         if not core.WINDOWS:
