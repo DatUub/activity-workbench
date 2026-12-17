@@ -44,6 +44,36 @@ class FakeResponse:
 
 
 class StudioTests(unittest.TestCase):
+    def test_imported_runner_kit_can_reuse_and_register_an_installed_build(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            root = base / "kit"
+            (root / "builds" / "_template").mkdir(parents=True)
+            (root / "lib").mkdir()
+            (root / "builds" / "_template" / "runner.json").touch()
+            (root / "lib" / "kit.ps1").touch()
+            (root / "builds" / "catalog.txt").write_text(
+                "sample|Sample|https://example.com/sample|HEAD|NVIDIA|Sample\n", encoding="utf-8")
+            (root / "queue.txt").write_text("old|builds/old/runner.json|old||1|2400\n", encoding="utf-8")
+            game = base / "game.exe"
+            game.touch()
+            work = base / "work"
+            (work / "build-info").mkdir(parents=True)
+            (work / "sample-src").mkdir()
+            (work / "sample-src" / "sample.exe").touch()
+            core.write_json(work / "build-info" / "sample.json", {
+                "ready": True, "exe": "sample.exe", "family": "victory"})
+            other_work = base / "other"
+            other_work.mkdir()
+            project = {"mode": "activity", "root": str(root), "game": "", "build_dir": "", "only": "", "code": ""}
+            setup = core.reusable_project_setup(project, [project, {"game": str(game), "build_dir": str(other_work)},
+                                                        {"game": str(game), "build_dir": str(work)}])
+            self.assertEqual(setup, {"game": str(game), "build_dir": str(work), "only": "sample"})
+            project.update(setup)
+            with mock.patch.object(core, "configure_activity", return_value=(root, work)):
+                self.assertEqual(core.prepare_activity_run(project, True), (root, "", "sample"))
+            self.assertEqual(core.queue(root), ["old", "sample"])
+
     def test_hero_veil_keeps_the_legacy_left_edge_blend(self):
         opacity = fade_opacity(100)
         self.assertEqual((opacity[0], opacity[29], opacity[58], opacity[-1]), (255, 64, 0, 0))
@@ -60,7 +90,7 @@ class StudioTests(unittest.TestCase):
                 self.assertEqual(graded.mode, "RGBA")
 
     def test_theme_registry_keeps_the_legacy_palette_and_layout(self):
-        self.assertEqual(list(THEMES), ["Lunar Dark", "Vice City Nights", "Lunar Studio"])
+        self.assertEqual(list(THEMES), ["Lunar Dark", "Vice City Nights", "Lunar Studio", "Crimson Macabre"])
         legacy = THEMES[DEFAULT_THEME]
         self.assertEqual(vars(legacy.palette), {
             "bg": "#101820", "side": "#141e28", "panel": "#1a2632", "line": "#334455",
@@ -84,7 +114,7 @@ class StudioTests(unittest.TestCase):
             self.assertEqual(theme_name(value), value)
 
     def test_theme_palette_and_layout_tokens_are_complete(self):
-        legacy, vice, nebula = THEMES.values()
+        legacy, vice, nebula, macabre = THEMES.values()
         for name, theme in THEMES.items():
             with self.subTest(theme=name):
                 for value in vars(theme.palette).values():
@@ -104,6 +134,7 @@ class StudioTests(unittest.TestCase):
                          ("#150A2E", "#221142", "#35E0FF"))
         self.assertEqual((vice.palette.action_solid, vice.palette.action_pressed), ("#FF3E9A", "#FF8A3D"))
         self.assertEqual(nebula.layout, vice.layout)
+        self.assertEqual((macabre.palette.bg, macabre.palette.action_solid), ("#151311", "#86372E"))
 
     def test_nebula_scene_and_glass_slices(self):
         if ArtImage is None:

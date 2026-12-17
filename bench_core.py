@@ -27,7 +27,7 @@ from datetime import datetime
 from pathlib import Path, PurePosixPath
 from urllib.parse import unquote, urlsplit
 
-APP_VERSION = '0.1.11'
+APP_VERSION = '0.2.0'
 APP_REPO = "ScikuVRC/luna-benchmark-studio"
 APP = Path(__file__).resolve().parent
 BUNDLE = APP / "assets" / "activity-bench-kit.zip"
@@ -215,6 +215,18 @@ def create_custom_kit(name, game_exe=None):
         folder = Path(temporary)
         write_json(folder / "benchkit.json", starter_manifest())
         return import_kit(folder, name, game_exe=game_exe)
+
+
+def inherit_kit_paths(project, previous):
+    game = Path(previous.get("game") or "")
+    if not game.is_absolute() or not game.is_file() or (WINDOWS and game.suffix.lower() != ".exe"):
+        return
+    if not project.get("game"):
+        project["game"] = str(game)
+    previous_work = Path(previous.get("build_dir") or "")
+    if (not project.get("build_dir") and Path(project["game"]) == game
+            and previous_work.is_absolute() and previous_work.is_dir()):
+        project["build_dir"] = str(previous_work)
 
 
 def locate_kit(candidates):
@@ -1855,12 +1867,59 @@ def check_build_update(row, info):
     return current if head and head != commit else None
 
 
+def activity_run_builds(project):
+    root = Path(project["root"])
+    names = queue(root)
+    # Newer kits generate runner.json from an installed build at launch.
+    if (not (root / "builds" / "_template" / "runner.json").is_file()
+            or not (root / "lib" / "kit.ps1").is_file()):
+        return names
+    work = Path(project.get("build_dir") or "")
+    if not work.is_absolute():
+        return names
+    for row in catalog(root):
+        slug = row[0]
+        if slug not in names:
+            info = installed_build(work, slug)
+            if info and detect_build_family(source=row[2], name=row[1], info=info) == "victory":
+                names.append(slug)
+    return names
+
+
+def reusable_project_setup(project, projects):
+    """Find one usable set of saved paths, preferring an already installed build for this kit."""
+    setups = {}
+    for previous in projects:
+        if previous is project:
+            continue
+        candidate = dict(project)
+        inherit_kit_paths(candidate, previous)
+        if not candidate.get("game") or not candidate.get("build_dir"):
+            continue
+        game, work = Path(candidate["game"]), Path(candidate["build_dir"])
+        if not game.is_file() or not work.is_dir() or not (game.is_absolute() and work.is_absolute()):
+            continue
+        installed = []
+        if candidate["mode"] == "activity":
+            installed = [slug for slug in activity_run_builds(candidate) if installed_build(work, slug)]
+        setup = {"game": str(game), "build_dir": str(work)}
+        if not candidate.get("only") and len(installed) == 1:
+            setup["only"] = installed[0]
+        setups[game, work] = (setup, bool(installed))
+    ready = [setup for setup, installed in setups.values() if installed]
+    choices = ready or [setup for setup, _ in setups.values()]
+    return choices[0] if len(choices) == 1 else None
+
+
 def prepare_activity_run(project, fresh):
     root, work = configure_activity(project)
     names = queue(root)
     only = project["only"]
+    register = only and only not in names and only in activity_run_builds(project)
+    if register:
+        names.append(only)
     if not names or (only and only not in names):
-        raise ValueError("Build the selected source before running the benchmark.")
+        raise ValueError("Open Builds and download a build or use Finish setup to register it with this kit.")
     catalog_ids = {row[0] for row in catalog(root)}
     unavailable = [slug for slug in ([only] if only else names)
                    if slug in catalog_ids and not resolve_build(project, slug)]
@@ -1875,6 +1934,9 @@ def prepare_activity_run(project, fresh):
     if code and (not re.fullmatch(r"AV-[A-Z0-9]{4}-[A-Z0-9]{4}", code)
                  or code in {"AV-XXXX-XXXX", "AV-7K3Q-9M2P"}):
         raise ValueError("Enter an actiVIty run code or leave it blank for local testing.")
+    if register:
+        # The kit uses this queue row to generate its runner from build-info.
+        write_queue_entry(root, only, f"{only}|builds/{only}/runner.json|{only}||1|2400|BENCH_DATA_DIR|none")
     return root, code, only
 
 

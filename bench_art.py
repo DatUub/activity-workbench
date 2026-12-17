@@ -6,7 +6,7 @@ from pathlib import Path
 from bench_nebula import nebula_backdrop, nebula_glass, nebula_sky, nebula_slice
 
 try:
-    from PIL import Image, ImageDraw, ImageOps, ImageTk
+    from PIL import Image, ImageChops, ImageDraw, ImageOps, ImageTk
 except ImportError:
     Image = None
 
@@ -23,6 +23,12 @@ REGIONS = {
     "settings": (143, 974, 158, 989),
 }
 
+MACABRE_SPRITES = {"home": (0, 435, 29, 28), "divider": (32, 435, 199, 38), "wax": (240, 435, 146, 161)}
+MACABRE_SPRITES.update({name: (index * 87, 363, 87, 72) for index, name in enumerate((
+    "processor", "graphics", "memory", "os", "builds", "link", "results_icon", "settings",
+    "skull", "key", "terminal", "monitor"))})
+MACABRE_MOTION = {"run": (0, 340, 111, 5), "candle": (111, 96, 124, 10), "sigil": (235, 126, 128, 10)}
+
 
 def desktop_icon(sheet):
     icon = sheet.crop(REGIONS["desktop"]).convert("RGBA")
@@ -36,6 +42,11 @@ class AssetSheet:
     def __init__(self, path):
         self.directory = Path(path).parent
         self.lunar_source = None
+        self.macabre_source = None
+        self._macabre_moulding = None
+        self._macabre_finish = None
+        self._macabre_controls = None
+        self._macabre_photos = {}
         self._lunar_failed = False
         self._photo_cache = {}
         self._nebula_sky = None
@@ -57,7 +68,86 @@ class AssetSheet:
 
     def clear_cache(self):
         self._photo_cache.clear()
+        self._macabre_photos.clear()
         self._nebula_key = self._nebula_scene = None
+
+    def macabre_sprite(self, name, size, frame=0):
+        if Image is None:
+            return None
+        key = name, size, frame
+        if key in self._macabre_photos:
+            return self._macabre_photos[key]
+        if self._macabre_controls is None:
+            try:
+                with Image.open(self.directory / "macabre-controls.png") as atlas:
+                    self._macabre_controls = atlas.convert("RGBA")
+            except OSError:
+                return None
+        if name in MACABRE_MOTION:
+            top, width, height, count = MACABRE_MOTION[name]
+            left = (frame % count) * width
+        else:
+            left, top, width, height = MACABRE_SPRITES[name]
+        sprite = self._macabre_controls.crop((left, top, left + width, top + height))
+        if name != "run":
+            red, green, blue, alpha = sprite.split()
+            peaks = ImageChops.lighter(ImageChops.lighter(red, green), blue)
+            mask = peaks.point(lambda value: max(0, min(255, (value - 33) * 255 // 48)))
+            sprite.putalpha(ImageChops.multiply(alpha, mask))
+        picture = ImageTk.PhotoImage(ImageOps.contain(sprite, size, Image.Resampling.LANCZOS))
+        if len(self._macabre_photos) >= 72:
+            self._macabre_photos.pop(next(iter(self._macabre_photos)))
+        self._macabre_photos[key] = picture
+        return picture
+
+    def macabre_frame(self, size, background, *, corner_size=33, textured=True, lit=False):
+        if Image is None:
+            return None
+        width, height = size
+        corner_size = min(corner_size, width // 2, height // 2)
+        if corner_size < 7:
+            return None
+        if self._macabre_moulding is None:
+            with Image.open(self.directory / "macabre-brass-corner.png") as source:
+                sprite = source.convert("RGBA")
+            # Keep the curled elbow and sample the far end of its straight rail.
+            elbow = sprite.crop((22, 26, 830, 834))
+            rail = sprite.crop((870, 28, 1190, 152))
+            self._macabre_moulding = elbow, rail
+        elbow, rail = self._macabre_moulding
+        surface = Image.new("RGBA", size, background if textured else (0, 0, 0, 0))
+        if textured:
+            if self._macabre_finish is None:
+                with Image.open(self.directory / "crimson-macabre.png") as source:
+                    grain = source.crop((30, 440, 615, 698)).convert("L")
+                self._macabre_finish = ImageOps.autocontrast(grain, cutoff=3)
+            grain = self._macabre_finish.resize(size, Image.Resampling.BILINEAR)
+            r, g, b = (int(background[i:i + 2], 16) for i in (1, 3, 5))
+            low = tuple(max(0, value - delta) for value, delta in zip((r, g, b), (7, 7, 6)))
+            high = tuple(min(255, value + delta) for value, delta in
+                         zip((r, g, b), (50, 19, 8) if lit else (14, 12, 9)))
+            surface = ImageOps.colorize(grain, low, high, mid=(r, g, b), midpoint=145).convert("RGBA")
+            if lit:
+                light = ImageOps.invert(Image.radial_gradient("L")).resize(size, Image.Resampling.BILINEAR)
+                ember = Image.new("RGBA", size, "#DD733A")
+                ember.putalpha(light.point(lambda value: round(value * .40)))
+                surface.alpha_composite(ember)
+        thickness = max(2, round(corner_size * .15))
+        if width > 2 * corner_size:
+            edge = rail.resize((width - 2 * corner_size, thickness), Image.Resampling.LANCZOS)
+            surface.alpha_composite(edge, (corner_size, 0))
+            surface.alpha_composite(ImageOps.flip(edge), (corner_size, height - thickness))
+        if height > 2 * corner_size:
+            edge = rail.transpose(Image.Transpose.TRANSPOSE)
+            edge = edge.resize((thickness, height - 2 * corner_size), Image.Resampling.LANCZOS)
+            surface.alpha_composite(edge, (0, corner_size))
+            surface.alpha_composite(ImageOps.mirror(edge), (width - thickness, corner_size))
+        corner = elbow.resize((corner_size, corner_size), Image.Resampling.LANCZOS)
+        surface.alpha_composite(corner, (0, 0))
+        surface.alpha_composite(ImageOps.mirror(corner), (width - corner_size, 0))
+        surface.alpha_composite(ImageOps.flip(corner), (0, height - corner_size))
+        surface.alpha_composite(corner.rotate(180), (width - corner_size, height - corner_size))
+        return ImageTk.PhotoImage(surface)
 
     def _load_lunar_source(self):
         if self.lunar_source is None and not self._lunar_failed:
@@ -109,7 +199,21 @@ class AssetSheet:
         return self._nebula_key[3]
 
     def _make_photo(self, name, size, *, background=None, tint=None, recolor=False):
-        if name == "lunar_orbit":
+        if name == "macabre_crest":
+            if Image is None:
+                return tk.PhotoImage(file=self.directory / "macabre-crest.png").subsample(8)
+            with Image.open(self.directory / "macabre-crest.png") as source:
+                picture = ImageOps.contain(source, size, Image.Resampling.LANCZOS)
+            return ImageTk.PhotoImage(picture)
+        if name == "crimson_macabre":
+            if Image is None:
+                return self.tk_photo("hero", size, background, tint, recolor)
+            if self.macabre_source is None:
+                with Image.open(self.directory / "crimson-macabre.png") as source:
+                    self.macabre_source = source.convert("RGBA")
+            photo = ImageOps.fit(self.macabre_source, size, method=Image.Resampling.LANCZOS,
+                                 centering=(.60, .16))
+        elif name == "lunar_orbit":
             try:
                 source = self._load_lunar_source()
                 if Image is None:
@@ -119,13 +223,15 @@ class AssetSheet:
                 self._lunar_failed = True
                 return self._make_photo("hero", size, background=background)
         elif Image is None:
-            return self.tk_photo(name, size, background, tint, recolor)
+            return self.tk_photo("results" if name == "macabre_results" else name, size, background, tint, recolor)
         elif name == "desktop":
             icon = desktop_icon(self.source)
             return ImageTk.PhotoImage(icon.resize(size, Image.Resampling.LANCZOS))
         else:
-            crop = self.source.crop(REGIONS[name])
+            crop = self.source.crop(REGIONS["results" if name == "macabre_results" else name])
             photo = ImageOps.fit(crop, size, Image.Resampling.LANCZOS, centering=(0.55, 0.46))
+            if name == "macabre_results":
+                photo = ImageOps.colorize(photo.convert("L"), "#211916", "#E5CFAB", mid="#89524A").convert("RGBA")
         if tint:
             opacity = photo.convert("L").point(lambda value: max(0, min(255, (value - 35) * 255 // 185)))
             photo = Image.new("RGBA", size, tint)

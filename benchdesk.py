@@ -70,7 +70,15 @@ class Theme:
 
 DEFAULT_THEME = "Lunar Dark"
 LUNAR_THEME = "Lunar Studio"
+MACABRE_THEME = "Crimson Macabre"
 NEBULA_LOGO_STOPS = ((0, "#8B7CF6"), (.52, "#2DD4BF"), (1, "#C9D6E8"))
+NAV_TABS = {
+    "Workspace": ("Home", "home"),
+    "Builds": ("Builds", "builds"),
+    "Results": ("Results", "results_icon"),
+    "Settings": ("Settings", "settings"),
+}
+MACABRE_TAB_CAPTIONS = {"Builds": "Cultist Builds", "Results": "Results & Rituals", "Settings": "Eldritch Settings"}
 THEMES = {
     DEFAULT_THEME: Theme(
         Palette(
@@ -108,6 +116,17 @@ THEMES = {
         ),
         Layout(272, 22, 176, 188, 2, (22, 16), 39, 5, "stacked"),
     ),
+    MACABRE_THEME: Theme(
+        Palette(
+            bg="#151311", side="#1B1815", panel="#241F1B", line="#584735",
+            text="#F5E8D2", muted="#C9BBA7", accent="#D8B784", field="#1A1614",
+            alt="#211B18", select="#482823", button="#312722", danger="#FFB3A8",
+            chart=("#E08675", "#D8B784", "#ACC4AA", "#ADBBD6", "#DCB0BD"),
+            action_text="#FFF2DF", action_hover="#A2493D", action_solid="#86372E",
+            action_pressed="#6F2A23", disabled="#A09282", success="#BCCBB0", warning="#EAC18A",
+        ),
+        Layout(230, 18, 151, 220, 0, (22, 15), 35, 4, "split"),
+    ),
 }
 
 
@@ -135,6 +154,7 @@ def slide_meter(canvas, elapsed=None):
     canvas.coords("track", 0, 0, width, height)
     canvas.coords("segment", left, 0, left + length, height)
     canvas.coords("shine", left + length * .75, 0, left + length, height)
+    canvas.coords("ember", left + length - 2, 1, left + length, height - 1)
 
 
 class BuildTransfer(NamedTuple):
@@ -524,6 +544,9 @@ class Studio(tk.Tk):
         self.hero = None
         self.nav_started = None
         self.motion_timer = None
+        self.macabre_candle = None
+        self.macabre_sigil = None
+        self.macabre_run_paint = None
         self.nebula_surfaces = NebulaSurfaces(self)
         self.protocol("WM_DELETE_WINDOW", self.close)
         self.status = tk.StringVar(value="Ready")
@@ -572,10 +595,18 @@ class Studio(tk.Tk):
     def nebula(self):
         return self.theme is THEMES[LUNAR_THEME]
 
+    @property
+    def macabre(self):
+        return self.theme is THEMES[MACABRE_THEME]
+
     def font(self, size, weight="normal", family="Segoe UI"):
         if core.PLATFORM == "linux":
             family = {"Segoe UI": "DejaVu Sans", "Consolas": "DejaVu Sans Mono"}.get(family, family)
         return family, size + self.theme.layout.font_delta, weight
+
+    def heading_font(self, size):
+        family = ("DejaVu Serif" if core.PLATFORM == "linux" else "Georgia") if self.macabre else "Segoe UI"
+        return self.font(size, "bold", family)
 
     def configure_theme(self):
         p, layout = self.palette, self.theme.layout
@@ -587,9 +618,9 @@ class Studio(tk.Tk):
                         troughcolor=p.field if self.roomy else self.default_trough)
         style.map(".", background=[("disabled", p.panel), ("active", p.select)]
                   if self.roomy else self.default_background)
-        style.configure("TCheckbutton", indicatorbackground=p.field if self.roomy else self.default_check)
+        style.configure("TCheckbutton", indicatorbackground=p.field if self.roomy or self.macabre else self.default_check)
         style.map("TCheckbutton", indicatorbackground=[("disabled", p.panel), ("selected", p.accent), ("pressed", p.select)]
-                  if self.roomy else self.default_check_map)
+                  if self.roomy or self.macabre else self.default_check_map)
         style.configure("TEntry", padding=5 + layout.font_delta, insertcolor=p.text)
         style.configure("TCombobox", padding=6 + layout.font_delta, arrowsize=13, arrowcolor=p.accent)
         style.map("TCombobox", fieldbackground=[("readonly", p.field)], background=[("readonly", p.panel)],
@@ -604,8 +635,10 @@ class Studio(tk.Tk):
         style.map("Treeview.Heading", background=[("active", p.select)])
         style.configure("Vertical.TScrollbar", background=p.select, troughcolor=p.field, arrowcolor=p.muted)
         style.configure("Horizontal.TScrollbar", background=p.select, troughcolor=p.field, arrowcolor=p.muted)
-        for option, value in (("background", p.field), ("foreground", p.text),
-                              ("selectBackground", p.select), ("selectForeground", p.text)):
+        menu_bg, menu_fg = ("#E6D4B2", "#2F2118") if self.macabre else (p.field, p.text)
+        menu_selected = "#77362F" if self.macabre else p.select
+        for option, value in (("background", menu_bg), ("foreground", menu_fg),
+                              ("selectBackground", menu_selected), ("selectForeground", p.text)):
             self.option_add(f"*TCombobox*Listbox.{option}", value)
         field_font = self.font(10)[:2] if self.roomy else "TkTextFont"
         for widget in ("TEntry", "TCombobox", "TCombobox*Listbox"):
@@ -616,8 +649,11 @@ class Studio(tk.Tk):
         self.nebula_surfaces.sidebar_size = None
         for child in self.sidebar.winfo_children():
             child.destroy()
+        self.macabre_candle = None
         self.sidebar.configure(bg=self.palette.side, width=layout.sidebar_width, padx=layout.sidebar_padding,
                                highlightbackground=self.palette.line)
+        if self.macabre:
+            self.macabre_plate(self.sidebar, corner_size=35)
         try:
             self.logo_image = self.logo()
         except Exception:
@@ -631,52 +667,116 @@ class Studio(tk.Tk):
             logo.create_image(layout.logo_size / 2, layout.logo_size / 2, image=self.logo_image)
         else:
             logo = tk.Label(self.sidebar, image=self.logo_image, bg=self.palette.side, bd=0)
-        logo.pack(pady=(1, 14))
-        self.separator(self.sidebar).pack(fill="x", pady=(0, 15))
+        logo.pack(pady=(1, 12))
+        divider = self.macabre_icon(self.sidebar, "divider", (161, 18)) if self.macabre else None
+        if divider:
+            divider.pack(pady=(0, 8))
+        else:
+            self.separator(self.sidebar).pack(fill="x", pady=(0, 12))
         self.nav = {}
         self.nav_art = {}
-        for name, caption, glyph in (("Workspace", "Home", "home"), ("Builds", "Builds", "builds"),
-                                     ("Results", "Results", "results_icon"), ("Settings", "Settings", "settings")):
-            row = tk.Frame(self.sidebar, bg=self.palette.side)
-            row.pack(fill="x", pady=2)
+        for name, (caption, glyph) in NAV_TABS.items():
+            if self.macabre:
+                caption = MACABRE_TAB_CAPTIONS.get(name, caption)
+            row = tk.Frame(self.sidebar, bg=self.palette.side, highlightthickness=1,
+                           highlightbackground=self.palette.side)
+            row.pack(fill="x", pady=3)
             indicator = tk.Frame(row, width=3, bg=self.palette.side)
             indicator.pack(side="left", fill="y")
-            size = 17 + layout.font_delta
-            self.nav_art[name] = self.art.photo(glyph, (size, size), tint=self.palette.accent, recolor=self.roomy)
+            size = 18 + layout.font_delta
+            sprite = self.art.macabre_sprite(glyph, (size, size)) if self.macabre else None
+            self.nav_art[name] = (sprite, sprite) if sprite else tuple(
+                self.art.photo(glyph, (size, size), tint=color, recolor=True)
+                for color in (self.palette.muted, self.palette.accent))
             button = self.button(row, f"  {caption}", lambda name=name: self.show(name))
-            button.configure(anchor="w", image=self.nav_art[name], compound="left")
+            button.configure(anchor="w", image=self.nav_art[name][0], compound="left", padx=10,
+                             pady=7 + layout.font_delta)
             button.pack(side="left", fill="x", expand=True)
-            self.nav[name] = (button, indicator)
+            button.bind("<Enter>", lambda _, tab=name: self.style_navigation_tab(tab, hover=True))
+            button.bind("<Leave>", lambda _, tab=name: self.style_navigation_tab(tab))
+            button.bind("<Return>", lambda _, item=button: item.invoke())
+            for key, step in (("<Up>", -1), ("<Down>", 1)):
+                button.bind(key, lambda _, tab=name, offset=step: self.navigate_tab(tab, offset))
+            self.nav[name] = (button, indicator, row)
         self.separator(self.sidebar).pack(fill="x", pady=(14 if self.roomy else 18, 12))
         caption = self.palette.accent if self.roomy else self.palette.muted
-        self.label(self.sidebar, "Theme", 10, caption, True).pack(anchor="w", pady=(0, 7))
+        selectors = tk.Frame(self.sidebar, bg=self.palette.side)
+        if not self.macabre:
+            selectors.pack(fill="x")
+        theme_caption = tk.Frame(selectors, bg=self.palette.side)
+        theme_caption.pack(fill="x", pady=(0, 7))
+        self.label(theme_caption, "Theme", 10, caption, True).pack(side="left")
+        if self.macabre and (wax := self.macabre_icon(theme_caption, "wax", (15, 16))):
+            wax.pack(side="left", padx=(5, 0))
         self.theme_picker = SidebarDropdown(
-            self.sidebar, list(THEMES), theme_name(self.state.get("theme")),
+            selectors, list(THEMES), theme_name(self.state.get("theme")),
             lambda: self.safely(self.switch_theme))
         self.theme_picker.apply_colors(self.palette.field, self.palette.text, self.palette.select,
                                        self.palette.text)
         self.theme_picker.pack(fill="x")
-        self.label(self.sidebar, "Project kit", 10, caption, True).pack(anchor="w", pady=(10, 7))
+        self.label(selectors, "Project kit", 10, caption, True).pack(anchor="w", pady=(10, 7))
         self.project_picker = SidebarDropdown(
-            self.sidebar, [p["name"] for p in self.state["projects"]], "",
+            selectors, [p["name"] for p in self.state["projects"]], "",
             lambda: self.safely(self.activate_selection))
         self.project_picker.apply_colors(self.palette.field, self.palette.text, self.palette.select,
                                          self.palette.text)
         self.project_picker.pack(fill="x")
-        self.label(self.sidebar, "Run kit", 10, caption, True).pack(anchor="w", pady=(10, 7))
+        self.label(selectors, "Run kit", 10, caption, True).pack(anchor="w", pady=(10, 7))
         self.test_kit_picker = SidebarDropdown(
-            self.sidebar, [label for _, label in core.TEST_KITS], "",
+            selectors, [label for _, label in core.TEST_KITS], "",
             lambda: self.safely(self.switch_test_kit))
         self.test_kit_picker.apply_colors(self.palette.field, self.palette.text, self.palette.select,
                                           self.palette.text)
         self.test_kit_picker.pack(fill="x")
-        self.button(self.sidebar, "+ Add bench kit", self.choose_kit).pack(fill="x", pady=(8, 0))
-        options = {"font": self.font(10)} if self.roomy else {}
-        tk.Label(self.sidebar, textvariable=self.status, bg=self.palette.side, fg=self.palette.muted,
-                 wraplength=layout.sidebar_width - 2 * layout.sidebar_padding + 1,
-                 justify="left", anchor="sw", **options).pack(side="bottom", fill="x")
+        kit_actions = tk.Frame(selectors, bg=self.palette.side)
+        kit_actions.pack(fill="x", pady=(8, 0))
+        self.button(kit_actions, "Add kit", self.choose_kit).pack(side="left", fill="x", expand=True)
+        self.remove_kit_button = self.button(kit_actions, "Remove kit", self.remove_project)
+        self.remove_kit_button.pack(side="left", fill="x", expand=True, padx=(5, 0))
+        status_bar = tk.Frame(self.sidebar, bg=self.palette.panel, padx=9, pady=7,
+                              highlightbackground=self.palette.line, highlightthickness=1)
+        status_bar.pack(side="bottom", fill="x")
+        if self.macabre:
+            self.macabre_candle = self.macabre_icon(status_bar, "candle", (25, 29))
+            if self.macabre_candle:
+                self.macabre_candle.pack(side="right", padx=(4, 0))
+        tk.Label(status_bar, textvariable=self.status, bg=self.palette.panel, fg=self.palette.muted,
+                 wraplength=layout.sidebar_width - 2 * layout.sidebar_padding - (52 if self.macabre else 22),
+                 justify="left", anchor="sw", font=self.font(9)).pack(fill="x")
+        if self.macabre:
+            selectors.pack(side="bottom", fill="x", pady=(0, 12))
         self.job_meter = self.make_meter(self.sidebar)
         self.update_projects()
+
+    def macabre_icon(self, parent, sprite, size):
+        picture = self.art.macabre_sprite(sprite, size)
+        if picture is None:
+            return None
+        label = tk.Label(parent, image=picture, bg=parent.cget("bg"), bd=0, highlightthickness=0)
+        label.picture = picture
+        label.sprite_size = size
+        return label
+
+    def macabre_animation(self, now=None):
+        active = bool(self.job or self.update_scan)
+        for label, sprite, frame in (
+            (self.macabre_candle, "candle", 0 if now is None else int(now * 9) % 10),
+            (self.macabre_sigil, "sigil", 0 if not active or now is None else 1 + int(now * 12) % 9),
+        ):
+            if label and label.winfo_viewable():
+                picture = self.art.macabre_sprite(sprite, label.sprite_size, frame)
+                if picture and picture != label.picture:
+                    label.picture = picture
+                    label.configure(image=picture)
+        if self.macabre_run_paint:
+            self.macabre_run_paint(now)
+
+    def navigate_tab(self, current, offset):
+        pages = tuple(NAV_TABS)
+        target = pages[(pages.index(current) + offset) % len(pages)]
+        self.safely(lambda: self.show(target))
+        self.nav[target][0].focus_set()
+        return "break"
 
     def load_library(self):
         saved = core.read_json(core.DATA / "projects.json")
@@ -749,6 +849,10 @@ class Studio(tk.Tk):
         if download:
             highlight = blend_color(self.palette.accent, self.palette.text, .36)
             canvas.create_rectangle(0, 0, 0, 0, fill=highlight, outline="", tags="shine")
+            if self.macabre:
+                canvas.itemconfigure("track", fill="#221815", outline="#785A3E")
+                canvas.itemconfigure("shine", fill="#E36941")
+                canvas.create_rectangle(0, 0, 0, 0, fill="#FFF0B8", outline="", tags="ember")
         return canvas
 
     def moving_allowed(self):
@@ -773,7 +877,7 @@ class Studio(tk.Tk):
             self.job_meter.pack_forget()
         if transfer_visible and not allowed:
             slide_meter(self.transfer_meter)
-        if allowed and (self.hero is not None or self.nav_started is not None or busy):
+        if allowed and (self.hero is not None or self.nav_started is not None or busy or self.macabre_candle):
             if self.motion_timer is None:
                 self.motion_timer = self.after(40, self.animate_frame)
         else:
@@ -785,6 +889,8 @@ class Studio(tk.Tk):
                 self.nav_started = None
             if self.hero is not None:
                 self.paint_hero(0, moving=False)
+            if self.macabre:
+                self.macabre_animation()
 
     def animate_frame(self):
         self.motion_timer = None
@@ -801,13 +907,27 @@ class Studio(tk.Tk):
                 slide_meter(self.job_meter, now)
             if self.page == "Builds" and self.transfer_card and self.transfer_card.winfo_manager():
                 slide_meter(self.transfer_meter, now)
+            if self.macabre:
+                self.macabre_animation(now)
         self.sync_motion()
 
     def paint_navigation(self, amount):
-        button, indicator = self.nav[self.page]
-        color = blend_color(self.palette.side, self.palette.select, amount)
-        button.configure(bg=color, highlightbackground=color)
-        indicator.configure(bg=blend_color(self.palette.side, self.palette.accent, amount))
+        self.style_navigation_tab(self.page, amount=amount)
+
+    def style_navigation_tab(self, name, *, hover=False, amount=1):
+        selected = name == self.page
+        button, indicator, row = self.nav[name]
+        p = self.palette
+        base = p.field
+        fill = blend_color(base, p.select, amount) if selected else p.button if hover else base
+        edge = blend_color(p.line, p.accent, amount * .5) if selected else p.line
+        if self.macabre and selected:
+            edge = blend_color(p.line, "#D18B65", amount * .78)
+        button.configure(bg=fill, fg=p.text if selected else p.muted, highlightbackground=fill,
+                         activebackground=p.select, activeforeground=p.text, image=self.nav_art[name][selected],
+                         font=self.font(10, "bold" if selected else "normal"))
+        indicator.configure(bg=blend_color(base, p.accent, amount) if selected else fill)
+        row.configure(highlightbackground=edge)
 
     def paint_hero(self, elapsed, moving=True):
         hero = self.hero
@@ -824,6 +944,13 @@ class Studio(tk.Tk):
             sway_palms(hero, elapsed if moving else None)
             return
         width, height = hero.winfo_width(), hero.winfo_height()
+        if self.macabre:
+            position = min(width - 28, 27 + width * .32)
+            color = blend_color(self.palette.line, self.palette.accent,
+                                .55 + .31 * math.sin(elapsed * math.tau / 4) if moving else .55)
+            hero.itemconfigure("ornament_line", fill=color)
+            hero.coords("ornament_line", 27, height - 45, position, height - 45)
+            return
         shift = 7 * math.sin(elapsed * math.tau / 9) if moving else 0
         slide = 24 * (1 - min(1, elapsed / .50)) ** 3 if moving else 0
         hero.coords("art", width - 1 + slide, height / 2 + shift)
@@ -836,6 +963,12 @@ class Studio(tk.Tk):
         # The supplied artwork is monochrome. Render its luminance as opacity so the
         # original mark, including its antialiased edges, sits directly on the sidebar.
         asset = core.APP / "assets" / "luna-logo.png"
+        if self.macabre:
+            size = self.theme.layout.logo_size
+            try:
+                return self.art.photo("macabre_crest", (size, size))
+            except OSError:
+                pass
         if self.roomy:
             try:
                 stops = NEBULA_LOGO_STOPS if self.nebula else VICE_LOGO_STOPS
@@ -871,7 +1004,7 @@ class Studio(tk.Tk):
 
     @property
     def activity(self):
-        return self.project["mode"] == "activity"
+        return bool(self.state["projects"]) and self.project["mode"] == "activity"
 
     @property
     def fairbench(self):
@@ -902,12 +1035,15 @@ class Studio(tk.Tk):
                              padx=14, pady=13 if action_style == "Run" else 7 + self.theme.layout.font_delta)
         p = self.palette
         fg = p.action_text if primary else p.danger if danger else p.text
+        primary_bg = p.action_solid if self.macabre else p.accent
+        outline = ("#A66E50" if primary else "#745C43") if self.macabre else p.accent if primary else p.line
         return tk.Button(parent, text=text, command=command, cursor="hand2",
-                         bg=p.accent if primary else p.button, fg=fg, activeforeground=fg,
+                         bg=primary_bg if primary else p.button, fg=fg, activeforeground=fg,
                          activebackground=p.action_hover if primary else p.select,
                          disabledforeground=p.disabled, relief="flat", bd=0, highlightthickness=1,
-                         highlightbackground=p.accent if primary else p.line, highlightcolor=p.accent,
-                         takefocus=True, font=self.font(10, "bold" if primary else "normal"),
+                         highlightbackground=outline, highlightcolor=p.accent,
+                         takefocus=True, font=(self.heading_font(12) if self.macabre and action_style == "Run"
+                                               else self.font(10, "bold" if primary else "normal")),
                          padx=12, pady=7 + self.theme.layout.font_delta)
 
     def safely(self, callback):
@@ -1046,10 +1182,41 @@ class Studio(tk.Tk):
             self.theme_picker.focus_set()
 
     def update_projects(self):
-        self.project_picker.configure(values=[p["name"] for p in self.state["projects"]])
-        self.project_picker.current(self.state["active"])
-        if hasattr(self, "test_kit_picker") and self.state.get("projects"):
+        projects = self.state["projects"]
+        state = "normal" if projects else "disabled"
+        self.project_picker.configure(values=[p["name"] for p in projects], state=state)
+        self.test_kit_picker.configure(state=state)
+        self.remove_kit_button.configure(state=state)
+        if projects:
+            self.project_picker.current(self.state["active"])
             self.test_kit_picker.set(core.test_kit_label(core.project_test_kit(self.project)))
+        else:
+            self.project_picker.set("No project kits")
+            self.test_kit_picker.set("—")
+
+    def remove_project(self):
+        self.available()
+        if self.queue_active:
+            raise ValueError("Wait for the run queue to finish before removing a kit.")
+        if not self.state["projects"]:
+            return
+        project = self.project
+        if not messagebox.askyesno("Remove project kit",
+            f"Remove {project['name']} from Studio? The kit folder, builds, and results will be kept.",
+            parent=self):
+            return
+        self.save()
+        index = self.state["active"]
+        projects = self.state["projects"]
+        remaining = projects[:index] + projects[index + 1:]
+        updated = {**self.state, "projects": remaining, "active": max(0, min(index, len(remaining) - 1))}
+        core.write_json(core.DATA / "projects.json", updated)
+        self.state = updated
+        self.fields.clear()
+        self.field_values.clear()
+        self.update_projects()
+        self.show("Workspace", restyle=True)
+        self.status.set(f"Removed {project['name']} from Studio")
 
     def switch_test_kit(self):
         choice = self.test_kit_picker.get()
@@ -1100,42 +1267,44 @@ class Studio(tk.Tk):
         self.nebula_surfaces.cards = ()
         self.hero = None
         self.transfer_card = None
+        self.macabre_sigil = None
+        self.macabre_run_paint = None
+        self.hardware_labels = {}
         for child in self.main.winfo_children():
             child.destroy()
-        animate_nav = not self.roomy and page != self.page and self.moving_allowed()
+        have_projects = bool(self.state["projects"])
+        if not have_projects:
+            page = "Workspace"
+        animate_nav = page != self.page and self.moving_allowed()
         self.page = page
-        nebula_home = self.nebula and page == "Workspace"
+        nebula_home = self.nebula and page == "Workspace" and have_projects
         self.main.configure(padx=0 if nebula_home else 25, pady=0 if nebula_home else 20)
         self.nav_started = time.monotonic() if animate_nav else None
-        for name, (button, indicator) in self.nav.items():
-            selected = page == name
-            if self.roomy:
-                nav_bg = self.palette.select if selected else self.palette.side
-                button.configure(bg=nav_bg, fg=self.palette.text, highlightbackground=nav_bg,
-                                 activebackground=nav_bg, activeforeground=self.palette.text)
-                if self.nebula:
-                    indicator.configure(bg=self.palette.action_solid if selected else nav_bg)
-                continue
-            color = self.palette.select if selected and not animate_nav else self.palette.side
-            button.configure(bg=color, fg=self.palette.accent if page == name else self.palette.text, highlightbackground=color)
-            indicator.configure(bg=self.palette.accent if selected and not animate_nav else self.palette.side)
+        for name in self.nav:
+            self.style_navigation_tab(name, amount=0 if name == page and animate_nav else 1)
+            self.nav[name][0].configure(state="normal" if have_projects or name == "Workspace" else "disabled")
         if page != "Workspace":
-            header = tk.Frame(self.main, bg=self.palette.bg)
-            header.pack(fill="x", pady=(0, 14))
-            self.label(header, page, 27, self.palette.text, True).pack(side="left")
-            kit = tk.Frame(header, bg=self.palette.panel, padx=10, pady=4, highlightthickness=1, highlightbackground=self.palette.line)
-            kit.pack(side="right")
-            self.label(kit, self.project["name"], 10, self.palette.muted).pack()
+            self.page_header(page)
         self.body = tk.Frame(self.main, bg=self.palette.bg)
         self.body.pack(fill="both", expand=True)
         self.home_canvas = None
-        if page == "Workspace" and self.roomy:
+        self.detail_canvas = None
+        if not have_projects:
+            empty = self.card(self.body, "No project kits")
+            empty.pack(fill="x")
+            self.button(empty, "Add a kit", self.choose_kit, True).pack(anchor="w")
+            self.sync_motion()
+            return
+        if page == "Workspace" and (self.roomy or self.macabre):
             self.home_canvas, self.body = self.scroll_area(self.body, self.palette.bg, hide_when_full=True)
             self.home_canvas.configure(yscrollincrement=24)
             if nebula_home:
                 self.body.configure(padx=25, pady=20)
                 self.nebula_surfaces.watch(self.home_canvas)
                 self.nebula_surfaces.watch(self.body)
+        if self.macabre and page in ("Results", "Settings"):
+            self.detail_canvas, self.body = self.scroll_area(self.body, self.palette.bg, hide_when_full=True)
+            self.detail_canvas.configure(yscrollincrement=24)
         render_page = {"Workspace": self.workspace, "Builds": lambda: self.builds(scan=not restyle),
                        "Settings": lambda: self.settings(editor_view), "Results": self.result_page}[page]
         if restyle:
@@ -1145,31 +1314,155 @@ class Studio(tk.Tk):
         self.sync_motion()
         self.nebula_surfaces.schedule()
 
-    def card(self, parent, title=None):
+    def page_header(self, page):
+        title, glyph = NAV_TABS[page]
+        header = self.card(self.main, engraved=not self.macabre)
+        header.pack(fill="x", pady=(0, 12))
+        icon = tk.Label(header, bg=self.palette.panel, bd=0)
+        size = 31 if self.macabre else 23
+        sprite = self.art.macabre_sprite(glyph, (size, size)) if self.macabre else None
+        icon.picture = sprite or self.art.photo(glyph, (size, size), tint=self.palette.accent, recolor=True)
+        icon.configure(image=icon.picture)
+        icon.pack(side="left", padx=(0, 10))
+        captions = tk.Frame(header, bg=self.palette.panel) if self.macabre else header
+        if self.macabre:
+            captions.pack(side="left", fill="x", expand=True)
+        heading = self.label(captions, title.upper() if self.macabre else title, 22, self.palette.text, True)
+        heading.configure(font=self.heading_font(22))
+        heading.pack(side="top" if self.macabre else "left", anchor="w")
+        if self.macabre:
+            kit = self.project["name"]
+            if page == "Builds" and self.activity:
+                kit += " · Repository"
+            caption = self.label(captions, kit, 10, self.palette.muted)
+            caption.pack(fill="x")
+            captions.bind("<Configure>", lambda event: caption.configure(wraplength=event.width))
+            return
+        kit = self.label(header, self.project["name"], 10, self.palette.muted)
+        kit.configure(anchor="e", justify="right", wraplength=300)
+        kit.pack(side="right", padx=(12, 0))
+
+    def card(self, parent, title=None, *, engraved=True, background=None):
         padx, pady = self.theme.layout.card_padding
-        panel = tk.Frame(parent, bg=self.palette.panel, padx=padx, pady=pady,
+        panel = tk.Frame(parent, bg=background or self.palette.panel, padx=padx, pady=pady,
                          highlightbackground=self.palette.line, highlightthickness=1)
+        if self.macabre and engraved:
+            self.macabre_plate(panel)
         if title:
-            self.label(panel, title, 13, self.palette.text, True).pack(anchor="w", pady=(0, 6))
+            heading = self.label(panel, title, 13, self.palette.text, True)
+            heading.configure(font=self.heading_font(13))
+            if self.macabre and engraved:
+                heading.configure(padx=12, pady=3, highlightbackground=self.palette.line, highlightthickness=1)
+                heading.pack(anchor="center", pady=(0, 10))
+            else:
+                heading.pack(anchor="w", pady=(0, 6))
         return panel
 
-    def field(self, parent, label, key, picker=None, options=None, label_width=21):
+    def macabre_plate(self, panel, *, corner_size=35, lit=False):
+        plate = tk.Label(panel, bg=panel.cget("bg"), bd=0, highlightthickness=0)
+        plate.place(x=0, y=0, relwidth=1, relheight=1, bordermode="ignore")
+        plate.lower()
+        last_size = None
+
+        def refresh():
+            nonlocal last_size
+            if not panel.winfo_exists() or not plate.winfo_exists():
+                return
+            size = panel.winfo_width(), panel.winfo_height()
+            if size == last_size:
+                return
+            last_size = size
+            try:
+                plate.picture = self.art.macabre_frame(size, panel.cget("bg"), corner_size=corner_size, lit=lit)
+            except OSError:
+                return
+            if plate.picture:
+                plate.configure(image=plate.picture)
+
+        binding = panel.bind("<Configure>", lambda event: refresh() if event.widget is panel else None, add="+")
+        def unbind_plate(_):
+            if panel.winfo_exists():
+                panel.unbind("<Configure>", binding)
+        plate.bind("<Destroy>", unbind_plate, add="+")
+        panel.after_idle(refresh)
+
+    def macabre_run_button(self, button):
+        last_style = None
+        entered = None
+        pressed = False
+
+        def paint(now=None):
+            nonlocal last_style
+            size = button.winfo_width() - 2, button.winfo_height() - 2
+            if pressed:
+                frame = 2
+            elif entered is None:
+                frame = 0
+            elif now is not None and .10 <= now - entered < .35:
+                frame = 3 if now - entered < .22 else 4
+            else:
+                frame = 1
+            style = size, frame
+            if style == last_style or min(size) < 14:
+                return
+            last_style = style
+            picture = self.art.macabre_sprite("run", size, frame)
+            if picture:
+                button.picture = picture
+                button.configure(image=picture, compound="none")
+                return
+            try:
+                button.picture = self.art.macabre_frame(size, "#87392E" if frame else "#5C211C",
+                                                        corner_size=24, lit=True)
+            except OSError:
+                return
+            if button.picture:
+                button.configure(image=button.picture, compound="center")
+
+        def pointer(inside):
+            nonlocal entered, pressed
+            entered = time.monotonic() if inside else None
+            if not inside:
+                pressed = False
+            paint()
+
+        def press(down):
+            nonlocal pressed
+            pressed = down
+            paint()
+
+        self.macabre_run_paint = paint
+        button.bind("<Configure>", lambda _: paint(), add="+")
+        button.bind("<Enter>", lambda _: pointer(True), add="+")
+        button.bind("<Leave>", lambda _: pointer(False), add="+")
+        button.bind("<ButtonPress-1>", lambda _: press(True), add="+")
+        button.bind("<ButtonRelease-1>", lambda _: press(False), add="+")
+        button.bind("<KeyPress-space>", lambda _: press(True), add="+")
+        button.bind("<KeyRelease-space>", lambda _: press(False), add="+")
+
+    def field(self, parent, label, key, picker=None, options=None, label_width=21, *, stacked=False):
         row = tk.Frame(parent, bg=self.palette.panel)
         row.pack(fill="x", pady=self.theme.layout.field_gap)
         caption = self.label(row, label, color=self.palette.muted)
-        caption.pack(side="left", padx=(0, 8))
-        caption.configure(width=label_width)
+        if stacked:
+            caption.pack(anchor="w", pady=(0, 4))
+            entry_row = tk.Frame(row, bg=self.palette.panel)
+            entry_row.pack(fill="x")
+        else:
+            caption.pack(side="left", padx=(0, 8))
+            caption.configure(width=label_width)
+            entry_row = row
         value = self.project.get(key, "")
         if isinstance(options, dict):
             self.field_values[key] = options
             value = next((label for label, stored in options.items() if stored == value), value)
         self.fields[key] = var = tk.StringVar(value=value)
         if picker:
-            self.button(row, "Browse", lambda: self.pick(var, picker)).pack(side="right", padx=(7, 0))
+            self.button(entry_row, "Browse", lambda: self.pick(var, picker)).pack(side="right", padx=(7, 0))
         if options is None:
-            widget = ttk.Entry(row, textvariable=var)
+            widget = ttk.Entry(entry_row, textvariable=var)
         else:
-            widget = ttk.Combobox(row, textvariable=var, values=list(options), state="readonly")
+            widget = ttk.Combobox(entry_row, textvariable=var, values=list(options), state="readonly")
         widget.pack(fill="x", expand=self.roomy)
         return widget
 
@@ -1639,7 +1932,27 @@ class Studio(tk.Tk):
             hero.drawn_size = (event.width, event.height)
             hero.delete("all")
             hero.motion_active = False
-            if self.roomy:
+            if self.macabre:
+                width, height = event.width, event.height
+                art_width = min(width, round(height * 4.8))
+                size = (max(1, art_width), max(1, height))
+                try:
+                    hero.picture = self.art.photo("crimson_macabre", size, background=self.palette.field)
+                    hero.create_image(width - 1, height / 2, image=hero.picture, anchor="e", tags="art")
+                    hero.moulding = self.art.macabre_frame((width - 2, height - 2), self.palette.field,
+                                                          corner_size=44, textured=False)
+                    if hero.moulding:
+                        hero.create_image(1, 1, anchor="nw", image=hero.moulding)
+                except OSError:
+                    hero.picture = None
+                hero.create_text(35, height * .40, anchor="w", text="LUNA Benchmark",
+                                 fill=self.palette.text, font=self.heading_font(29))
+                hero.create_text(36, height * .62, anchor="w", text=self.project["name"],
+                                 fill=self.palette.muted, width=max(80, round(width * .46) - 36),
+                                 font=self.font(11))
+                hero.create_line(35, height - 45, 35 + width * .32, height - 45,
+                                 fill=self.palette.line, tags="ornament_line")
+            elif self.roomy:
                 size = (max(16, round(event.width * .82 / 16) * 16), max(1, event.height))
                 if getattr(hero, "art_size", None) != size:
                     try:
@@ -1667,10 +1980,10 @@ class Studio(tk.Tk):
                         hero.picture = None
                 if hero.picture is not None:
                     hero.create_image(event.width - 1, event.height / 2, image=hero.picture, anchor="e", tags="art")
-                hero.create_line(0, 0, 0, 0, fill="#77bbd4", state="hidden", tags="glint")
+                hero.create_line(0, 0, 0, 0, fill=self.palette.accent, state="hidden", tags="glint")
                 hero.create_text(26, 57, anchor="w", text="LUNA Benchmark", fill=self.palette.text,
                                   font=self.font(30, "bold"))
-                hero.create_text(28, 92, anchor="w", text=self.project["name"], fill="#c1d5e6",
+                hero.create_text(28, 92, anchor="w", text=self.project["name"], fill=self.palette.muted,
                                   font=self.font(12))
             if self.moving_allowed():
                 self.paint_hero(time.monotonic() - self.hero_started)
@@ -1685,13 +1998,15 @@ class Studio(tk.Tk):
             upper.pack(fill="x", pady=(0, 13))
         specs = self.card(upper, "System specs")
         if not self.roomy:
-            upper.grid_columnconfigure(0, weight=2, uniform="overview")
+            upper.grid_columnconfigure(0, weight=3 if self.macabre else 2, uniform="overview")
             upper.grid_columnconfigure(1, weight=3, uniform="overview")
             specs.grid(row=0, column=0, sticky="nsew", padx=(0, 7))
         self.hardware_labels = {}
         for name in ("Processor", "Graphics", "Memory", "OS"):
             line = tk.Frame(specs, bg=self.palette.panel)
             line.pack(fill="x", pady=6)
+            if self.macabre and (icon := self.macabre_icon(line, name.lower(), (19, 17))):
+                icon.pack(side="left", anchor="n", padx=(0, 5))
             category = self.label(line, name, 9, self.palette.muted)
             category.configure(width=20 if self.roomy else 10)
             category.pack(side="left", anchor="n", padx=(0, 5))
@@ -1707,29 +2022,46 @@ class Studio(tk.Tk):
             if self.roomy and name != "OS":
                 self.separator(specs).pack(fill="x")
 
-        controls = self.card(upper)
+        controls = self.card(upper, "Benchmark control" if self.macabre else None)
         if self.roomy:
             controls.pack(fill="x", pady=(0, 13))
             specs.pack(fill="x", pady=(0, 13) if self.nebula else 0)
         else:
             controls.grid(row=0, column=1, sticky="nsew", padx=(7, 0))
-        primary = self.button(controls, "Run selected build", lambda: self.run(True), True, action_style="Run")
-        if not self.roomy:
+        primary_host = controls
+        if self.macabre:
+            primary_host = tk.Frame(controls, bg=self.palette.panel, padx=4, pady=2, height=93)
+            primary_host.pack_propagate(False)
+            primary_host.pack(fill="x", padx=10, pady=(4, 11))
+        caption = "Run selected build"
+        primary = self.button(primary_host, caption, lambda: self.run(True), True, action_style="Run")
+        if self.macabre:
+            primary.configure(highlightbackground=self.palette.panel, pady=0, bg=self.palette.panel,
+                              activebackground=self.palette.panel)
+            primary.pack(fill="both", expand=True)
+            self.macabre_run_button(primary)
+        elif not self.roomy:
             primary.configure(font=self.font(12, "bold"), pady=9)
-        primary.pack(fill="x", pady=(1, 9))
+        if not self.macabre:
+            primary.pack(fill="x", pady=(1, 9))
         self.elevate = tk.BooleanVar(value=self.project.get("elevated", True))
         test_kit_options = {label: key for key, label in core.TEST_KITS}
         self.field(controls, "Test kit", "test_kit", options=test_kit_options,
                    label_width=21 if self.roomy else 16)
-        self.label(controls, "FairBench Kit runs pass0_prologue, pass1_save1, pass2_save2 and deterministic pass3_city "
-                   "with G1-G4 gate auditing, fair.json guardrails and PresentMon telemetry.",
-                   9, self.palette.muted).pack(anchor="w", pady=(2, 5))
+        kit_description = self.label(controls, "FairBench Kit runs pass0_prologue, pass1_save1, pass2_save2 and "
+                                    "deterministic pass3_city with G1-G4 gate auditing, fair.json guardrails and "
+                                    "PresentMon telemetry.", 9, self.palette.muted)
+        if self.macabre:
+            kit_description.pack(fill="x", pady=(2, 5))
+            kit_description.bind("<Configure>", lambda event: kit_description.configure(wraplength=event.width))
+        else:
+            kit_description.pack(anchor="w", pady=(2, 5))
         if self.activity:
-            names = core.queue(self.kit)
+            names = core.activity_run_builds(self.project)
             if self.project.get("only") and self.project["only"] not in names:
                 self.project["only"] = ""
             labels = {row[0]: f"{row[1]} · {row[3]}" if row[3] else row[1] for row in core.catalog(self.kit)}
-            options = {"All queued builds" if names else "No builds queued": ""}
+            options = {"All queued builds" if core.queue(self.kit) else "Choose a build": ""}
             for slug in names:
                 name = labels.get(slug, slug)
                 options[name if name not in options else f"{name} ({slug})"] = slug
@@ -1797,6 +2129,8 @@ class Studio(tk.Tk):
         if body is not None:
             self.field(body, "Build destination", "build_dir", "folder")
             self.field(body, "Game executable", "game", "exe")
+            if not configured and len(self.state["projects"]) > 1:
+                self.button(body, "Reuse kit paths", self.reuse_kit_paths).pack(anchor="w", pady=(3, 6))
             self.field(body, "Git or release URL" if self.activity else "URL or source folder", "source",
                        None if self.activity else "folder")
             self.field(body, "Tag or commit", "ref")
@@ -1822,6 +2156,18 @@ class Studio(tk.Tk):
     def save_notice(self):
         self.save()
         self.status.set("Project saved")
+
+    def reuse_kit_paths(self):
+        self.available()
+        self.save()
+        setup = core.reusable_project_setup(self.project, self.state["projects"])
+        if not setup:
+            raise ValueError("Choose the game executable and build destination in Project setup.")
+        self.project.update(setup)
+        self.fields.clear()
+        self.field_values.clear()
+        self.show("Workspace")
+        self.status.set("Reused saved game and build paths")
 
     def add_source(self):
         self.available()
@@ -1866,6 +2212,10 @@ class Studio(tk.Tk):
         self.transfer_card = self.card(self.body)
         title = tk.Frame(self.transfer_card, bg=self.palette.panel)
         title.pack(fill="x")
+        if self.macabre:
+            self.macabre_sigil = self.macabre_icon(title, "sigil", (29, 29))
+            if self.macabre_sigil:
+                self.macabre_sigil.pack(side="left", padx=(0, 7))
         self.transfer_title = self.label(title, "", 11, self.palette.text, True)
         self.transfer_title.pack(side="left", fill="x", expand=True)
         self.transfer_position = self.label(title, "", 9, self.palette.accent, True)
@@ -1904,44 +2254,53 @@ class Studio(tk.Tk):
             self.button(actions, "Import local folder", lambda: self.import_local_build(True)).pack(side="left", padx=7)
             return
 
-        toolbar = tk.Frame(self.body, bg=self.palette.bg)
-        toolbar.pack(fill="x", pady=(0, 11))
+        tools = self.card(self.body, engraved=not self.macabre)
+        tools.pack(fill="x", pady=(0, 11))
+        toolbar = tk.Frame(tools, bg=self.palette.panel)
+        toolbar.pack(fill="x")
         self.build_filter = tk.StringVar(value=self.find_build)
         self.find_build = ""
-        self.label(toolbar, "Find a build", 10, self.palette.muted, True).pack(side="left", padx=(0, 7))
+        self.label(toolbar, "Search", 10, self.palette.muted, True).pack(side="left", padx=(0, 7))
         ttk.Entry(toolbar, textvariable=self.build_filter, width=17).pack(side="left")
-        self.label(toolbar, "GPU", 10, self.palette.muted, True).pack(side="left", padx=(11, 6))
+        filters = toolbar
+        if self.macabre:
+            self.button(toolbar, "+ Add source", self.open_add_source_dialog, True).pack(side="right")
+            filters = tk.Frame(tools, bg=self.palette.panel)
+            filters.pack(fill="x", pady=(8, 0))
+        self.label(filters, "GPU", 10, self.palette.muted, True).pack(side="left", padx=(0 if self.macabre else 11, 6))
         options = self.gpu_filter_options()
         if self.gpu_choice not in options:
             self.gpu_choice = options[0]
         self.gpu_var = tk.StringVar(value=self.gpu_choice)
-        self.gpu_filter = ttk.Combobox(toolbar, textvariable=self.gpu_var, values=options,
+        self.gpu_filter = ttk.Combobox(filters, textvariable=self.gpu_var, values=options,
                                        state="readonly", width=17)
         self.gpu_filter.pack(side="left")
         self.gpu_filter.bind("<<ComboboxSelected>>", lambda _: self.safely(self._on_gpu_filter_change))
-        toolbar_actions = toolbar
+        toolbar_actions = filters
         if self.roomy:
-            toolbar_actions = tk.Frame(self.body, bg=self.palette.bg)
-            toolbar_actions.pack(fill="x", pady=(0, 11))
+            toolbar_actions = tk.Frame(tools, bg=self.palette.panel)
+            toolbar_actions.pack(fill="x", pady=(8, 0))
         self.button(toolbar_actions, "Check updates", lambda: self.refresh_activity_builds(manual=True)).pack(side="right")
         self.button(toolbar_actions, "Verify SHA", self.open_integrity_dialog).pack(side="right", padx=7)
-        self.button(toolbar_actions, "+ Add source", self.open_add_source_dialog, True).pack(side="right")
+        if not self.macabre:
+            self.button(toolbar_actions, "+ Add source", self.open_add_source_dialog, True).pack(side="right")
         if self.test_patch:
             self.button(toolbar_actions, "Test download", self.start_test_download, primary=True).pack(side="right")
 
-        box = self.card(self.body)
+        box = self.card(self.body, engraved=not self.macabre)
         box.pack(fill="both", expand=True)
         if not self.roomy:
-            header = tk.Frame(box, bg=self.palette.panel, height=34)
+            header_color = self.palette.button if self.macabre else self.palette.panel
+            header = tk.Frame(box, bg=header_color, height=34)
             header.pack(fill="x")
             header.pack_propagate(False)
             self.label(header, "Build", 10, self.palette.muted, True).pack(side="left", padx=14)
-            header_actions = tk.Frame(header, bg=self.palette.panel, width=197)
+            header_actions = tk.Frame(header, bg=header_color, width=185 if self.macabre else 197)
             header_actions.pack(side="right", fill="y", padx=(0, 28))
             header_actions.pack_propagate(False)
             self.label(header_actions, "Actions", 9, self.palette.muted, True).pack(side="right", fill="y")
             column = self.label(header, "Status", 9, self.palette.muted, True)
-            column.configure(width=21)
+            column.configure(width=17)
             column.pack(side="right", fill="y", padx=(5, 7))
             visibility = self.label(header, "Visibility", 9, self.palette.muted, True)
             visibility.configure(width=14)
@@ -2022,9 +2381,11 @@ class Studio(tk.Tk):
         thread.start()
 
     def scroll_page(self, event):
-        if self.home_canvas is not None and str(event.widget).startswith(str(self.home_canvas)):
+        canvas = self.home_canvas or self.detail_canvas
+        if (canvas is not None and str(event.widget).startswith(str(canvas))
+                and not isinstance(event.widget, (tk.Text, ttk.Treeview))):
             direction = {4: -1, 5: 1}.get(event.num, -int(event.delta / 120))
-            self.home_canvas.yview_scroll(direction * 3, "units")
+            canvas.yview_scroll(direction * 3, "units")
             return "break"
         if self.page == "Builds" and self.activity and hasattr(self, "build_list"):
             widget = str(event.widget)
@@ -2033,7 +2394,7 @@ class Studio(tk.Tk):
                 return "break"
 
     def reveal_home_focus(self, event):
-        canvas = self.home_canvas
+        canvas = self.home_canvas or self.detail_canvas
         widget = event.widget
         if canvas is None or not str(widget).startswith(f"{canvas}."):
             return
@@ -2088,6 +2449,7 @@ class Studio(tk.Tk):
             child.destroy()
         self.visibility_buttons = {}
         self.build_title_labels = {}
+        work = Path(self.project["build_dir"])
         records = self.build_records()
         shown = self.visible_build_records(records)
         queued = set(core.queue(self.kit))
@@ -2118,8 +2480,14 @@ class Studio(tk.Tk):
             github_repo = core.github_repository(source)
             flag = self.build_visibility(github_repo)
             repo = "Private repository" if flag in {"Private", "Internal"} else source.split("://", 1)[-1]
-            self.label(title, f"{repo}   ·   {gpu if gpu != '?' else 'GPU support unspecified'}", 9, self.palette.muted).pack(anchor="w")
-            actions = tk.Frame(details, bg=frame.cget("bg"), width=197)
+            support = gpu if gpu != "?" else "GPU support unspecified"
+            metadata = self.label(title, f"{support}   ·   {repo}", 9, self.palette.muted)
+            metadata.pack(fill="x")
+            def wrap_build_text(event, heading=title_label, detail=metadata):
+                heading.configure(wraplength=event.width)
+                detail.configure(wraplength=event.width)
+            title.bind("<Configure>", wrap_build_text)
+            actions = tk.Frame(details, bg=frame.cget("bg"), width=185 if self.macabre else 197)
             actions.pack(side="right", fill="y")
             actions.pack_propagate(self.roomy)
             busy = bool(self.job)
@@ -2145,7 +2513,14 @@ class Studio(tk.Tk):
                 button.configure(state="disabled" if busy else "normal")
                 button.pack(side="right")
             state = self.label(details, status if len(status) < 25 else status[:23] + "…", 9, color, True)
-            state.configure(width=21)
+            state.configure(width=17 if not self.roomy else 21)
+            if self.macabre:
+                badge_bg, badge_edge, badge_text = (
+                    ("#2E3020", "#6A6440", self.palette.success) if status == "Available" else
+                    ("#3C231E", "#85543F", self.palette.warning) if remote or current_job or partial else
+                    ("#27291F", "#53604B", self.palette.success))
+                state.configure(bg=badge_bg, fg=badge_text, highlightbackground=badge_edge,
+                                highlightthickness=1, padx=3, pady=4)
             if github_repo:
                 checking = github_repo in self.visibility_pending
                 access = self.button(details, "Checking…" if checking else flag or "Check visibility",
@@ -2156,6 +2531,9 @@ class Studio(tk.Tk):
             else:
                 access = self.label(details, "Unverified", 9, self.palette.muted)
                 access.configure(width=14)
+                if self.macabre:
+                    access.configure(bg="#3A271D", fg="#D7A579", highlightbackground="#79553E",
+                                     highlightthickness=1, pady=4)
             if self.roomy:
                 access.pack(side="left")
                 state.pack(side="left", padx=(12, 0))
@@ -2179,6 +2557,18 @@ class Studio(tk.Tk):
                 for widget in (frame, title, details, title_label):
                     widget.bind("<Double-1>", click)
                     widget.configure(cursor="hand2")
+            if self.macabre:
+                controls = actions.winfo_children()
+                if len(controls) > 2:
+                    row_height = max(control.winfo_reqheight() for control in controls) + 4
+                    actions.configure(height=2 * row_height)
+                    actions.grid_propagate(False)
+                    actions.grid_columnconfigure((0, 1), weight=1, uniform="build_actions")
+                    for index, control in enumerate(controls):
+                        control.pack_forget()
+                        control.configure(padx=4)
+                        control.grid(row=index // 2, column=1 - index % 2, sticky="ew", padx=2, pady=2)
+                self.separator(self.build_list).pack(fill="x")
         external = self.render_external_builds()
         local_count = self._render_local_build_rows()
         if not shown and not external and not local_count:
@@ -2442,6 +2832,7 @@ class Studio(tk.Tk):
 
     def poll_updates(self):
         changed = False
+        active_kit = self.kit if self.state["projects"] else None
         while True:
             try:
                 origin, key, value = self.update_messages.get_nowait()
@@ -2450,18 +2841,18 @@ class Studio(tk.Tk):
             if key is None:
                 self.update_scan = None
                 errors, rate_limited, quiet = value
-                if origin == self.kit and not self.job and not quiet:
+                if origin == active_kit and not self.job and not quiet:
                     if rate_limited:
                         self.status.set("Rate-limited while checking updates; try again shortly")
                     elif errors:
                         self.status.set(f"Could not check {errors} source(s)")
                     else:
                         self.status.set("Update check complete")
-                elif self.page == "Builds" and self.activity and origin != self.kit:
+                elif self.page == "Builds" and self.activity and origin != active_kit:
                     self.scan_updates()
             else:
                 self.update_cache[key] = value
-                changed |= origin == self.kit
+                changed |= origin == active_kit
         if changed:
             self.render_build_rows()
 
@@ -2734,7 +3125,7 @@ class Studio(tk.Tk):
         return "break"
 
     def settings(self, editor_view=None):
-        panel = self.card(self.body, "Kit configuration")
+        panel = self.card(self.body, "Output and tools", engraved=not self.macabre)
         panel.pack(fill="x", pady=(0, 10))
         field_width = 23 if self.roomy else 21
         self.config_root = self.kit
@@ -2747,7 +3138,8 @@ class Studio(tk.Tk):
             if not files:
                 raise ValueError("FairBench Kit folder was not found. Place fairbench-kit beside Studio or import it.")
         elif self.activity:
-            self.field(panel, "PresentMon executable", "presentmon", "exe", label_width=field_width)
+            self.field(panel, "PresentMon executable", "presentmon", "exe", label_width=field_width,
+                       stacked=self.macabre)
             files = {"Queue": "queue.txt", "Controller bindings": "builds/bindings.ini",
                      "Series S profile": "fair/profiles/series-s.ini", "Series X profile": "fair/profiles/series-x.ini",
                      "Series S expectations": "fair/profiles/series-s.expect", "Series X expectations": "fair/profiles/series-x.expect",
@@ -2756,7 +3148,8 @@ class Studio(tk.Tk):
             files = {label: name for label, name in files.items() if (self.kit / name).is_file()}
         else:
             files = {"Custom kit settings": "benchkit.json"}
-        self.field(panel, "ZIP output folder", "zip_output", "folder", label_width=field_width)
+        self.field(panel, "ZIP output folder", "zip_output", "folder", label_width=field_width,
+                   stacked=self.macabre)
         self.label(panel, "Leave blank to use the kit default. A custom location gets one folder per session.",
                    9, self.palette.muted).pack(anchor="w", pady=(3, 5))
         output_actions = tk.Frame(panel, bg=self.palette.panel)
@@ -2765,29 +3158,53 @@ class Studio(tk.Tk):
         self.button(output_actions, "Open run logs", self.open_run_logs).pack(side="left", padx=7)
         if self.activity:
             self.button(output_actions, "Copy current ZIPs", self.copy_current_zips).pack(side="left", padx=7)
-        self.button(output_actions, "Save project", self.save_notice, action_style="Action").pack(side="right")
-        preferences = output_actions
-        if self.roomy:
-            preferences = tk.Frame(panel, bg=self.palette.panel)
-            preferences.pack(fill="x", pady=(0, 6))
-        self.button(preferences, "Check app update", lambda: self.check_app_update(manual=True)).pack(side="right", padx=(0, 7))
+        save_bar = output_actions
+        if self.macabre:
+            save_bar = tk.Frame(panel, bg=self.palette.panel)
+            save_bar.pack(fill="x", pady=(0, 3))
+        self.button(save_bar, "Save project", self.save_notice, action_style="Action").pack(
+            side="left" if self.macabre else "right")
+        preferences = self.card(self.body, engraved=not self.macabre)
+        preferences.pack(fill="x", pady=(0, 10))
+        preference_header = tk.Frame(preferences, bg=self.palette.panel)
+        preference_header.pack(fill="x", pady=(0, 5))
+        preference_title = self.label(preference_header, "Studio preferences", 13, self.palette.text, True)
+        preference_title.configure(font=self.heading_font(13))
+        preference_title.pack(side="left")
+        if not self.macabre:
+            self.button(preference_header, "Check for updates", lambda: self.check_app_update(manual=True)).pack(side="right")
+        preference_row = tk.Frame(preferences, bg=self.palette.panel)
+        preference_row.pack(fill="x")
+        packing = {"anchor": "w", "pady": (0, 3)} if self.macabre else {"side": "left"}
         auto_upd = tk.BooleanVar(self, value=self.auto_update)
-        ttk.Checkbutton(preferences, text="Auto-update app", variable=auto_upd,
-                        command=lambda: self.safely(lambda: self.set_auto_update(auto_upd.get()))).pack(side="right", padx=7)
+        ttk.Checkbutton(preference_row, text="Automatic updates", variable=auto_upd,
+                        command=lambda: self.safely(lambda: self.set_auto_update(auto_upd.get()))).pack(**packing)
         pre = tk.BooleanVar(self, value=(self.update_channel == "prerelease"))
-        ttk.Checkbutton(preferences, text="Include prerelease updates", variable=pre,
-                        command=lambda: self.safely(lambda: self.set_update_channel("prerelease" if pre.get() else "stable"))).pack(side="right", padx=7)
+        ttk.Checkbutton(preference_row, text="Include prereleases", variable=pre,
+                        command=lambda: self.safely(lambda: self.set_update_channel("prerelease" if pre.get() else "stable"))).pack(
+                            padx=0 if self.macabre else 12, **packing)
         motion = tk.BooleanVar(self, value=self.animate_launcher)
-        ttk.Checkbutton(preferences, text="Animate launcher", variable=motion,
-                        command=lambda: self.safely(lambda: self.set_launcher_motion(motion.get()))).pack(side="right", padx=7)
-        self.kit_file = picker = ttk.Combobox(panel, values=list(files), state="readonly")
-        picker.current(0)
-        picker.pack(fill="x", pady=3)
-        box = self.card(self.body)
+        ttk.Checkbutton(preference_row, text="Animate launcher", variable=motion,
+                        command=lambda: self.safely(lambda: self.set_launcher_motion(motion.get()))).pack(**packing)
+        if self.macabre:
+            self.button(preference_row, "Check for updates", lambda: self.check_app_update(manual=True)).pack(
+                anchor="w", pady=(5, 0))
+        box = self.card(self.body, engraved=not self.macabre)
         box.pack(fill="both", expand=True)
+        files_bar = tk.Frame(box, bg=self.palette.panel)
+        files_bar.pack(fill="x", pady=(0, 8))
+        files_title = self.label(files_bar, "Kit file", 10, self.palette.muted, True)
+        if self.macabre:
+            files_title.configure(font=self.heading_font(13), fg=self.palette.text)
+        files_title.pack(side="left", padx=(0, 8))
+        self.kit_file = picker = ttk.Combobox(files_bar, values=list(files), state="readonly", width=28)
+        picker.current(0)
+        picker.pack(side="left", fill="none" if self.macabre else "x", expand=not self.macabre)
         self.kit_editor = editor = tk.Text(
             box, bg=self.palette.side, fg=self.palette.text, insertbackground=self.palette.text, relief="flat",
-            undo=False, wrap="none", font=self.font(11, family="Consolas")[:2], padx=10, pady=8)
+            undo=False, wrap="word" if self.macabre else "none", height=12 if self.macabre else 24,
+            font=self.font(11, family="Consolas")[:2],
+            padx=10, pady=8, highlightthickness=1 if self.macabre else 0, highlightbackground=self.palette.line)
         self._editor_history_reset(editor)
         editor.bind("<<Modified>>", lambda _: self._editor_modified(editor))
         editor.bind("<Control-z>", lambda _: self._editor_undo(editor))
@@ -2816,9 +3233,11 @@ class Studio(tk.Tk):
         self.button(actions, "Open Kit Folder", self.open_kit_folder).pack(side="left", padx=8)
         scroll = ttk.Scrollbar(box, orient="vertical", command=editor.yview)
         scroll.pack(side="right", fill="y")
-        horizontal = ttk.Scrollbar(box, orient="horizontal", command=editor.xview)
-        horizontal.pack(side="bottom", fill="x")
-        editor.configure(yscrollcommand=scroll.set, xscrollcommand=horizontal.set)
+        editor.configure(yscrollcommand=scroll.set)
+        if not self.macabre:
+            horizontal = ttk.Scrollbar(box, orient="horizontal", command=editor.xview)
+            horizontal.pack(side="bottom", fill="x")
+            editor.configure(xscrollcommand=horizontal.set)
         editor.pack(fill="both", expand=True)
         if editor_view is None:
             load()
@@ -3002,6 +3421,11 @@ class Studio(tk.Tk):
 
     def choose_kit(self):
         self.available()
+        self.save()
+        previous = self.project if self.state["projects"] else {}
+        game = previous.get("game") or None
+        if game and not Path(game).is_file():
+            game = None
         dialog = tk.Toplevel(self, bg=self.palette.bg, padx=20, pady=15)
         dialog.title("Add bench kit")
         dialog.transient(self)
@@ -3011,14 +3435,14 @@ class Studio(tk.Tk):
         content = tk.Frame(dialog, bg=self.palette.bg)
         content.pack(side="left", fill="both", expand=True)
         self.label(content, "Add a bench kit", 18, self.palette.text, True).pack(anchor="w", pady=(11, 9))
-        self.label(content, "Import a kit ZIP or benchkit.json. ZIP kits extract to a visible LunaKit folder right beside your game .exe.",
-                   color=self.palette.muted).pack(anchor="w", pady=(0, 14))
+        help_text = ("Import a kit or create a custom project. Studio will reuse your configured game and build paths."
+                     if game else "Import a kit or create a custom project. Set your game and build paths on Home.")
+        self.label(content, help_text, color=self.palette.muted).pack(anchor="w", pady=(0, 14))
         row = tk.Frame(content, bg=self.palette.bg)
         row.pack(fill="x")
         def finish(path):
             if path:
                 p = Path(path)
-                game = (self.project.get("game") or "").strip() or None
                 project = core.import_kit(
                     path, p.parent.name if p.name == "benchkit.json" else p.stem, game_exe=game)
                 self.install_project(project)
@@ -3029,10 +3453,8 @@ class Studio(tk.Tk):
             name = simpledialog.askstring("New bench kit", "Kit name", parent=dialog)
             if not name or not name.strip():
                 return
-            game = (self.project.get("game") or "").strip() or None
             self.install_project(core.create_custom_kit(name.strip(), game_exe=game))
             dialog.destroy()
-            self.show("Settings")
 
         self.button(row, "Import file", lambda: finish(filedialog.askopenfilename(
             parent=dialog, filetypes=[("Kit ZIP or manifest", "*.zip *.json")]))).pack(side="left")
@@ -3041,7 +3463,10 @@ class Studio(tk.Tk):
 
     def install_project(self, project):
         self.save()
+        if self.state["projects"]:
+            core.inherit_kit_paths(project, self.project)
         self.fields.clear()
+        self.field_values.clear()
         self.state["projects"].append(project)
         self.state["active"] = len(self.state["projects"]) - 1
         self.update_projects()
@@ -3168,6 +3593,22 @@ class Studio(tk.Tk):
     def run(self, fresh):
         self.available()
         self.save()
+        needs_game = self.activity or self.fairbench
+        if not needs_game and not self.project.get("game"):
+            _, manifest = core.custom_fields(self.project)
+            runs = core.custom_runs(manifest)
+            only = self.project.get("only")
+            for name, settings in runs.items():
+                if only and name != only:
+                    continue
+                command = core.platform_option(settings, "platform_commands", settings.get("command", ["{game}"]))
+                if isinstance(command, list) and any(isinstance(arg, str) and "{game}" in arg for arg in command):
+                    needs_game = True
+                    break
+        if not self.project.get("build_dir") or (needs_game and not self.project.get("game")):
+            self.setup_open = True
+            self.show("Workspace")
+            raise ValueError("Fill in the missing build destination or game executable in Project setup on Home.")
         core.project_test_kit(self.project)
         if core.project_test_kit(self.project) == "fairbench":
             item = self._single_run_queue_item()
@@ -3527,7 +3968,9 @@ class Studio(tk.Tk):
 
     def result_page(self):
         self.records = core.results(self.project)
-        if self.records:
+        if self.records and self.macabre:
+            self.macabre_result_summary(self.records[-1])
+        elif self.records:
             latest = self.records[-1]
             summary = self.card(self.body, latest["label"])
             summary.pack(fill="x", pady=(0, 12))
@@ -3562,36 +4005,97 @@ class Studio(tk.Tk):
             value.pack(anchor="w")
             self.label(cell, caption, 8, self.palette.muted).pack(anchor="w")
             self.gate_labels[key] = value
-        controls = tk.Frame(self.body, bg=self.palette.bg)
-        controls.pack(fill="x", pady=(0, 9))
+        tools = self.card(self.body, engraved=not self.macabre)
+        tools.pack(fill="x", pady=(0, 9))
+        controls = tk.Frame(tools, bg=self.palette.panel)
+        controls.pack(fill="x")
         self.scope = self.filter_control(controls, "All sessions", "scope", 17)
         options = [*core.METRICS, "Game FPS over time", "Process memory over time"]
         self.metric = ttk.Combobox(controls, state="readonly", width=28, values=options)
         self.metric.current(next((i for i, (key, _) in enumerate(core.METRICS.values())
                                   if any(r[key] is not None for r in self.records)), 0))
         self.metric.pack(side="left", padx=(0, 7))
-        self.pass_filter = self.filter_control(controls, "All passes", "pass", 14)
         actions = controls
-        if self.roomy:
-            actions = tk.Frame(self.body, bg=self.palette.bg)
-            actions.pack(fill="x", pady=(0, 9))
+        if self.roomy or self.macabre:
+            actions = tk.Frame(tools, bg=self.palette.panel)
+            actions.pack(fill="x", pady=(8, 0))
+        self.pass_filter = self.filter_control(actions if self.macabre else controls, "All passes", "pass", 14)
         self.button(actions, "Import ZIP", self.import_result).pack(side="right")
         self.button(actions, "Export CSV", self.export_results).pack(side="right", padx=7)
         self.button(actions, "Failed runs", self.show_failed_runs_dialog).pack(side="right", padx=(0, 7))
-        graph = self.card(self.body)
+        graph = self.card(self.body, engraved=not self.macabre)
         graph.pack(fill="both", expand=True, pady=(0, 10))
-        self.chart = tk.Canvas(graph, bg=self.palette.panel, highlightthickness=0, height=220)
+        self.chart = tk.Canvas(graph, bg=self.palette.panel, highlightthickness=0, height=232 if self.macabre else 220)
         self.chart.pack(fill="both", expand=True)
-        rows = self.card(self.body, "Recorded passes")
+        rows = self.card(self.body, "Recorded passes", engraved=not self.macabre)
         rows.pack(fill="x")
-        self.result_rows = self.tree(rows, [("Run / pass", 185), ("Session", 110), ("Capture FPS", 79),
-                                           ("Game FPS", 76), ("P99 ms", 63), ("RAM MiB", 71), ("Status", 103)],
+        columns = [("Run / pass", 185), ("Session", 110), ("Capture FPS", 79),
+                   ("Game FPS", 76), ("P99 ms", 63), ("RAM MiB", 71), ("Status", 103)]
+        if self.macabre:
+            columns = [("Pass / run", 178), ("Session", 102), ("Capture", 82),
+                       ("Game", 69), ("P99 ms", 76), ("RAM MiB", 81), ("Status", 91)]
+        self.result_rows = self.tree(rows, columns,
                                      height=4, select="extended")
         for control in (self.scope, self.metric, self.pass_filter):
             control.bind("<<ComboboxSelected>>", self.update_results)
         self.result_rows.bind("<<TreeviewSelect>>", lambda _: self.draw())
         self.chart.bind("<Configure>", lambda _: self.draw())
         self.update_results()
+
+    def macabre_result_summary(self, latest):
+        background = "#321C18"
+        card = self.card(self.body, background=background)
+        card.pack(fill="x", pady=(0, 12))
+        title = self.label(card, latest["label"], 14, self.palette.text, True)
+        title.configure(font=self.heading_font(14))
+        title.pack(anchor="w")
+        rule = tk.Frame(card, bg=self.palette.line, height=1)
+        rule.pack(fill="x", pady=(6, 8))
+        run = latest["label"].rsplit(" / ", 1)[0]
+        related = [record for record in self.records
+                   if record["scope"] == latest["scope"] and record["label"].rsplit(" / ", 1)[0] == run]
+        metrics = tk.Frame(card, bg=background)
+        metrics.pack(fill="x")
+        has_trends = False
+        for index, (key, caption, unit) in enumerate((
+                ("capture", "Capture avg FPS", " FPS"), ("game", "Game avg FPS", " FPS"),
+                ("p99", "P99 frame time", " ms"), ("ram", "Peak process memory", " MiB"))):
+            metrics.grid_columnconfigure(index, weight=1, uniform="summary")
+            cell = tk.Frame(metrics, bg=background)
+            cell.grid(row=0, column=index, sticky="nsew", padx=(0, 8))
+            value = latest.get(key)
+            self.label(cell, "—" if value is None else f"{value:g}{unit}", 17, self.palette.accent, True).pack(anchor="w")
+            self.label(cell, caption, 9, self.palette.muted).pack(anchor="w")
+            values = [record[key] for record in related if record.get(key) is not None]
+            if len(values) > 1:
+                has_trends = True
+                spark = tk.Canvas(cell, height=21, bg=background, highlightthickness=0)
+                spark.pack(fill="x", pady=(5, 0))
+                color = self.palette.chart[0 if index < 2 else 1]
+                spark.bind("<Configure>", lambda event, points=values, ink=color:
+                           self.draw_pass_trend(event.widget, points, ink))
+        if has_trends:
+            self.label(card, "Trends across recorded passes", 9, self.palette.muted).pack(anchor="w", pady=(4, 0))
+        if any(key in latest for key in ("watched_pid", "last_title")):
+            proc = latest.get("watched_proc") or "unknown"
+            self.label(card, f"Watched pid {latest.get('watched_pid', '—')} ({proc}) — {latest.get('last_title', '')}",
+                       9, self.palette.muted).pack(anchor="w", pady=(4, 0))
+
+    def draw_pass_trend(self, canvas, values, color):
+        canvas.delete("all")
+        width, height = canvas.winfo_width(), canvas.winfo_height()
+        low, high = min(values), max(values)
+        if high == low:
+            points = [(0, height / 2), (width - 1, height / 2)]
+        else:
+            points = [(i * (width - 1) / (len(values) - 1), height - 3 - (value - low) * (height - 6) / (high - low))
+                      for i, value in enumerate(values)]
+        base = [(0, height), *points, (width - 1, height)]
+        for x in range(0, width, 18):
+            canvas.create_line(x, 0, x, height, fill=self.palette.line, stipple="gray50")
+        canvas.create_line(0, height // 2, width, height // 2, fill=self.palette.line, stipple="gray50")
+        canvas.create_polygon(*base, fill=blend_color(canvas.cget("bg"), color, .25), outline="")
+        canvas.create_line(*points, fill=color, width=1.5)
 
     def filter_control(self, parent, label, key, width):
         widget = ttk.Combobox(parent, state="readonly", width=width,
@@ -3612,7 +4116,11 @@ class Studio(tk.Tk):
             self.result_rows.delete(*existing)
         for index, row in enumerate(self.filtered()):
             metrics = tuple("—" if row[key] is None else f"{row[key]:g}" for key in ("capture", "game", "p99", "ram"))
-            self.result_rows.insert("", "end", iid=str(index), values=(row["label"], row["scope"], *metrics, row["status"]),
+            title = row["label"]
+            if self.macabre:
+                run, _, pass_name = title.rpartition(" / ")
+                title = f"{pass_name} · {run.rsplit(' / ', 1)[-1]}" if run else pass_name
+            self.result_rows.insert("", "end", iid=str(index), values=(title, row["scope"], *metrics, row["status"]),
                                     tags=("odd" if index % 2 else "even",))
         self.draw()
 
@@ -3651,7 +4159,8 @@ class Studio(tk.Tk):
             size = (max(1, round(width * .76)), height)
             if getattr(c, "art_size", None) != size:
                 c.art_size = size
-                c.picture = self.art.photo("results", size, background=self.palette.panel)
+                art = "macabre_results" if self.macabre else "results"
+                c.picture = self.art.photo(art, size, background=self.palette.panel)
             c.create_image(width, height / 2, image=c.picture, anchor="e")
             c.create_text(18, height / 2 - 13, anchor="w", text="No benchmark results yet",
                           fill=self.palette.text, font=self.font(15, "bold"))
@@ -3664,7 +4173,7 @@ class Studio(tk.Tk):
                                      else ("ram_trace", "MiB"))
         data = [(r["label"], r[key]) for r in self.filtered(selected=True)
                 if r[key] is not None and (not timeline or r[key])]
-        c.create_text(7, 10, anchor="nw", text=metric, fill=self.palette.text, font=self.font(14, "bold"))
+        c.create_text(7, 10, anchor="nw", text=metric, fill=self.palette.text, font=self.heading_font(14))
         if not data:
             c.create_text(width / 2, height / 2, text="No measurements for this metric in the selected runs.",
                           fill=self.palette.muted, font=self.font(11))
@@ -3676,15 +4185,33 @@ class Studio(tk.Tk):
 
     def draw_bars(self, data, unit, width, height):
         c = self.chart
-        count = max(1, (height - 46) // 24)
+        spacing = 39 if self.macabre else 24
+        count = max(1, (height - 36) // spacing if self.macabre else (height - 46) // spacing)
         maximum = max(value for _, value in data) or 1
         left, right = min(265, width * .40), width - 105
         for i, (label, value) in enumerate(data[:count]):
-            y = 47 + 24 * i
+            y = (50 if self.macabre else 47) + spacing * i
             end = left + (right - left) * value / maximum
-            c.create_text(7, y, text=label if len(label) < 37 else label[:33] + "…", anchor="w", fill=self.palette.text)
-            c.create_rectangle(left, y - 6, right, y + 6, fill=self.palette.line, outline="")
-            if value:
+            if self.macabre:
+                run, _, pass_name = label.rpartition(" / ")
+                name = run.rsplit(" / ", 1)[-1]
+                name = name if len(name) <= 31 else f"{name[:29]}…"
+                c.create_text(7, y, text=f"{name} /\n{pass_name}" if run else label, anchor="w",
+                              fill=self.palette.text, font=self.font(9))
+                c.create_rectangle(left, y - 10, right, y + 10, fill=self.palette.button, outline="")
+                if value:
+                    featured = value == maximum
+                    start, finish = ("#7A5B38", "#E6C992") if featured else ("#662A25", "#BC584B")
+                    for band in range(10):
+                        color = blend_color(start, finish, band / 9)
+                        top = y - 10 + 2 * band
+                        c.create_rectangle(left, top, end, top + 2, fill=color, outline="")
+                    c.create_rectangle(left, y - 10, end, y + 10, outline=finish)
+            else:
+                c.create_text(7, y, text=label if len(label) < 37 else label[:33] + "…", anchor="w",
+                              fill=self.palette.text)
+                c.create_rectangle(left, y - 6, right, y + 6, fill=self.palette.line, outline="")
+            if value and not self.macabre:
                 c.create_rectangle(left, y - 6, end, y + 6, fill=self.palette.chart[i % len(self.palette.chart)], outline="")
             c.create_text(end + 8, y, text=f"{value:g} {unit}", anchor="w", fill=self.palette.muted)
         if len(data) > count:
