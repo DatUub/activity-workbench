@@ -1,4 +1,4 @@
-﻿"""Local project, kit and result handling for Benchmark Studio."""
+"""Local project, kit and result handling for Benchmark Studio."""
 from __future__ import annotations
 
 import csv
@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -755,6 +756,34 @@ def catalog_source_key(source):
     return source.rstrip("/").removesuffix(".git").casefold()
 
 
+# Builds Studio refuses to download, queue or run, keyed by source repository (any slug a kit gave it) and by catalog id.
+UNSAFE_BUILDS = {
+    "https://github.com/imtaneax/victory-rtx3050-4gb": (
+        "VIctory-RTX3050-4gb is blocked: its shader precompile never finishes. A test run wrote about 1.6 TB of "
+        "shader cache in 23 minutes and filled the disk. It stays blocked until its author fixes the precompile."),
+}
+UNSAFE_BUILD_IDS = {"victory-rtx3050-4gb": "https://github.com/imtaneax/victory-rtx3050-4gb"}
+
+
+def unsafe_build_reason(slug="", source=""):
+    if source and (reason := UNSAFE_BUILDS.get(catalog_source_key(str(source)))):
+        return reason
+    key = UNSAFE_BUILD_IDS.get(str(slug or "").strip().lower())
+    return UNSAFE_BUILDS.get(key, "") if key else ""
+
+
+def refuse_unsafe_builds(root, slugs, sources=None):
+    listed = root and (Path(root) / "builds" / "catalog.txt").is_file()
+    rows = {row[0].strip().lower(): row[2].strip() for row in catalog(Path(root))} if listed else {}
+    for slug in slugs:
+        slug = str(slug or "").strip()
+        if not slug:
+            continue
+        source = (sources or {}).get(slug) or rows.get(slug.lower(), "")
+        if reason := unsafe_build_reason(slug, source):
+            raise ValueError(reason)
+
+
 def merge_activity_catalog(root, entries, *, refresh_gpu=True):
     path = Path(root) / "builds" / "catalog.txt"
     raw = read_text(path)
@@ -769,7 +798,7 @@ def merge_activity_catalog(root, entries, *, refresh_gpu=True):
     changed = False
     for entry in entries:
         source = entry["source"]
-        if not source:
+        if not source or unsafe_build_reason(entry["id"], source):
             continue
         key = catalog_source_key(source)
         if key in sources:
@@ -1688,6 +1717,43 @@ function Get-Source($b) {
     return source.replace(anchor, "\n".join(helpers) + "\n" + anchor, 1)
 
 
+NESTED_ENGINE_BUILD = r"""
+        # Benchmark Studio: a VIctory front end that ships its own larp engine (ReVIve) starts that
+        # engine from larp\target\release and falls back to the legacy engine without it.
+        if ((Test-Path -LiteralPath (Join-Path $src 'larp\Cargo.toml')) -and (Test-Path -LiteralPath (Join-Path $src 'larp\apps\larp\Cargo.toml'))) {
+            $elog = Join-Path $BuildsDir "logs\build-$($b.Name)-engine.log"
+            $esrc = Join-Path $src 'larp'
+            Info 'it ships its own engine in larp\: compiling that too ...'
+            # The game runs inside the engine, so the mod hook goes there as well. The front end starts the
+            # engine with its own environment, so the engine reads the same {P}_MOD the bench sets.
+            $ehook = Add-ViperLink $esrc 'larp' $prefixes[0]
+            if ($ehook.Added) { Ok "engine mod hook: $(if ($ehook.Why) { $ehook.Why } else { 'added' })" }
+            else { Warn "engine mod hook: not added, $($ehook.Why)" }
+            $erc = Invoke-Cargo $esrc 'larp' $elog $true
+            if ($erc -ne 0 -and (Select-String -LiteralPath $elog -Pattern 'lock file|--locked' -SimpleMatch -Quiet)) { $erc = Invoke-Cargo $esrc 'larp' $elog $false }
+            if ($erc -ne 0 -and $ehook.Saved.Count) {
+                Warn 'its engine did not compile with the mod hook: compiling it as published'
+                Undo-ViperLink $ehook
+                $erc = Invoke-Cargo $esrc 'larp' $elog $true
+                if ($erc -ne 0 -and (Select-String -LiteralPath $elog -Pattern 'lock file|--locked' -SimpleMatch -Quiet)) { $erc = Invoke-Cargo $esrc 'larp' $elog $false }
+            }
+            if ($erc -ne 0) {
+                Get-Content -LiteralPath $elog -Tail 15 -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "       $_" -ForegroundColor DarkGray }
+                throw "its engine in larp\ didn't compile. The full output is in ${elog}."
+            }
+            Ok 'compiled its engine in larp\target\release'
+        }
+"""
+
+
+def add_nested_engine_build(source):
+    anchor = '        Ok "compiled: $built"\n'
+    normalized = source.replace("\r\n", "\n")
+    if normalized.count(anchor) != 1 or "larp\\apps\\larp\\Cargo.toml" in normalized:
+        return source
+    return normalized.replace(anchor, anchor + NESTED_ENGINE_BUILD.lstrip("\n"), 1)
+
+
 def studio_setup_script(source):
     # Reuse the kit's tooling, downloads and launchers while taking selections and output from Studio.
     selection = r"""
@@ -1719,8 +1785,349 @@ if ($env:LUNA_BUILD_REF) { $chosen[0].Version = $env:LUNA_BUILD_REF }
     source = source.split("Write-Host '  Next:'", 1)[0]
     source = re.sub(r"(?m)^([ \t]*)(\$rc = Invoke-Cargo\b)", r"\1Write-Host 'Compiling build'\n\1\2",
                     source, count=1)
+    source = add_nested_engine_build(source)
     source = add_resilient_network(add_libdeflate_retry(source))
     return "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)\n" + source
+
+
+def activity_kit_is_victory_only(root):
+    try:
+        setup = read_text(Path(root) / "scripts" / "setup.ps1")
+    except FileNotFoundError:
+        return False
+    return "it benches victory-family builds only" in setup.casefold()
+
+
+def activity_build_needs_larp(row, info=None):
+    family = (info or {}).get("family", "")
+    if family in ("larp", "victory"):
+        return family == "larp"
+    return activity_build_requires_native_link(row)
+
+
+def activity_build_requires_native_link(row):
+    return (github_repository(row[2]) or "").casefold() == "dagorhir-larpiest/dagorhir"
+
+
+def activity_runner_entry(slug):
+    return f"{slug}|builds/{slug}/runner.json|{slug}||1|2400|BENCH_DATA_DIR|none"
+
+
+def write_activity_build_runner(root, work, row, info):
+    slug = row[0]
+    destination = root / "builds" / slug / "runner.json"
+    existing = read_json(destination, {}) or {}
+    if existing and not (existing.get("_studioFamily") or existing.get("generatedFrom")):
+        return
+    runner = read_json(root / "builds" / "_template" / "runner.json")
+    if not isinstance(runner, dict):
+        raise ValueError("The imported kit is missing its runner template.")
+    family = info.get("family", "victory")
+    exe = build_executable(work, slug, info)
+    source = work / f"{slug}-src"
+    prefixes = info.get("prefixes") or [info.get("envPrefix") or family.upper()]
+    if isinstance(prefixes, str):
+        prefixes = [prefixes]
+    prefixes = [prefix for prefix in prefixes if re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*", prefix)]
+    link = "build" if info.get("viperLink") is True else "copy"
+    runner.update(name=slug, display=row[1], exe=str(exe), workDir=str(exe.parent if family == "larp" else source),
+                  sourceDir=str(source) if source.is_dir() else "", family=family,
+                  prefixes=prefixes or [family.upper()], link=link,
+                  boot="keys", keepAlive="keys", requires=[], _studioFamily=family)
+    prep = (info.get("prep") or "").split()
+    runner["prep"] = [f"{command} {{game}}" if command != "warm" else command for command in prep]
+    if family == "larp":
+        runner["args"] = ["run", '"{gamePath}"', "--execute", "--console", "{console}", "--", "-skipToIIS"]
+    rt = re.fullmatch(r"env:([A-Z0-9_]+)=([^/]*)/.*", info.get("rayTracing") or "")
+    if rt:
+        runner.setdefault("env", {})[rt[1]] = rt[2]
+    runner.pop("generatedFrom", None)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    write_json(destination, runner)
+
+
+def stage_activity_build_setup(project, root, temporary):
+    stage = temporary / "multi-family-setup"
+    # A retry stages again into the same temporary folder.
+    shutil.rmtree(stage, ignore_errors=True)
+    with zipfile.ZipFile(BUNDLE) as bundle:
+        fair_files = [name.removeprefix("activity-bench-kit/") for name in bundle.namelist()
+                      if name.startswith("activity-bench-kit/fair/") and not name.endswith("/")]
+        for name in ("scripts/setup.ps1", "config.ps1", *fair_files):
+            path = stage / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(bundle.read(f"activity-bench-kit/{name}"))
+    (stage / "builds").mkdir()
+    shutil.copyfile(root / "builds" / "catalog.txt", stage / "builds" / "catalog.txt")
+    for name in ("scripts/viper-link.ps1", "scripts/viper-link/viper_link.rs"):
+        hook = root / name
+        if not hook.is_file():
+            break
+        (stage / name).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(hook, stage / name)
+    presentmon = root / "tools" / "PresentMon.exe"
+    if presentmon.is_file():
+        (stage / "tools").mkdir()
+        shutil.copyfile(presentmon, stage / "tools" / "PresentMon.exe")
+    configure_activity({**project, "root": str(stage)}, game_required=False)
+    return stage
+
+
+def studio_viper_build_setup(source):
+    """Use the imported kit's mod hook when building through the bundled setup."""
+    compile_marker = "        # Compile."
+    failure_marker = "        if ($rc -ne 0 -or -not (Test-Path $built)) {"
+    output_marker = '        Ok "compiled: $built"'
+    metadata_marker = "            launcher = $b.Launcher; prep ="
+    if any(source.count(marker) != 1 for marker in (compile_marker, failure_marker, output_marker, metadata_marker)):
+        raise ValueError("Studio could not attach the kit's native mod hook to this setup script.")
+    source = source.replace(compile_marker, r'''        . (Join-Path $Kit 'scripts\viper-link.ps1')
+        $hook = Add-ViperLink $src $pk.Package $prefixes[0]
+        if ($hook.Added) { Ok "kit mod hook: $($hook.Why)" }
+        elseif ($env:LUNA_REQUIRE_VIPER) { throw "The kit could not add the required mod hook: $($hook.Why)" }
+        else { Warn "kit mod hook unavailable: $($hook.Why)" }
+''' + compile_marker)
+    source = source.replace(failure_marker, r'''        if ($rc -ne 0 -and $hook.Added -and $hook.Saved.Count -and -not $env:LUNA_REQUIRE_VIPER) {
+            Warn 'The mod hook did not compile. Restoring the upstream source before retrying.'
+            Undo-ViperLink $hook
+            $hook.Added = $false
+            $rc = Invoke-Cargo $src $pk.Package $blog $true
+        }
+''' + failure_marker)
+    source = source.replace(output_marker, r'''        $viperLink = $hook.Added -and [Text.Encoding]::ASCII.GetString(
+            [IO.File]::ReadAllBytes($built)).Contains("$($prefixes[0])_VIPER_PATCH")
+        if ($env:LUNA_REQUIRE_VIPER -and -not $viperLink) { throw "The compiled build does not expose the required kit mod hook." }
+''' + output_marker)
+    return source.replace(metadata_marker, "            viperLink = $viperLink\n" + metadata_marker)
+
+
+BUILD_SIDECAR_FOLDERS = ("shader-replace",)
+BLAKE3_INTRINSICS_ENV = {"CARGO_FEATURE_PREFER_INTRINSICS": "1"}
+
+
+# Upstream data files that some forks leave out of their repositories. Restored from another
+# installed build only when the build log names the file and the donor matches this SHA-256.
+SHARED_SOURCE_FILES = {
+    "crates/larp-formats/src/bcpack-tables.bin":
+        "1f1d4760419202bb5672f0c428ce51e456b5d08fbaec8f371d043fd94e01c36b",
+}
+
+
+def _build_log_text(work, slug):
+    text = []
+    for name in (f"build-{slug}.log", f"build-{slug}-engine.log"):
+        try:
+            text.append((Path(work) / "logs" / name).read_text(encoding="utf-8", errors="replace"))
+        except OSError:
+            pass
+    return "\n".join(text)
+
+
+def build_hit_masm_line_limit(work, slug):
+    return "A1009" in _build_log_text(work, slug)
+
+
+def _github_get(url, timeout=30, limit=None):
+    request = urllib.request.Request(url, headers={"Accept": "application/vnd.github+json",
+                                                   "User-Agent": "LUNA-Benchmark-Studio"})
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        return response.read(limit) if limit else response.read()
+
+
+def source_has_rust_program(source):
+    source = Path(source)
+    return (source / "Cargo.toml").is_file() or any(source.glob("apps/*/Cargo.toml"))
+
+
+def restore_release_source(work, slug, row, fetch=_github_get):
+    """Use a release's checksummed source zip when the repository itself holds no Rust source.
+
+    Some projects (Project Luna) keep notes and patches in the repository and attach their
+    complete source to each release as <name>-source.zip, listed in SHA256SUMS.txt. The zip is
+    unpacked over the git checkout so Setup builds it; nothing is used unless its SHA-256 matches."""
+    source = Path(work) / f"{slug}-src"
+    repo = github_repository(row[2])
+    if not repo or not (source / ".git").is_dir() or source_has_rust_program(source):
+        return ""
+    release = json.loads(fetch(f"https://api.github.com/repos/{repo}/releases/latest", limit=1024 * 1024))
+    assets = {a.get("name"): a.get("browser_download_url") for a in release.get("assets", [])
+              if isinstance(a, dict)}
+    zips = [name for name in assets if isinstance(name, str) and name.endswith("-source.zip")]
+    if len(zips) != 1 or "SHA256SUMS.txt" not in assets:
+        return ""
+    name = zips[0]
+    sums = fetch(assets["SHA256SUMS.txt"], limit=64 * 1024).decode("utf-8", "replace")
+    expected = next((line.split()[0].lower() for line in sums.splitlines()
+                     if len(line.split()) == 2 and line.split()[1].lstrip("*") == name), "")
+    data = fetch(assets[name], timeout=120)
+    if not re.fullmatch(r"[0-9a-f]{64}", expected) or hashlib.sha256(data).hexdigest() != expected:
+        raise ValueError(f"{name} from {repo}'s release does not match its SHA256SUMS.txt.")
+    base = source.resolve()
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        names = [info.filename for info in archive.infolist() if not info.is_dir()]
+        tops = {n.split("/", 1)[0] for n in names}
+        strip = (tops.pop() + "/") if len(tops) == 1 and all("/" in n for n in names) else ""
+        for info in archive.infolist():
+            rel = info.filename[len(strip):] if info.filename.startswith(strip) else info.filename
+            if info.is_dir() or not rel or rel.split("/", 1)[0] == ".git":
+                continue
+            dest = (base / rel).resolve()
+            if base not in dest.parents:
+                raise ValueError(f"{name} contains an unsafe path: {info.filename}")
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(archive.read(info))
+    if not source_has_rust_program(source):
+        raise ValueError(f"{name} from {repo}'s release has no Rust program either.")
+    return f"{release.get('tag_name', 'latest')}/{name}"
+
+
+def restore_shared_source_files(work, slug):
+    """Copy upstream data files a fork's repository is missing, verified by SHA-256."""
+    work = Path(work)
+    text = _build_log_text(work, slug).replace("\\", "/")
+    source = work / f"{slug}-src"
+    restored = []
+    for rel, sha in SHARED_SOURCE_FILES.items():
+        dest = source / rel
+        if f"couldn't read `{rel}`" not in text or dest.exists():
+            continue
+        for donor_root in sorted(work.glob("*-src")):
+            donor = donor_root / rel
+            if donor_root == source or not donor.is_file():
+                continue
+            if hashlib.sha256(donor.read_bytes()).hexdigest() == sha:
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(donor, dest)
+                restored.append(rel)
+                break
+    return restored
+
+
+def link_build_sidecars(work, slug, info):
+    """Expose folders a build compiles under target/ next to its executable.
+
+    Some builds (JAXE) compile replacement shaders into target/<name> but look for
+    them beside the executable at runtime. Link them with a junction so the build
+    starts from Studio's layout without copying the files."""
+    exe = build_executable(work, slug, info or {})
+    target = work / f"{slug}-src" / "target"
+    linked = []
+    if not exe.name or not target.is_dir():
+        return linked
+    for name in BUILD_SIDECAR_FOLDERS:
+        source, dest = target / name, exe.parent / name
+        if not source.is_dir() or dest.exists() or os.path.lexists(dest):
+            continue
+        try:
+            if os.name == "nt":
+                import _winapi
+                _winapi.CreateJunction(str(source), str(dest))
+            else:
+                dest.symlink_to(source, target_is_directory=True)
+        except OSError:
+            shutil.copytree(source, dest)
+        linked.append(name)
+    return linked
+
+
+AGILITY_PACKAGE = "microsoft.direct3d.d3d12"
+AGILITY_FILES = ("D3D12Core.dll", "d3d12SDKLayers.dll")
+
+
+def pe_file_version(path):
+    """(major, minor, build, revision) from a PE file's VS_FIXEDFILEINFO, or None."""
+    try:
+        data = Path(path).read_bytes()
+    except OSError:
+        return None
+    at = data.find(b"\xbd\x04\xef\xfe")
+    if at < 0 or len(data) < at + 16:
+        return None
+    ms = int.from_bytes(data[at + 8:at + 12], "little")
+    ls = int.from_bytes(data[at + 12:at + 16], "little")
+    return ms >> 16, ms & 0xFFFF, ls >> 16, ls & 0xFFFF
+
+
+def declared_agility_version(tree, skip=()):
+    """The D3D12SDKVersion a Rust program exports, from its source, or None."""
+    tree = Path(tree)
+    pattern = re.compile(r"\bD3D12SDKVersion\s*:\s*u32\s*=\s*(\d+)")
+    for path in tree.rglob("*.rs"):
+        parts = path.relative_to(tree).parts
+        if "target" in parts or (parts and parts[0] in skip):
+            continue
+        try:
+            match = pattern.search(path.read_text(encoding="utf-8", errors="replace"))
+        except OSError:
+            continue
+        if match:
+            return int(match[1])
+    return None
+
+
+def fetch_agility_runtime(work, minor, fetch=_github_get):
+    """Microsoft's Agility SDK runtime 1.<minor>.x from nuget.org, checked against NuGet's catalog hash."""
+    import base64
+    index = json.loads(fetch(f"https://api.nuget.org/v3-flatcontainer/{AGILITY_PACKAGE}/index.json", limit=1024 * 1024))
+    versions = [v for v in index.get("versions", []) if re.fullmatch(rf"1\.{minor}\.\d+", v)]
+    if not versions:
+        raise ValueError(f"nuget.org has no Agility SDK 1.{minor}.x.")
+    version = max(versions, key=lambda v: int(v.rsplit(".", 1)[1]))
+    cache = Path(work) / "runtimes" / f"D3D12-{version}"
+    if all((cache / name).is_file() for name in AGILITY_FILES):
+        return cache, version
+    leaf = json.loads(fetch(f"https://api.nuget.org/v3/registration5-semver1/{AGILITY_PACKAGE}/{version}.json",
+                            limit=1024 * 1024))
+    entry = json.loads(fetch(leaf["catalogEntry"], limit=4 * 1024 * 1024))
+    if entry.get("packageHashAlgorithm", "").upper() != "SHA512":
+        raise ValueError("NuGet's catalog gave no SHA-512 for the Agility SDK package.")
+    package = fetch(f"https://api.nuget.org/v3-flatcontainer/{AGILITY_PACKAGE}/{version}/{AGILITY_PACKAGE}.{version}.nupkg",
+                    timeout=120)
+    if base64.b64encode(hashlib.sha512(package).digest()).decode() != entry.get("packageHash"):
+        raise ValueError(f"The Agility SDK {version} package does not match NuGet's catalog hash.")
+    cache.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(io.BytesIO(package)) as archive:
+        for name in AGILITY_FILES:
+            (cache / name).write_bytes(archive.read(f"build/native/bin/x64/{name}"))
+    return cache, version
+
+
+def ensure_agility_runtimes(work, slug, info, fetch=_github_get):
+    """Put the Agility SDK version each of the build's programs exports into its D3D12 folder.
+
+    The kit copies one runtime (1.620.x) beside every build; a program that exports another
+    D3D12SDKVersion (JAXE: 621) gets no device with it. ReVIve's engine in larp\\ needs one too."""
+    work = Path(work)
+    source = work / f"{slug}-src"
+    exe = build_executable(work, slug, info or {})
+    places = []
+    if exe.name:
+        places.append((exe.parent, declared_agility_version(source, skip=("larp",))))
+    engine_dir = source / "larp" / "target" / "release"
+    if any((engine_dir / name).is_file() for name in ("ReVIve.exe", "larp.exe")):
+        places.append((engine_dir, declared_agility_version(source / "larp")))
+    shipped = work / "runtimes" / "D3D12"
+    done = []
+    for folder, minor in places:
+        current = pe_file_version(folder / "D3D12" / "D3D12Core.dll")
+        if minor is None:
+            if current or not (shipped / "D3D12Core.dll").is_file():
+                continue
+            origin, label = shipped, "the kit's"
+        else:
+            if current and current[1] == minor:
+                continue
+            kit_version = pe_file_version(shipped / "D3D12Core.dll")
+            if kit_version and kit_version[1] == minor:
+                origin, label = shipped, "the kit's"
+            else:
+                origin, label = fetch_agility_runtime(work, minor, fetch)
+        (folder / "D3D12").mkdir(parents=True, exist_ok=True)
+        for name in AGILITY_FILES:
+            if (origin / name).is_file():
+                shutil.copyfile(origin / name, folder / "D3D12" / name)
+        done.append(f"{folder.relative_to(source) if source in folder.parents else folder}: Agility SDK {label}")
+    return done
 
 
 def install_activity_build(project, row, revision, log):
@@ -1730,41 +2137,118 @@ def install_activity_build(project, row, revision, log):
     paths = list(managed_build_paths(root, work, row))
     repair_release_revisions(root, [slug])
     work.mkdir(parents=True, exist_ok=True)
-    scaffold = root / "scripts" / f".luna-setup-{uuid.uuid4().hex}.ps1"
-    setup = studio_setup_script(read_text(root / "scripts" / "setup.ps1"))
+    mixed_runner = activity_kit_is_victory_only(root) and (root / "builds" / "_template" / "runner.json").is_file()
+    current = installed_build(work, slug)
+    retry_env = {}
     with tempfile.TemporaryDirectory(prefix="luna-build-") as temporary:
-        entry_file = Path(temporary) / "queue.txt"
-        try:
-            atomic_text(scaffold, setup, "utf-8-sig")
-            updating = bool(revision and installed_build(work, slug))
+        scratch = Path(temporary)
+        entry_file = scratch / "queue.txt"
+        fallback = scratch / "use-multi-family-setup"
 
-            def install():
+        def run_setup(setup_root, detect_fallback=False):
+            scaffold = setup_root / "scripts" / f".luna-setup-{uuid.uuid4().hex}.ps1"
+            setup = studio_setup_script(read_text(setup_root / "scripts" / "setup.ps1"))
+            require_viper = setup_root != root and activity_build_requires_native_link(row)
+            if setup_root != root and (setup_root / "scripts/viper-link/viper_link.rs").is_file():
+                setup = studio_viper_build_setup(setup)
+            elif require_viper:
+                raise ValueError("The imported kit is missing its native mod hook files. Reimport the complete kit before rebuilding.")
+            if detect_fallback:
+                setup = re.sub(r"(?m)^([ \t]*)\$pk = Find-Package \$src[ \t]*\r?$",
+                               lambda m: m[1] + "$pk = Find-Package $src\n" + m[1] +
+                               "if (-not $pk -or ($pk.Package -notin 'victory', 'mothercore' -and "
+                               "(Test-Path -LiteralPath (Join-Path $src 'apps\\larp\\Cargo.toml')))) { "
+                               "New-Item -ItemType File -Path $env:LUNA_BUILD_FALLBACK -Force | Out-Null; "
+                               "throw 'The build needs multi-family setup.' }", setup, count=1)
+            entry_file.unlink(missing_ok=True)
+            try:
+                atomic_text(scaffold, setup, "utf-8-sig")
                 run_logged([POWERSHELL, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
-                            "-File", str(scaffold)], root,
+                            "-File", str(scaffold)], setup_root,
                            {"LUNA_BUILD_ID": slug, "LUNA_BUILD_REF": revision,
-                            "LUNA_BUILD_QUEUE": str(entry_file), "GIT_TERMINAL_PROMPT": "0",
-                            "GCM_INTERACTIVE": "never"}, log)
-                rows = read_text(entry_file).splitlines()
-                entry = next((line for line in rows if line.startswith(slug + "|")), "")
-                if not entry or not installed_build(work, slug):
-                    raise RuntimeError("Setup ended before the build was ready. See the build log.")
-                expected = (project.get("expected_sha256") or {}).get(f"build:{slug}", "")
-                sha = record_build_sha(work, slug, expected)
-                remember_installed_build(project, slug, work, installed_build(work, slug))
-                log.write(f"> Verified build executable SHA-256: {sha}\n".encode("utf-8"))
-                if len(row) > 4 and row[4].strip() == "?":
-                    detected_gpu = detect_local_source_gpu(work, slug)
-                    if detected_gpu != "?":
-                        update_catalog_gpu(root, slug, detected_gpu)
-                write_queue_entry(root, slug, entry)
+                            "LUNA_BUILD_QUEUE": str(entry_file), "LUNA_BUILD_FALLBACK": str(fallback), "GIT_TERMINAL_PROMPT": "0",
+                            "GCM_INTERACTIVE": "never", "LUNA_REQUIRE_VIPER": "1" if require_viper else "",
+                            # Some builds commit deeply nested save files; let git create them.
+                            "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "core.longpaths",
+                            "GIT_CONFIG_VALUE_0": "true",
+                            **retry_env}, log)
+            finally:
+                scaffold.unlink(missing_ok=True)
 
-            if updating:
-                with replace_build_files(paths, keep_new=True):
-                    install()
-            else:
-                install()
-        finally:
-            scaffold.unlink(missing_ok=True)
+        def install():
+            fallback.unlink(missing_ok=True)
+            use_fallback = mixed_runner and activity_build_needs_larp(row, current)
+            if not use_fallback:
+                try:
+                    run_setup(root, detect_fallback=mixed_runner)
+                except RuntimeError:
+                    if not fallback.is_file():
+                        raise
+                    use_fallback = True
+            if use_fallback:
+                log.write(b"> Using multi-family setup for this build in the current benchmark kit.\n")
+                run_setup(stage_activity_build_setup(project, root, scratch))
+            rows = read_text(entry_file).splitlines() if entry_file.is_file() else []
+            entry = next((line for line in rows if line.startswith(slug + "|")), "")
+            info = installed_build(work, slug)
+            if not entry or not info:
+                raise RuntimeError("Setup ended before the build was ready. See the build log.")
+            if use_fallback and activity_build_requires_native_link(row) and info.get("viperLink") is not True:
+                raise ValueError(f"{row[1]} needs the kit's native mod hook before it can run.")
+            expected = (project.get("expected_sha256") or {}).get(f"build:{slug}", "")
+            sha = record_build_sha(work, slug, expected)
+            info = installed_build(work, slug)
+            remember_installed_build(project, slug, work, info)
+            log.write(f"> Verified build executable SHA-256: {sha}\n".encode("utf-8"))
+            for name in link_build_sidecars(work, slug, info):
+                log.write(f"> Linked {name} beside the build executable.\n".encode("utf-8"))
+            try:
+                for note in ensure_agility_runtimes(work, slug, info):
+                    log.write(f"> Installed {note} for the version this build exports.\n".encode("utf-8"))
+            except (OSError, ValueError, KeyError, zipfile.BadZipFile) as error:
+                log.write(f"> Could not install the Agility SDK version this build exports: {error}\n".encode("utf-8"))
+            if len(row) > 4 and row[4].strip() == "?":
+                detected_gpu = detect_local_source_gpu(work, slug)
+                if detected_gpu != "?":
+                    update_catalog_gpu(root, slug, detected_gpu)
+            if use_fallback:
+                write_activity_build_runner(root, work, row, info)
+                entry = activity_runner_entry(slug)
+            write_queue_entry(root, slug, entry)
+
+        def install_with_retry():
+            for _attempt in range(3):
+                try:
+                    return install()
+                except RuntimeError:
+                    repaired = False
+                    if not retry_env and build_hit_masm_line_limit(work, slug):
+                        # blake3's MASM step fails when the build folder's path is long (A1009). Its C
+                        # intrinsics give the same hashing without the assembler, so rebuild with them.
+                        retry_env.update(BLAKE3_INTRINSICS_ENV)
+                        log.write(b"> The assembler rejected a long build path. Rebuilding blake3 with C intrinsics.\n")
+                        repaired = True
+                    for rel in restore_shared_source_files(work, slug):
+                        log.write(f"> Restored {rel} (SHA-256 verified) that this build's repository leaves out.\n".encode("utf-8"))
+                        repaired = True
+                    if not repaired:
+                        try:
+                            used = restore_release_source(work, slug, row)
+                        except (OSError, ValueError, zipfile.BadZipFile) as error:
+                            log.write(f"> Release source could not be used: {error}\n".encode("utf-8"))
+                            used = ""
+                        if used:
+                            log.write(f"> The repository holds no Rust source; using its release source {used} (SHA-256 verified).\n".encode("utf-8"))
+                            repaired = True
+                    if not repaired:
+                        raise
+            install()
+
+        if revision and current:
+            with replace_build_files(paths, keep_new=True):
+                install_with_retry()
+        else:
+            install_with_retry()
 
 
 def delete_activity_build(project, row):
@@ -1772,6 +2256,9 @@ def delete_activity_build(project, row):
     work = validate_paths(project, game_required=False, check_game=False)
     slug = row[0]
     paths = list(managed_build_paths(root, work, row))
+    runner = root.resolve() / "builds" / slug / "runner.json"
+    if runner.resolve() == runner and (read_json(runner, {}) or {}).get("_studioFamily"):
+        paths.append(runner)
     if not (installed_build(work, slug) or any(path.exists() for path in paths)):
         raise ValueError("There is no managed download to delete for this build.")
     with replace_build_files(paths, keep_new=False):
@@ -1877,11 +2364,12 @@ def activity_run_builds(project):
     work = Path(project.get("build_dir") or "")
     if not work.is_absolute():
         return names
+    mixed_runner = activity_kit_is_victory_only(root)
     for row in catalog(root):
         slug = row[0]
         if slug not in names:
             info = installed_build(work, slug)
-            if info and detect_build_family(source=row[2], name=row[1], info=info) == "victory":
+            if info and (mixed_runner or detect_build_family(source=row[2], name=row[1], info=info) == "victory"):
                 names.append(slug)
     return names
 
@@ -1920,9 +2408,9 @@ def prepare_activity_run(project, fresh):
         names.append(only)
     if not names or (only and only not in names):
         raise ValueError("Open Builds and download a build or use Finish setup to register it with this kit.")
-    catalog_ids = {row[0] for row in catalog(root)}
+    catalog_rows = {row[0]: row for row in catalog(root)}
     unavailable = [slug for slug in ([only] if only else names)
-                   if slug in catalog_ids and not resolve_build(project, slug)]
+                   if slug in catalog_rows and not resolve_build(project, slug)]
     if unavailable:
         raise ValueError("Download the missing build(s) at the selected destination: " + ", ".join(unavailable))
     code = project["code"].strip().upper()
@@ -1934,9 +2422,17 @@ def prepare_activity_run(project, fresh):
     if code and (not re.fullmatch(r"AV-[A-Z0-9]{4}-[A-Z0-9]{4}", code)
                  or code in {"AV-XXXX-XXXX", "AV-7K3Q-9M2P"}):
         raise ValueError("Enter an actiVIty run code or leave it blank for local testing.")
+    if activity_kit_is_victory_only(root) and (root / "builds" / "_template" / "runner.json").is_file():
+        for slug in ([only] if only else names):
+            row = catalog_rows.get(slug)
+            build = installed_build(work, slug) if row else None
+            if build and activity_build_needs_larp(row, build):
+                if activity_build_requires_native_link(row) and build.get("viperLink") is not True:
+                    raise ValueError(f"{row[1]}'s installed launcher cannot use this kit's linked game copy. "
+                                     "Select Repair launcher on its Builds row to rebuild it with the native mod hook.")
+                write_activity_build_runner(root, work, row, build)
     if register:
-        # The kit uses this queue row to generate its runner from build-info.
-        write_queue_entry(root, only, f"{only}|builds/{only}/runner.json|{only}||1|2400|BENCH_DATA_DIR|none")
+        write_queue_entry(root, only, activity_runner_entry(only))
     return root, code, only
 
 
@@ -2061,6 +2557,8 @@ def build_fairbench_params(project, item=None, fairbench_root=None):
     if not exe.is_file():
         raise ValueError(f"The build executable was not found: {exe}")
     info = resolved["info"] if resolved else {}
+    if reason := unsafe_build_reason(slug or exe.stem, item.get("source") or info.get("source") or ""):
+        raise ValueError(reason)
     prefix = detect_env_prefix(str(exe), source=item.get("source", ""), name=item.get("name") or slug, info=info)
     family = detect_build_family(str(exe), source=item.get("source", ""), name=item.get("name") or slug, info=info)
     profile = normalize_profile(item.get("profile") or project.get("profile") or "series-s")
@@ -2139,6 +2637,112 @@ def start_fairbench_run(project, item=None, *, elevated=False, fairbench_root=No
             "payload": payload, "wrapper": wrapper, "started": started,
             "item_id": (item or {}).get("id", ""), "project_root": str(kit_root),
             "profile": plan["profile"], "slug": plan["slug"], "build_name": plan["build_name"]}
+
+
+RUN_GROWTH_LIMIT_GB = 20
+RUN_MIN_FREE_GB = 5
+RUN_GUARD_INTERVAL = 15
+
+
+RUN_GUARD_MAX_HOURS = 72
+
+
+def tree_bytes(path):
+    total = 0
+    for folder, _, files in os.walk(path, onerror=lambda error: None):
+        for name in files:
+            try:
+                total += os.lstat(os.path.join(folder, name)).st_size
+            except OSError:
+                pass
+    return total
+
+
+def guard_roots(*paths):
+    roots = []
+    for value in paths:
+        if not value:
+            continue
+        try:
+            path = Path(value).resolve()
+        except OSError:
+            continue
+        if path.is_dir() and path not in roots:
+            roots.append(path)
+    # A folder inside another watched folder would be counted twice.
+    return [p for p in roots if not any(o != p and o in p.parents for o in roots)]
+
+
+class RunDiskGuard:
+    """Stops a benchmark whose files grow without end (a runaway shader cache) before it fills the disk."""
+
+    def __init__(self, roots, *, growth_limit_gb=RUN_GROWTH_LIMIT_GB, min_free_gb=RUN_MIN_FREE_GB,
+                 interval=RUN_GUARD_INTERVAL):
+        self.roots = guard_roots(*roots)
+        self.growth_limit = float(growth_limit_gb) * 1024 ** 3
+        self.min_free = float(min_free_gb) * 1024 ** 3
+        self.interval = interval
+        self.tripped = ""
+        self.handled = False
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._watch, daemon=True, name="run-disk-guard")
+
+    def start(self):
+        if self.roots:
+            self._thread.start()
+        return self
+
+    def stop(self):
+        self._stop.set()
+
+    def check(self, baseline):
+        for root in self.roots:
+            try:
+                free = shutil.disk_usage(root).free
+            except OSError:
+                continue
+            if free < self.min_free:
+                return (f"Run stopped: the drive of {root} is down to {free / 1024 ** 3:.1f} GB free "
+                        f"(the guard stops runs below {self.min_free / 1024 ** 3:.0f} GB).")
+        grown = sum(max(0, tree_bytes(root) - baseline.get(root, 0)) for root in self.roots)
+        if grown > self.growth_limit:
+            return (f"Run stopped: it wrote {grown / 1024 ** 3:.0f} GB to the kit and build folders "
+                    f"(limit {self.growth_limit / 1024 ** 3:.0f} GB). A build's shader cache is likely growing without end.")
+        return ""
+
+    def _watch(self):
+        baseline = {root: tree_bytes(root) for root in self.roots}
+        for _ in range(int(RUN_GUARD_MAX_HOURS * 3600 / max(self.interval, 0.01))):
+            if self._stop.wait(self.interval):
+                return
+            reason = self.check(baseline)
+            if reason:
+                self.tripped = reason
+                return
+
+
+def kill_run(proc, roots, kit_root=None):
+    """Ends a run hard: STOP for the kit queue, the launcher's process tree, and any process started from the roots."""
+    if kit_root:
+        try:
+            (Path(kit_root) / "STOP").touch()
+        except OSError:
+            pass
+    if proc is not None and proc.poll() is None:
+        if WINDOWS:
+            subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], capture_output=True,
+                           creationflags=HIDDEN, timeout=60, check=False)
+        else:
+            proc.kill()
+    roots = [str(Path(root)) for root in roots or [] if root]
+    if WINDOWS and roots:
+        script = ("$roots = $env:LUNA_KILL_ROOTS -split '\\|'; "
+                  "Get-CimInstance Win32_Process | Where-Object { $exe = $_.ExecutablePath; "
+                  "$exe -and ($roots | Where-Object { $exe.StartsWith($_.TrimEnd('\\') + '\\', "
+                  "[StringComparison]::OrdinalIgnoreCase) }) } | "
+                  "ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }")
+        subprocess.run([POWERSHELL, "-NoProfile", "-Command", script], capture_output=True, creationflags=HIDDEN,
+                       env={**os.environ, "LUNA_KILL_ROOTS": "|".join(roots)}, timeout=120, check=False)
 
 
 def wait_for_file_stable(path, timeout=15, settle=0.4):
@@ -2473,8 +3077,23 @@ def repair_activity_input_hold(root):
         atomic_text(path, repaired, "utf-8-sig")
 
 
+# Game settings Studio adds to every run through the kit's BENCH_EXTRA_ENV (the kit strips a
+# build's own prefixed variables from the shell, and records BENCH_EXTRA_ENV in results.json).
+# DARNER_NV_HEAP_OFFER=0: Darner otherwise raises NVIDIA's shader heap as administrator and
+# restarts itself mid-start, which loses the process the kit is watching.
+STUDIO_GAME_ENV = {"DARNER_NV_HEAP_OFFER": "0"}
+
+
+def studio_extra_env(existing=""):
+    names = {part.split("=", 1)[0].strip().upper() for part in (existing or "").split(";") if "=" in part}
+    added = [f"{name}={value}" for name, value in STUDIO_GAME_ENV.items() if name.upper() not in names]
+    return ";".join(part for part in [*(existing or "").split(";"), *added] if part.strip())
+
+
 def start_activity(root, code, only, elevated, fresh):
     # Launch via a plain-text script + JSON payload instead of -EncodedCommand to avoid AV false positives.
+    queued = queue(Path(root)) if (Path(root) / "queue.txt").is_file() else []
+    refuse_unsafe_builds(root, [only] if only else queued)
     repair_activity_pass_launcher(root)
     repair_activity_start_launcher(root)
     repair_activity_gpu_tool_guards(root)
@@ -2484,7 +3103,8 @@ def start_activity(root, code, only, elevated, fresh):
     scripts_dir.mkdir(parents=True, exist_ok=True)
     payload_path = scripts_dir / ".luna-run.json"
     launcher_path = scripts_dir / ".luna-run.ps1"
-    write_json(payload_path, {"root": str(root), "code": code, "only": only, "fresh": fresh})
+    write_json(payload_path, {"root": str(root), "code": code, "only": only, "fresh": fresh,
+                              "extraEnv": studio_extra_env(os.environ.get("BENCH_EXTRA_ENV", ""))})
     body = r"""$ErrorActionPreference = 'Stop'
 try {
     $cm = @'
@@ -2506,6 +3126,7 @@ public static class LunaConsoleMode {
 } catch {}
 $d = Get-Content -LiteralPath (Join-Path $PSScriptRoot '.luna-run.json') -Raw | ConvertFrom-Json
 Set-Location -LiteralPath $d.root
+if ($d.extraEnv) { $env:BENCH_EXTRA_ENV = [string]$d.extraEnv }
 try {
     if ($d.fresh -and (@('results','zips','gamelogs') | Where-Object { Test-Path -LiteralPath $_ })) {
         $archive = Join-Path 'old-results' ((Get-Date -Format 'yyyy-MM-dd_HHmmss') + '-' + [guid]::NewGuid().ToString('N').Substring(0,6))
@@ -2949,6 +3570,16 @@ def _check_git_commit_sha(work, slug, row, info):
                        "verified" if ok else "mismatch", actual_commit, expected_commit, detail)
 
 
+def _matches_cached_agility(work, path):
+    """A D3D12 runtime file Studio installed for the version the build exports (NuGet-verified cache)."""
+    path = Path(path)
+    if not path.is_file() or path.name not in AGILITY_FILES:
+        return False
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    return any(hashlib.sha256(cached.read_bytes()).hexdigest() == digest
+               for cached in (Path(work) / "runtimes").glob(f"D3D12-1.*/{path.name}") if cached.is_file())
+
+
 def _check_build_runtime_dlls(work, slug, display, manifest):
     run_dir = work / f"{slug}-run"
     d3d12_dir = work / f"{slug}-src" / "target" / "release" / "D3D12"
@@ -2967,6 +3598,8 @@ def _check_build_runtime_dlls(work, slug, display, manifest):
     for rel, sha in pairs:
         rec = _check_file_sha(f"build_dll:{slug}:{rel}", f"{display} Â· {rel}", "Build DLL",
                               base_dir / rel, expected=sha)
+        if rec["status"] != "verified" and _matches_cached_agility(work, base_dir / rel):
+            continue
         if rec["status"] != "verified":
             failures.append(rec)
     if failures:
