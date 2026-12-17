@@ -848,6 +848,28 @@ class StudioTests(unittest.TestCase):
             else:
                 proc.kill.assert_called_once()
 
+    def test_runs_reset_kit_permissions_without_naming_any_user(self):
+        wrapper = core._fairbench_wrapper_body(Path("kit"), Path("p.json"), Path("x.log"))
+        self.assertIn("function Reset-KitPermissions", wrapper)
+        self.assertIn("/reset /T /C /Q", wrapper)
+        self.assertNotIn("/grant", wrapper)
+        self.assertNotIn("__RESET_KIT_PERMISSIONS__", wrapper)
+        self.assertLess(wrapper.index("Reset-KitPermissions $kitOutput"), wrapper.index("& $runner"))
+        self.assertLess(wrapper.index("$ec = $LASTEXITCODE"), wrapper.rindex("Reset-KitPermissions $kitOutput"))
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            with mock.patch.object(core.subprocess, "Popen"), \
+                    mock.patch.multiple(core, **{name: mock.DEFAULT for name in dir(core)
+                                                 if name.startswith("repair_activity_")}):
+                core.start_activity(root, "", "", True, False)
+            launcher = (root / "scripts" / ".luna-run.ps1").read_text(encoding="utf-8-sig")
+            payload = json.loads((root / "scripts" / ".luna-run.json").read_text())
+        self.assertFalse({"grantUser", "grantSid"} & payload.keys())
+        self.assertNotIn("$env.USERNAME", launcher)
+        self.assertNotIn("/grant", launcher)
+        self.assertEqual(launcher.count("Reset-KitPermissions @('results', 'zips', 'gamelogs', 'studio-logs')"), 3)
+        self.assertLess(launcher.index("$benchCode = $LASTEXITCODE"), launcher.index("exit $benchCode"))
+
     def test_app_updater_semver_and_sha_parsing(self):
         self.assertEqual(core.parse_semver("0.1.1"), (0, 1, 1, 0))
         self.assertEqual(core.parse_semver("v0.1.2"), (0, 1, 2, 0))
