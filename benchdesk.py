@@ -1853,6 +1853,8 @@ class Studio(tk.Tk):
 
     def run_build_now(self, slug, name="", revision="", source="", exe_path=""):
         self.available()
+        if reason := core.unsafe_build_reason(slug, source):
+            raise ValueError(reason)
         self.save()
         kit = core.project_test_kit(self.project)
         item = next((it for it in core.project_run_queue(self.project)
@@ -2438,6 +2440,7 @@ class Studio(tk.Tk):
         records = self.build_records()
         shown = self.visible_build_records(records)
         queued = set(core.queue(self.kit))
+        native_runner = core.activity_kit_is_victory_only(self.kit)
         for index, (row, info, key, partial) in enumerate(shown):
             slug, name, source, ref, gpu, _ = row
             revision = info.get("version") if info else ref
@@ -2477,7 +2480,12 @@ class Studio(tk.Tk):
             actions.pack_propagate(self.roomy)
             busy = bool(self.job)
             current_job = self.build_job == slug
-            if current_job:
+            unsafe = core.unsafe_build_reason(slug, source)
+            if unsafe:
+                status, color = "Blocked · unsafe", self.palette.warning
+                self.button(actions, "Why blocked", lambda reason=unsafe, name=name: messagebox.showwarning(
+                    name, reason, parent=self)).pack(side="right", padx=(6, 0))
+            elif current_job:
                 status, color = "Working…", self.palette.accent
             elif remote:
                 status, color = f"Update · {remote}", self.palette.accent
@@ -2491,9 +2499,12 @@ class Studio(tk.Tk):
                 delete = self.button(actions, "Delete", lambda row=row: self.delete_build(row), danger=True)
                 delete.configure(state="disabled" if busy else "normal")
                 delete.pack(side="right", padx=(6, 0))
-            if not info or remote:
-                caption = "Update" if remote else "Download"
-                button = self.button(actions, caption, lambda row=row, remote=remote: self.download_build(row, remote),
+            repair_launcher = bool(info and native_runner and core.activity_build_requires_native_link(row)
+                                   and info.get("viperLink") is not True)
+            if not unsafe and (not info or remote or slug not in queued or repair_launcher):
+                caption = "Repair launcher" if repair_launcher else "Update" if remote else "Finish setup" if info else "Download"
+                target = (info.get("version") or remote) if repair_launcher else remote
+                button = self.button(actions, caption, lambda row=row, target=target: self.download_build(row, target),
                                      primary=bool(remote))
                 button.configure(state="disabled" if busy else "normal")
                 button.pack(side="right")
@@ -2502,7 +2513,7 @@ class Studio(tk.Tk):
             if self.macabre:
                 badge_bg, badge_edge, badge_text = (
                     ("#2E3020", "#6A6440", self.palette.success) if status == "Available" else
-                    ("#3C231E", "#85543F", self.palette.warning) if remote or current_job or partial else
+                    ("#3C231E", "#85543F", self.palette.warning) if unsafe or remote or current_job or partial else
                     ("#27291F", "#53604B", self.palette.success))
                 state.configure(bg=badge_bg, fg=badge_text, highlightbackground=badge_edge,
                                 highlightthickness=1, padx=3, pady=4)
@@ -2526,7 +2537,7 @@ class Studio(tk.Tk):
                 state.pack(side="right", padx=(5, 7))
                 access.pack(side="right", padx=(4, 12))
                 title.pack(side="left", fill="x", expand=True)
-            if info:
+            if info and not unsafe:
                 exe_path = str(core.build_executable(work, slug, info))
                 queued_now = slug in queued
                 run_btn = self.button(actions, "Run", lambda row=row, rev=revision, exe=exe_path:
@@ -2865,6 +2876,8 @@ class Studio(tk.Tk):
 
     def download_build(self, row, revision=None):
         self.available()
+        if reason := core.unsafe_build_reason(row[0], row[2]):
+            raise ValueError(reason)
         repo = core.github_repository(row[2])
         if repo and (repo in self.visibility_pending or not self.build_visibility(repo)):
             self.check_build_visibility(row)
@@ -3507,6 +3520,8 @@ class Studio(tk.Tk):
         self.fairbench_run = run_info
         self.fairbench_project_index = self.state["active"]
         self.job = (run_info["proc"], "FairBench", self.kit)
+        self.start_disk_guard(self.project.get("root"), run_info["root"], self.project.get("cache_dir"),
+                              self.project.get("build_dir"))
         self.status.set(f"FairBench running · {item.get('name') or item.get('slug')} ({item.get('profile')})")
         self.sync_motion()
 
@@ -3569,6 +3584,7 @@ class Studio(tk.Tk):
                 raise ValueError("Run cancelled at SHA-256 verification.")
             destination = core.check_zip_output(self.project)
             self.job = (core.start_activity(root, code, only, self.elevate.get(), False), "Benchmark", root)
+            self.start_disk_guard(root, self.project.get("build_dir"))
             self.activity_zip_project = dict(self.project) if destination else None
             self.status.set(f"Benchmark starting · {item.get('name') or item.get('slug')}")
             self.sync_motion()
@@ -3622,6 +3638,7 @@ class Studio(tk.Tk):
                 return
             destination = core.check_zip_output(self.project)
             self.job = (core.start_activity(root, code, only, self.elevate.get(), fresh), "Benchmark", root)
+            self.start_disk_guard(root, self.project.get("build_dir"))
             self.activity_zip_project = dict(self.project) if destination else None
             self.status.set("Benchmark starting")
             self.sync_motion()
@@ -3629,6 +3646,26 @@ class Studio(tk.Tk):
             if not self.confirm_run_integrity():
                 return
             self.custom_job("run")
+
+    def start_disk_guard(self, *roots):
+        self.stop_disk_guard()
+        limit = self.project.get("disk_guard_gb") or core.RUN_GROWTH_LIMIT_GB
+        self.disk_guard = core.RunDiskGuard(roots, growth_limit_gb=limit).start()
+
+    def stop_disk_guard(self):
+        # __dict__ only: Tk __getattr__ delegation must never be consulted.
+        guard = self.__dict__.pop("disk_guard", None)
+        if guard:
+            guard.stop()
+        return guard
+
+    def enforce_disk_guard(self, proc, kit):
+        guard = self.__dict__.get("disk_guard")
+        if not guard or not guard.tripped or guard.handled:
+            return
+        guard.handled = True
+        self.status.set("Stopping a runaway run…")
+        threading.Thread(target=core.kill_run, args=(proc, guard.roots, kit), daemon=True).start()
 
     def stop(self):
         if not self.job or not isinstance(self.job[0], subprocess.Popen) or self.job[2] != self.kit:
@@ -3738,6 +3775,7 @@ class Studio(tk.Tk):
             job_success = True
             resume_queue = False
             if isinstance(proc, subprocess.Popen):
+                self.enforce_disk_guard(proc, kit)
                 code = proc.poll()
                 if code is None:
                     return
@@ -3745,6 +3783,7 @@ class Studio(tk.Tk):
                     proc.wait(timeout=2)
                 except Exception:
                     pass
+                guard = self.stop_disk_guard()
                 if label == "FairBench":
                     result = self.finish_fairbench_job(code)
                     job_success = result.get("status") == "COMPLETED"
@@ -3756,6 +3795,9 @@ class Studio(tk.Tk):
                     stopped = (kit / "STOP").exists()
                     status = "Benchmark stopped" if stopped else "Benchmark finished"
                     job_success = not stopped
+                if guard and guard.tripped:
+                    status, job_success = guard.tripped, False
+                    messagebox.showerror("Run stopped", guard.tripped, parent=self)
                 if label == "Benchmark":
                     try:
                         core.finish_run_marker()
