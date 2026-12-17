@@ -2377,6 +2377,10 @@ def repair_activity_start_launcher(root):
     new_game = """if (-not ($GameExe -and (Test-Path $GameExe))) { Write-Host "STOP: Game not found ('$GameExe'): run '1 - Setup.cmd' first." -ForegroundColor Red; exit 1 }"""
     if old_game in repaired:
         repaired = repaired.replace(old_game, new_game, 1)
+    # Kits already injected with the QuickEdit snippet carry a C# type error
+    # (uint & long) that fails Add-Type on every launch; fix it in place.
+    if "SetConsoleMode(h, m & ~0x0040)" in repaired:
+        repaired = repaired.replace("SetConsoleMode(h, m & ~0x0040)", "SetConsoleMode(h, m & ~0x40u)")
     # Disable console QuickEdit: a text selection in the elevated window freezes
     # the bench mid-output ("Select Administrator: Windows PowerShell", CPU idle).
     if "LunaConsoleMode" not in repaired:
@@ -2394,7 +2398,7 @@ def repair_activity_start_launcher(root):
             "    public static void DisableQuickEdit() {\n"
             "        IntPtr h = GetStdHandle(-10);\n"
             "        uint m;\n"
-            "        if (GetConsoleMode(h, out m)) SetConsoleMode(h, m & ~0x0040);\n"
+            "        if (GetConsoleMode(h, out m)) SetConsoleMode(h, m & ~0x40u);\n"
             "    }\n"
             "}\n"
             "'@\n"
@@ -2411,6 +2415,30 @@ def repair_activity_start_launcher(root):
                 repaired = repaired.replace(anchor_crlf, snippet.replace("\n", "\r\n"), 1)
     if repaired != source:
         atomic_text(path, repaired, "utf-8-sig")
+
+
+def repair_activity_gpu_tool_guards(root):
+    """Kit scripts call nvidia-smi unguarded. On AMD/Intel-only PCs without
+    NVIDIA tools in PATH that is a terminating CommandNotFoundException:
+    in pc_info.ps1 it aborts the whole bench under Studio's
+    $ErrorActionPreference='Stop' launcher, and in bench.ps1's Gpu() sampler
+    it kills the pass. Fall through to the existing amd-smi / Windows
+    counter paths when nvidia-smi is absent."""
+    replacements = (
+        ("scripts/pc_info.ps1",
+         "$nv = & nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader 2>$null",
+         "$nv = if (Get-Command nvidia-smi -ErrorAction SilentlyContinue) { & nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader 2>$null }"),
+        ("scripts/bench.ps1",
+         "$q = & nvidia-smi --query-gpu=utilization.gpu,memory.used,memory.total --format=csv,noheader,nounits 2>$null",
+         "$q = if (Get-Command nvidia-smi -ErrorAction SilentlyContinue) { & nvidia-smi --query-gpu=utilization.gpu,memory.used,memory.total --format=csv,noheader,nounits 2>$null }"),
+    )
+    for relative, old, new in replacements:
+        path = Path(root) / relative
+        if not path.is_file():
+            continue
+        source = read_text(path)
+        if old in source:
+            atomic_text(path, source.replace(old, new, 1), "utf-8-sig")
 
 
 def repair_activity_input_hold(root):
@@ -2449,6 +2477,7 @@ def start_activity(root, code, only, elevated, fresh):
     # Launch via a plain-text script + JSON payload instead of -EncodedCommand to avoid AV false positives.
     repair_activity_pass_launcher(root)
     repair_activity_start_launcher(root)
+    repair_activity_gpu_tool_guards(root)
     repair_activity_input_hold(root)
     (root / "STOP").unlink(missing_ok=True)
     scripts_dir = root / "scripts"
@@ -2468,7 +2497,7 @@ public static class LunaConsoleMode {
     public static void DisableQuickEdit() {
         IntPtr h = GetStdHandle(-10);
         uint m;
-        if (GetConsoleMode(h, out m)) SetConsoleMode(h, m & ~0x0040);
+        if (GetConsoleMode(h, out m)) SetConsoleMode(h, m & ~0x40u);
     }
 }
 '@
