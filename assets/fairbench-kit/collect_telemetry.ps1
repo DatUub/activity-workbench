@@ -86,12 +86,49 @@ function Get-Percentile([double[]]$sorted, [double]$q) {
     return $sorted[$idx]
 }
 
+function Invoke-CaptureWithTimeout([string]$FilePath, [string[]]$Arguments, [int]$TimeoutMs = 2000) {
+    $outFile = [System.IO.Path]::GetTempFileName()
+    $errFile = [System.IO.Path]::GetTempFileName()
+    $proc = $null
+    try {
+        $proc = Start-Process -FilePath $FilePath -ArgumentList $Arguments -NoNewWindow -PassThru -RedirectStandardOutput $outFile -RedirectStandardError $errFile -ErrorAction Stop
+        if (-not $proc.WaitForExit($TimeoutMs)) {
+            try { $proc.Kill() } catch { }
+            try { [void]$proc.WaitForExit(1000) } catch { }
+            return $null
+        }
+        if ($proc.ExitCode -ne 0) { return $null }
+        return (Get-Content -LiteralPath $outFile -Raw -ErrorAction SilentlyContinue)
+    } catch {
+        return $null
+    } finally {
+        if ($proc -and -not $proc.HasExited) { try { $proc.Kill() } catch { } }
+        Remove-Item -LiteralPath $outFile, $errFile -Force -ErrorAction SilentlyContinue
+    }
+}
+
+function Find-Num($node, [string[]]$names) {
+    if ($null -eq $node) { return $null }
+    if ($node -is [System.Collections.IEnumerable] -and $node -isnot [string]) { foreach ($x in $node) { $r = Find-Num $x $names; if ($null -ne $r) { return $r } }; return $null }
+    if ($node -isnot [pscustomobject]) { return $null }
+    foreach ($pr in $node.PSObject.Properties) {
+        if (($pr.Name -replace '[^A-Za-z0-9]', '').ToLower() -in $names) {
+            $v = $pr.Value; if ($v -is [pscustomobject] -and $v.PSObject.Properties['value']) { $v = $v.value }
+            if ("$v" -match '^\s*(-?[\d.]+)') { return [double]$Matches[1] }
+        }
+    }
+    foreach ($pr in $node.PSObject.Properties) { $r = Find-Num $pr.Value $names; if ($null -ne $r) { return $r } }
+    $null
+}
+
 function Get-GpuSample {
     $vramUsed = -1; $vramTotal = -1; $coreClk = -1; $memClk = -1; $gpuLoad = -1; $powerW = -1.0; $tempC = -1.0; $hotspotC = -1.0
     $nv = $null
-    try {
-        $nv = & nvidia-smi --query-gpu=memory.used,memory.total,clocks.current.graphics,clocks.current.memory,utilization.gpu,power.draw,temperature.gpu --format=csv,noheader,nounits 2>$null
-    } catch { $nv = $null }
+    if (Get-Command nvidia-smi -ErrorAction SilentlyContinue) {
+        try {
+            $nv = & nvidia-smi --query-gpu=memory.used,memory.total,clocks.current.graphics,clocks.current.memory,utilization.gpu,power.draw,temperature.gpu --format=csv,noheader,nounits 2>$null
+        } catch { $nv = $null }
+    }
     if ($nv -and ("$nv" -match '^\s*([\d.-]+),\s*([\d.-]+),\s*([\d.-]+),\s*([\d.-]+),\s*([\d.-]+),\s*([\d.-]+|\[N/A\]),\s*([\d.-]+)')) {
         $vramUsed  = [int](Parse-Double $Matches[1] -1)
         $vramTotal = [int](Parse-Double $Matches[2] -1)
@@ -103,19 +140,35 @@ function Get-GpuSample {
         return @($vramUsed, $vramTotal, $coreClk, $memClk, $gpuLoad, $powerW, $tempC, $hotspotC)
     }
 
-    if (Get-Command amd-smi -ErrorAction SilentlyContinue) {
+    $amdCmd = Get-Command amd-smi -ErrorAction SilentlyContinue
+    if ($amdCmd) {
         try {
-            $j = (& amd-smi metric --gpu 0 --usage --mem-usage --clock --power --temperature --json 2>$null | Out-String) | ConvertFrom-Json
-            if ($j) {
-                $flat = $j | ConvertTo-Json -Depth 8 -Compress
-                if ($flat -match '"used[^"]*":\s*([\d.]+)') { $vramUsed = [int]$Matches[1]; if ($vramUsed -gt 1048576) { $vramUsed = [int]($vramUsed / 1MB) } }
-                if ($flat -match '"total[^"]*":\s*([\d.]+)') { $vramTotal = [int]$Matches[1]; if ($vramTotal -gt 1048576) { $vramTotal = [int]($vramTotal / 1MB) } }
-                if ($flat -match '"gfx[^"]*":\s*([\d.]+)') { $gpuLoad = [int]$Matches[1] }
-                return @($vramUsed, $vramTotal, $coreClk, $memClk, $gpuLoad, $powerW, $tempC, $hotspotC)
+            $amdRaw = Invoke-CaptureWithTimeout $amdCmd.Path @('metric', '--gpu', '0', '--usage', '--mem-usage', '--clock', '--power', '--temperature', '--json') 2000
+            if ($amdRaw) {
+                $j = $amdRaw | ConvertFrom-Json
+                if ($j) {
+                    $u = Find-Num $j @('gfxactivity', 'gpuutil', 'gpuutilization', 'gpuusage', 'gfxutilization')
+                    $usedRaw = Find-Num $j @('vramused', 'usedvram', 'memoryused', 'memused')
+                    $totRaw = Find-Num $j @('vramtotal', 'totalvram', 'memorytotal', 'memtotal')
+                    $coreRaw = Find-Num $j @('gfxclock', 'gfxclk', 'coreclock', 'gpuclock')
+                    $memRaw = Find-Num $j @('memclock', 'memclk', 'memoryclock')
+                    $powerRaw = Find-Num $j @('averagesocketpower', 'socketpower', 'averagepower', 'power', 'ppower', 'gfxpower')
+                    $tempRaw = Find-Num $j @('temperature', 'temp', 'edge', 'gputemp')
+                    $hotRaw = Find-Num $j @('hotspot', 'junction', 'hotspottemperature', 'junctiontemperature')
+                    $parsed = $false
+                    if ($null -ne $usedRaw) { $vramUsed = [int]$usedRaw; if ($vramUsed -gt 1048576) { $vramUsed = [int]($vramUsed / 1MB) }; $parsed = $true }
+                    if ($null -ne $totRaw) { $vramTotal = [int]$totRaw; if ($vramTotal -gt 1048576) { $vramTotal = [int]($vramTotal / 1MB) }; $parsed = $true }
+                    if ($null -ne $u) { $gpuLoad = [int]$u; $parsed = $true }
+                    if ($null -ne $coreRaw) { $coreClk = [int]$coreRaw; $parsed = $true }
+                    if ($null -ne $memRaw) { $memClk = [int]$memRaw; $parsed = $true }
+                    if ($null -ne $powerRaw) { $powerW = [math]::Round([double]$powerRaw, 2); $parsed = $true }
+                    if ($null -ne $tempRaw) { $tempC = [math]::Round([double]$tempRaw, 1); $parsed = $true }
+                    if ($null -ne $hotRaw) { $hotspotC = [math]::Round([double]$hotRaw, 1); $parsed = $true }
+                    if ($parsed) { return @($vramUsed, $vramTotal, $coreClk, $memClk, $gpuLoad, $powerW, $tempC, $hotspotC) }
+                }
             }
         } catch { }
     }
-
     try {
         $c = Get-Counter '\GPU Adapter Memory(*)\Dedicated Usage', '\GPU Engine(*engtype_3D)\Utilization Percentage' -ErrorAction Stop
         $mem = @($c.CounterSamples | Where-Object { $_.Path -like '*dedicated usage' })

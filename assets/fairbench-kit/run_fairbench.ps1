@@ -67,6 +67,9 @@ public sealed class FairBenchLogPump : IDisposable {
     public long LineCount { get { return Interlocked.Read(ref _lineCount); } }
     public volatile bool FenceStallHit = false;
     public volatile string FenceStallLine = "";
+    public volatile int LatestFps = -1;
+    public volatile int LatestDraws = -1;
+    public volatile int LatestVramMb = -1;
 
     public FairBenchLogPump(ProcessStartInfo psi, string passLogPath, string fullLogPath, int stallThresholdSec) {
         _lastOutputTicks = DateTime.UtcNow.Ticks;
@@ -90,8 +93,9 @@ public sealed class FairBenchLogPump : IDisposable {
                 long nowTicks = DateTime.UtcNow.Ticks;
                 Interlocked.Exchange(ref _lastOutputTicks, nowTicks);
                 Interlocked.Increment(ref _lineCount);
-                if (line.IndexOf("DXGI_ERROR_DEVICE_REMOVED", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                    line.IndexOf("0x887A0005", StringComparison.OrdinalIgnoreCase) >= 0) {
+                if (line.IndexOf("[advisor]", StringComparison.OrdinalIgnoreCase) < 0 &&
+                    (line.IndexOf("DXGI_ERROR_DEVICE_REMOVED", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    line.IndexOf("0x887A0005", StringComparison.OrdinalIgnoreCase) >= 0)) {
                     FenceStallHit = true;
                     FenceStallLine = line;
                 } else if (line.IndexOf("waiting at present", StringComparison.OrdinalIgnoreCase) >= 0 ||
@@ -103,6 +107,21 @@ public sealed class FairBenchLogPump : IDisposable {
                         FenceStallHit = true;
                         FenceStallLine = line;
                     }
+                }
+                var fm = System.Text.RegularExpressions.Regex.Match(line, @"(\d+(?:\.\d+)?)\s*fps\b", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+                double fv;
+                if (fm.Success && double.TryParse(fm.Groups[1].Value, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out fv) && fv > 0) {
+                    LatestFps = (int)Math.Round(fv);
+                }
+                var dm = System.Text.RegularExpressions.Regex.Match(line, @"(\d+)\s+draws(?:/frame)?\b", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+                int dv;
+                if (dm.Success && int.TryParse(dm.Groups[1].Value, out dv) && dv >= 0) {
+                    LatestDraws = dv;
+                }
+                var vm = System.Text.RegularExpressions.Regex.Match(line, @"in use\s+(\d+(?:\.\d+)?)\s*MB\b", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+                double vv;
+                if (vm.Success && double.TryParse(vm.Groups[1].Value, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out vv) && vv > 0) {
+                    LatestVramMb = (int)Math.Round(vv);
                 }
                 lock (_lock) {
                     if (!_disposed) {
@@ -1256,6 +1275,8 @@ try {
         $lastPresentBytes = 0L
         $lastActivityUtc = [DateTime]::UtcNow
         $lastTitleFps = -1.0
+        $lastTelemetryFps = -1
+        $lastTelemetryVram = -1
         $winProc = $null
         $nextEnterUtc = ([DateTime]::UtcNow).AddSeconds(12)
         $wDown = $false
@@ -1309,9 +1330,20 @@ try {
 
             $winProc = Resolve-GameWindowProc $rootPid
             $fps, $draws, $title = Get-WindowTitleMetrics $winProc
+            $logFps = $activeLogPump.LatestFps
+            $logDraws = $activeLogPump.LatestDraws
+            $logVram = $activeLogPump.LatestVramMb
+            if ($logFps -gt 0) { $fps = $logFps }
+            if ($logDraws -gt $draws) { $draws = $logDraws }
             if ($fps -gt 0 -and $fps -ne $lastTitleFps) {
                 $lastTitleFps = $fps
                 $lastActivityUtc = $nowUtc
+            }
+            if ($logFps -gt 0 -and ($logFps -ne $lastTelemetryFps -or $logVram -ne $lastTelemetryVram)) {
+                $lastTelemetryFps = $logFps
+                $lastTelemetryVram = $logVram
+                if ($logVram -gt 0) { Write-Host ("  Telemetry fps={0} vram={1} MB" -f $logFps, $logVram) }
+                else { Write-Host ("  Telemetry fps={0}" -f $logFps) }
             }
 
             # Check fatal DXGI device removal or >15s hang/stall

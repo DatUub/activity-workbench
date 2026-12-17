@@ -933,6 +933,42 @@ class StudioTests(unittest.TestCase):
             core.repair_activity_pass_launcher(root)
             self.assertEqual(core.read_text(path), fixed)
 
+    def test_gpu_tool_guards_repair_unguarded_nvidia_smi_calls(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            scripts = root / "scripts"
+            scripts.mkdir()
+            with zipfile.ZipFile(core.BUNDLE) as bundle:
+                for name in ("bench.ps1", "pc_info.ps1"):
+                    (scripts / name).write_bytes(bundle.read(f"activity-bench-kit/scripts/{name}"))
+            core.repair_activity_gpu_tool_guards(root)
+            bench = core.read_text(scripts / "bench.ps1")
+            pc_info = core.read_text(scripts / "pc_info.ps1")
+            self.assertIn("Get-Command nvidia-smi -ErrorAction SilentlyContinue", bench)
+            self.assertIn("Get-Command nvidia-smi -ErrorAction SilentlyContinue", pc_info)
+            self.assertNotIn("$q = & nvidia-smi", bench)
+            self.assertNotIn("$nv = & nvidia-smi", pc_info)
+            core.repair_activity_gpu_tool_guards(root)
+            self.assertEqual(core.read_text(scripts / "bench.ps1"), bench)
+            self.assertEqual(core.read_text(scripts / "pc_info.ps1"), pc_info)
+
+    def test_console_mode_snippet_uses_uint_literal(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / "Start-Bench.ps1"
+            path.write_text("if (GetConsoleMode(h, out m)) SetConsoleMode(h, m & ~0x0040);\n", encoding="utf-8-sig")
+            core.repair_activity_start_launcher(root)
+            fixed = core.read_text(path)
+            self.assertIn("SetConsoleMode(h, m & ~0x40u)", fixed)
+            self.assertNotIn("~0x0040", fixed)
+        with tempfile.TemporaryDirectory(prefix="Benchmark Studio ") as tmp:
+            root = Path(tmp)
+            with mock.patch("subprocess.Popen"):
+                core.start_activity(root, "", "mothercore", elevated=True, fresh=False)
+            launcher = core.read_text(root / "scripts" / ".luna-run.ps1")
+            self.assertIn("SetConsoleMode(h, m & ~0x40u)", launcher)
+            self.assertNotIn("~0x0040", launcher)
+
     def test_native_environment_puts_windows_powershell_modules_first(self):
         if not core.WINDOWS:
             self.skipTest("Windows only")
