@@ -2639,13 +2639,33 @@ def build_fairbench_params(project, item=None, fairbench_root=None):
             "exe": str(exe), "slug": slug or exe.stem, "build_name": build_name}
 
 
+# Kits are passed between people. Elevated runs and copied kits leave explicit, admin-only or other people's
+# permissions on the output; drop every explicit entry so the files only inherit from wherever the kit now lives.
+# Runs before the benchmark (clears the last owner's leftovers) and after it (clears what the elevated run wrote).
+RESET_KIT_PERMISSIONS_PS = r"""function Reset-KitPermissions([string[]]$Paths) {
+    $admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
+        [Security.Principal.WindowsBuiltInRole]::Administrator)
+    foreach ($p in $Paths) {
+        if (-not $p -or -not (Test-Path -LiteralPath $p)) { continue }
+        # Elevated: hand ownership to the Administrators group (no one person) so even a locked-out ACL can be reset.
+        if ($admin) { try { takeown /F $p /R /A /D Y 2>&1 | Out-Null } catch {} }
+        try { icacls $p /reset /T /C /Q 2>&1 | Out-Null } catch {}
+    }
+    $global:LASTEXITCODE = 0
+}"""
+
+
 def _fairbench_wrapper_body(root, payload, log_path):
     return r"""$ErrorActionPreference = 'Continue'
 $d = Get-Content -LiteralPath '__PAYLOAD__' -Raw | ConvertFrom-Json
+__RESET_KIT_PERMISSIONS__
 $params = @{}
 foreach ($prop in $d.params.PSObject.Properties) { $params[$prop.Name] = $prop.Value }
 $outLog = [string]$d.log
 $runner = [string]$d.runner
+$kit = Split-Path -Parent $runner
+$kitOutput = @((Split-Path -Parent $outLog), (Join-Path $kit 'out'), (Join-Path $kit 'zips'), (Join-Path $kit 'failed_runs'))
+Reset-KitPermissions $kitOutput
 $ok = $true
 $global:LASTEXITCODE = 0
 try {
@@ -2657,8 +2677,9 @@ try {
 }
 $ec = $LASTEXITCODE
 if (-not $ec -and -not $ok) { $ec = 1 }
+Reset-KitPermissions $kitOutput
 exit $ec
-""".replace("__PAYLOAD__", str(payload).replace("'", "''"))
+""".replace("__PAYLOAD__", str(payload).replace("'", "''")).replace("__RESET_KIT_PERMISSIONS__", RESET_KIT_PERMISSIONS_PS)
 
 
 def start_fairbench_run(project, item=None, *, elevated=False, fairbench_root=None):
@@ -2674,6 +2695,8 @@ def start_fairbench_run(project, item=None, *, elevated=False, fairbench_root=No
     wrapper = scripts / f".luna-fairbench-{stamp}.ps1"
     log_path = logs / f"fairbench_{stamp}.log"
     write_json(payload, {"runner": str(root / FAIRBENCH_RUNNER), "log": str(log_path), "params": plan["params"]})
+    # Created here, not by the elevated runner, so it never starts out as an admin-only file.
+    log_path.touch()
     atomic_text(wrapper, _fairbench_wrapper_body(root, payload, log_path), "utf-8-sig")
     args = ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(wrapper)]
     _record_run_marker(root)
@@ -3183,6 +3206,7 @@ public static class LunaConsoleMode {
     [LunaConsoleMode]::DisableQuickEdit()
 } catch {}
 $d = Get-Content -LiteralPath (Join-Path $PSScriptRoot '.luna-run.json') -Raw | ConvertFrom-Json
+__RESET_KIT_PERMISSIONS__
 Set-Location -LiteralPath $d.root
 if ($d.extraEnv) { $env:BENCH_EXTRA_ENV = [string]$d.extraEnv }
 try {
@@ -3193,19 +3217,21 @@ try {
             if (Test-Path -LiteralPath $item) { Move-Item -LiteralPath $item -Destination $archive }
         }
     }
-    try { foreach ($grantDir in 'results','zips','gamelogs') { if (Test-Path -LiteralPath $grantDir) { icacls $grantDir /grant "$($env.USERNAME):(OI)(CI)R" /T /Q | Out-Null } } } catch {}
+    Reset-KitPermissions @('results', 'zips', 'gamelogs', 'studio-logs')
     & '.\Start-Bench.ps1' -Code ([string]$d.code) -Only ([string]$d.only)
-    try { foreach ($grantDir in 'results','zips','gamelogs') { if (Test-Path -LiteralPath $grantDir) { icacls $grantDir /grant "$($env.USERNAME):(OI)(CI)R" /T /Q | Out-Null } } } catch {}
-    if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) {
-        Write-Host "Benchmark exited with code $LASTEXITCODE." -ForegroundColor Red
-        exit $LASTEXITCODE
+    $benchCode = $LASTEXITCODE
+    Reset-KitPermissions @('results', 'zips', 'gamelogs', 'studio-logs')
+    if ($benchCode -and $benchCode -ne 0) {
+        Write-Host "Benchmark exited with code $benchCode." -ForegroundColor Red
+        exit $benchCode
     }
 } catch {
     Write-Host $_ -ForegroundColor Red
+    Reset-KitPermissions @('results', 'zips', 'gamelogs', 'studio-logs')
     exit 1
 }
 """
-    atomic_text(launcher_path, body, "utf-8-sig")
+    atomic_text(launcher_path, body.replace("__RESET_KIT_PERMISSIONS__", RESET_KIT_PERMISSIONS_PS), "utf-8-sig")
     args = ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(launcher_path)]
     _record_run_marker(root)
     if not elevated:
