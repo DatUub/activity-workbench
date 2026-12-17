@@ -44,6 +44,149 @@ class FakeResponse:
 
 
 class StudioTests(unittest.TestCase):
+    def test_staged_activity_setup_includes_fair_presets(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "builds").mkdir()
+            (root / "builds" / "catalog.txt").touch()
+            with mock.patch.object(core, "configure_activity"):
+                stage = core.stage_activity_build_setup({}, root, root)
+            for member in ("switches.json", "cuts.json", "profiles/series-s.ini", "profiles/series-x.ini"):
+                self.assertTrue((stage / "fair" / member).is_file(), member)
+
+    def test_larp_build_registers_in_the_imported_pass_kit(self):
+        row = ["dagorhir", "Dagorhir", "https://github.com/dagorhir-larpiest/dagorhir", "v0.4.1", "NVIDIA", "auto"]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "kit"
+            work = Path(directory) / "work"
+            template = root / "builds" / "_template"
+            template.mkdir(parents=True)
+            core.write_json(template / "runner.json", {"env": {"{P}_CACHE_DIR": "{kit}\\cache\\{build}"}})
+            (root / "scripts").mkdir()
+            (root / "lib").mkdir()
+            (root / "lib" / "kit.ps1").touch()
+            (root / "scripts" / "setup.ps1").write_text("it benches VIctory-family builds only", encoding="utf-8")
+            (root / "builds" / "catalog.txt").write_text("|".join(row), encoding="utf-8")
+            (root / "queue.txt").write_text("mothercore|builds/mothercore/runner.json|mothercore||1|2400\n", encoding="utf-8")
+            (work / "build-info").mkdir(parents=True)
+            exe = work / "dagorhir-run" / "dagorhir.exe"
+            exe.parent.mkdir()
+            exe.touch()
+            info_file = work / "build-info" / "dagorhir.json"
+            info = {"ready": True, "runExe": exe.name, "family": "larp", "prefixes": "LARP"}
+            core.write_json(info_file, info)
+            project = {"mode": "activity", "root": str(root), "build_dir": str(work), "only": "dagorhir", "code": ""}
+            with mock.patch.object(core, "configure_activity", return_value=(root, work)):
+                with self.assertRaisesRegex(ValueError, "Repair launcher"):
+                    core.prepare_activity_run(project, True)
+                self.assertEqual(core.queue(root), ["mothercore"])
+                core.write_json(info_file, {**info, "viperLink": True})
+                self.assertEqual(core.prepare_activity_run(project, True), (root, "", "dagorhir"))
+            runner = core.read_json(root / "builds" / "dagorhir" / "runner.json")
+            self.assertEqual((runner["exe"], runner["prefixes"], runner["link"]), (str(exe), ["LARP"], "build"))
+            self.assertEqual(runner["args"], ["run", '"{gamePath}"', "--execute", "--console", "{console}", "--", "-skipToIIS"])
+            self.assertEqual(core.queue(root), ["mothercore", "dagorhir"])
+
+    def test_build_sidecar_shaders_are_linked_beside_the_executable(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            work = Path(temporary)
+            release = work / "jaxe-src" / "target" / "release"
+            shaders = work / "jaxe-src" / "target" / "shader-replace"
+            release.mkdir(parents=True)
+            shaders.mkdir()
+            (shaders / "a.compute.dxil").write_bytes(b"x")
+            info = {"exe": "target/release/jaxe.exe"}
+            self.assertEqual(core.link_build_sidecars(work, "jaxe", info), ["shader-replace"])
+            self.assertTrue((release / "shader-replace" / "a.compute.dxil").is_file())
+            self.assertEqual(core.link_build_sidecars(work, "jaxe", info), [])
+
+    def test_missing_upstream_table_is_restored_only_from_a_verified_donor(self):
+        rel = "crates/larp-formats/src/bcpack-tables.bin"
+        with tempfile.TemporaryDirectory() as temporary:
+            work = Path(temporary)
+            (work / "logs").mkdir()
+            (work / "logs" / "build-valk.log").write_text(
+                "error: couldn't read `crates\\larp-formats\\src\\bcpack-tables.bin`: not found\n", encoding="utf-8")
+            (work / "valk-src").mkdir()
+            donor = work / "other-src" / rel
+            donor.parent.mkdir(parents=True)
+            donor.write_bytes(b"not the table")
+            with mock.patch.dict(core.SHARED_SOURCE_FILES, {rel: hashlib.sha256(b"table").hexdigest()}):
+                self.assertEqual(core.restore_shared_source_files(work, "valk"), [])
+                donor.write_bytes(b"table")
+                self.assertEqual(core.restore_shared_source_files(work, "valk"), [rel])
+            self.assertEqual((work / "valk-src" / rel).read_bytes(), b"table")
+            (work / "logs" / "build-valk.log").write_text("MASM : fatal error A1009:line too long", encoding="utf-8")
+            self.assertTrue(core.build_hit_masm_line_limit(work, "valk"))
+
+    def test_release_source_zip_is_used_only_when_checksummed(self):
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w") as archive:
+            archive.writestr("Cargo.toml", "[workspace]\n")
+            archive.writestr("apps/victory/Cargo.toml", "[package]\n")
+        data = buffer.getvalue()
+        good = hashlib.sha256(data).hexdigest()
+        row = ["luna", "Luna", "https://github.com/example/luna", "", "?", "auto"]
+
+        def fake(sums):
+            def fetch(url, timeout=30, limit=None):
+                if url.endswith("/releases/latest"):
+                    return json.dumps({"tag_name": "v1", "assets": [
+                        {"name": "luna-source.zip", "browser_download_url": "https://x/src"},
+                        {"name": "SHA256SUMS.txt", "browser_download_url": "https://x/sums"}]}).encode()
+                return f"{sums}  luna-source.zip\n".encode() if url.endswith("sums") else data
+            return fetch
+
+        with tempfile.TemporaryDirectory() as temporary:
+            work = Path(temporary)
+            (work / "luna-src" / ".git").mkdir(parents=True)
+            with self.assertRaises(ValueError):
+                core.restore_release_source(work, "luna", row, fake("0" * 64))
+            self.assertFalse((work / "luna-src" / "Cargo.toml").exists())
+            self.assertEqual(core.restore_release_source(work, "luna", row, fake(good)), "v1/luna-source.zip")
+            self.assertTrue((work / "luna-src" / "apps" / "victory" / "Cargo.toml").is_file())
+            self.assertEqual(core.restore_release_source(work, "luna", row, fake(good)), "")
+
+    def test_agility_runtime_follows_the_version_a_build_exports(self):
+        def dll(minor):
+            fixed = b"\xbd\x04\xef\xfe" + b"\0" * 4 + ((1 << 16) | minor).to_bytes(4, "little") + b"\0" * 4
+            return b"MZ" + b"\0" * 64 + fixed
+
+        with tempfile.TemporaryDirectory() as temporary:
+            work = Path(temporary)
+            release = work / "jaxe-src" / "target" / "release"
+            (release / "D3D12").mkdir(parents=True)
+            (release / "D3D12" / "D3D12Core.dll").write_bytes(dll(620))
+            (work / "jaxe-src" / "apps").mkdir()
+            (work / "jaxe-src" / "apps" / "agility.rs").write_text("pub static D3D12SDKVersion: u32 = 621;\n")
+            (work / "runtimes" / "D3D12").mkdir(parents=True)
+            (work / "runtimes" / "D3D12" / "D3D12Core.dll").write_bytes(dll(620))
+            cached = work / "runtimes" / "D3D12-1.621.0"
+            cached.mkdir()
+            (cached / "D3D12Core.dll").write_bytes(dll(621))
+            (cached / "d3d12SDKLayers.dll").write_bytes(b"layers")
+            self.assertEqual(core.pe_file_version(release / "D3D12" / "D3D12Core.dll"), (1, 620, 0, 0))
+            with mock.patch.object(core, "fetch_agility_runtime", return_value=(cached, "1.621.0")) as fetched:
+                notes = core.ensure_agility_runtimes(work, "jaxe", {"exe": "target/release/jaxe.exe"})
+            fetched.assert_called_once()
+            self.assertEqual(len(notes), 1)
+            self.assertEqual(core.pe_file_version(release / "D3D12" / "D3D12Core.dll")[1], 621)
+            self.assertTrue(core._matches_cached_agility(work, release / "D3D12" / "D3D12Core.dll"))
+            self.assertEqual(core.ensure_agility_runtimes(work, "jaxe", {"exe": "target/release/jaxe.exe"}), [])
+
+    def test_setup_also_compiles_a_shipped_larp_engine(self):
+        source = 'x\r\n        Ok "compiled: $built"\r\ny\r\n'
+        patched = core.add_nested_engine_build(source)
+        self.assertIn("Invoke-Cargo $esrc 'larp'", patched)
+        self.assertIn("Add-ViperLink $esrc 'larp' $prefixes[0]", patched)
+        self.assertEqual(core.add_nested_engine_build(patched), patched)
+        self.assertEqual(core.add_nested_engine_build("no anchor"), "no anchor")
+
+    def test_runs_turn_off_darner_heap_restart_and_keep_user_extra_env(self):
+        self.assertEqual(core.studio_extra_env(""), "DARNER_NV_HEAP_OFFER=0")
+        self.assertEqual(core.studio_extra_env("FOO=1"), "FOO=1;DARNER_NV_HEAP_OFFER=0")
+        self.assertEqual(core.studio_extra_env("darner_nv_heap_offer=1"), "darner_nv_heap_offer=1")
+
     def test_imported_runner_kit_can_reuse_and_register_an_installed_build(self):
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory)
@@ -603,7 +746,8 @@ class StudioTests(unittest.TestCase):
             "detect_gpu_vendors", "infer_gpu_support", "gpu_matches_filter",
             "fetch_activity_builds_vendors", "probe_github_readme_gpu", "_parse_review_repo",
             "update_catalog_gpu", "detect_local_source_gpu", "validate_review_api_url",
-            "batch_catalog_rows",
+            "batch_catalog_rows", "unsafe_build_reason", "refuse_unsafe_builds", "tree_bytes",
+            "guard_roots", "kill_run", "_watch",
         }
         core_tree = ast.parse(core.read_text(ROOT / "bench_core.py"))
         checked = set()
@@ -622,6 +766,7 @@ class StudioTests(unittest.TestCase):
             "confirm_run_integrity", "detected_gpu_vendor", "gpu_filter_options",
             "parse_gpu_filter", "visible_build_records", "queue_visible_builds",
             "queue_added_builds", "_start_batch_build", "_run_batch_build",
+            "start_disk_guard", "enforce_disk_guard",
         }
         desk_tree = ast.parse(core.read_text(ROOT / "benchdesk.py"))
         desk_checked = set()
@@ -643,6 +788,65 @@ class StudioTests(unittest.TestCase):
         for name in studio_targets:
             self.assertIn(f"Studio.{name}", desk_checked)
         self.assertGreaterEqual(len(desk_checked), 28)
+
+    def test_unsafe_build_is_blocked_by_id_and_source(self):
+        source = "https://github.com/ImTaneax/VIctory-RTX3050-4gb"
+        self.assertIn("1.6 TB", core.unsafe_build_reason("victory-rtx3050-4gb"))
+        self.assertTrue(core.unsafe_build_reason("renamed-copy", source + ".git/"))
+        self.assertEqual(core.unsafe_build_reason("victory-lowmem", "https://github.com/lmaoroflexe/victory-lowmem"), "")
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "builds").mkdir()
+            (root / "builds" / "catalog.txt").write_text(f"vic3050|VIctory 3050|{source}||NVIDIA|auto\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "blocked"):
+                core.refuse_unsafe_builds(root, ["vic3050"])
+            core.refuse_unsafe_builds(root, ["other", ""])
+            entries = [{"id": "victory-rtx3050-4gb", "name": "VIctory-RTX3050-4gb", "source": source, "gpu": "NVIDIA"},
+                       {"id": "fresh", "name": "Fresh", "source": "https://github.com/a/fresh", "gpu": "NVIDIA"}]
+            (root / "builds" / "catalog.txt").write_text("", encoding="utf-8")
+            core.merge_activity_catalog(root, entries)
+            rows = core.catalog(root)
+            self.assertEqual([row[0] for row in rows], ["fresh"])
+
+    def test_start_activity_refuses_unsafe_queue(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "builds").mkdir()
+            (root / "builds" / "catalog.txt").write_text("", encoding="utf-8")
+            (root / "queue.txt").write_text("", encoding="utf-8")
+            with mock.patch.object(core, "queue", return_value=["victory-rtx3050-4gb"]), \
+                    mock.patch.object(core.subprocess, "Popen") as popen:
+                with self.assertRaisesRegex(ValueError, "blocked"):
+                    core.start_activity(root, "", "", False, False)
+            popen.assert_not_called()
+
+    def test_run_disk_guard_trips_on_growth_and_low_space(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "builds").mkdir()
+            self.assertEqual(core.guard_roots(root, root / "builds", root / "missing", None), [root.resolve()])
+            guard = core.RunDiskGuard([root], growth_limit_gb=1 / 1024 ** 2, min_free_gb=0)
+            baseline = {r: core.tree_bytes(r) for r in guard.roots}
+            self.assertEqual(guard.check(baseline), "")
+            (root / "builds" / "cache.cdxil").write_bytes(b"x" * 2 * 1024 ** 2)
+            self.assertEqual(core.tree_bytes(root), 2 * 1024 ** 2)
+            self.assertIn("wrote", guard.check(baseline))
+            low = core.RunDiskGuard([root], min_free_gb=10 ** 9)
+            self.assertIn("GB free", low.check({}))
+
+    def test_kill_run_writes_stop_and_kills_tree(self):
+        with tempfile.TemporaryDirectory() as temp:
+            proc = mock.Mock()
+            proc.poll.return_value = None
+            proc.pid = 4242
+            with mock.patch.object(core.subprocess, "run") as run:
+                core.kill_run(proc, [temp], temp)
+            self.assertTrue((Path(temp) / "STOP").exists())
+            if core.WINDOWS:
+                self.assertEqual(run.call_args_list[0].args[0][:3], ["taskkill", "/PID", "4242"])
+                self.assertEqual(run.call_args_list[1].kwargs["env"]["LUNA_KILL_ROOTS"], str(Path(temp)))
+            else:
+                proc.kill.assert_called_once()
 
     def test_app_updater_semver_and_sha_parsing(self):
         self.assertEqual(core.parse_semver("0.1.1"), (0, 1, 1, 0))
