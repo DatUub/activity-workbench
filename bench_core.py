@@ -1,4 +1,4 @@
-"""Local project, kit and result handling for Benchmark Studio."""
+﻿"""Local project, kit and result handling for Benchmark Studio."""
 from __future__ import annotations
 
 import csv
