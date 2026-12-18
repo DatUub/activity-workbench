@@ -592,9 +592,17 @@ fn url_encoded_and_unc_paths() {
         let (out, _) = scrub_text(input, &[]);
         assert!(out.contains("[folder]") && !out.contains("Ari") && !out.contains("ari"), "input={input} out={out}");
     }
-    // Proton-style Linux home under a drive letter.
+    // Proton-style Linux home under a drive letter & full urlenc UNC without remainder.
     let (out, _) = scrub_text(r"Z:\home\ari\run.log fps=60", &[]);
     assert!(out.contains("[folder]") && !out.contains("ari"), "proton home path: {out}");
+    let (out, _) = scrub_text(r"%5C%5CDESKTOP-XYZ%5CUsers%5CJohnDoe%5Crun.log fps=59.9", &[]);
+    assert_eq!(out, "[folder] fps=59.9", "urlenc UNC left host prefix behind: {out}");
+    // Nested hardware `host` dict survives while scalar `host` string & nested private keys are dropped.
+    let (pc, _) = workbench_core::scrub::scrub_pc_info(&json!({"host": {"cpu": "Ryzen 7", "hostname": "PRIVATE"}, "os": "linux"}), &[]);
+    assert_eq!(pc["host"]["cpu"], "Ryzen 7");
+    assert!(pc["host"].get("hostname").is_none());
+    let (pc_str, _) = workbench_core::scrub::scrub_pc_info(&json!({"host": "PRIVATE", "os": "linux"}), &[]);
+    assert!(pc_str.get("host").is_none());
 }
 
 #[test]

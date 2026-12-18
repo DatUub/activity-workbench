@@ -402,14 +402,14 @@ pub fn scrub_text(text: &str, extra_names: &[String]) -> (String, BTreeMap<Strin
     counted!(win_quoted_sq(), "'[folder]'", "folder_paths");
     counted!(posix_quoted_dq(), "\"[folder]\"", "folder_paths");
     counted!(posix_quoted_sq(), "'[folder]'", "folder_paths");
-    // Encoded / mixed-separator paths first (bare, double-encoded, file://,
-    // drive-relative, and /home%2F forms), then plain paths, Steam userdata
-    // trees, and finally UNC shares.
+    // Encoded / mixed-separator paths first (full drive/UNC/URL paths before
+    // bare %5CUsers fragments, then file://, drive-relative, and /home%2F forms),
+    // then plain paths, Steam userdata trees, and finally UNC shares.
     out = replace_with_folder(&out, urlenc_file_path(), &mut counts, "folder_paths");
+    out = replace_with_folder(&out, urlenc_user_path(), &mut counts, "folder_paths");
     out = replace_with_folder(&out, urlenc_drive_path(), &mut counts, "folder_paths");
     out = replace_with_folder(&out, urlenc_bare_path(), &mut counts, "folder_paths");
     out = replace_with_folder(&out, mixed_posix_path(), &mut counts, "folder_paths");
-    out = replace_with_folder(&out, urlenc_user_path(), &mut counts, "folder_paths");
     out = replace_with_folder(&out, win_user_path(), &mut counts, "folder_paths");
     out = replace_with_folder(&out, posix_user_path(), &mut counts, "folder_paths");
     out = replace_with_folder(&out, steam_userdata_path(), &mut counts, "folder_paths");
@@ -603,7 +603,7 @@ fn scrub_value(val: &Value, extra_names: &[String], counts: &mut BTreeMap<String
         Value::Object(map) => {
             let mut cleaned = serde_json::Map::new();
             for (k, v) in map {
-                if is_private_key(k) {
+                if is_private_key(k) && !(norm_key(k) == "host" && v.is_object()) {
                     if !is_empty_val(v) {
                         add(counts, "user_fields", 1);
                     }
@@ -648,7 +648,7 @@ pub fn scan_payload_for_pii(payload: &Value, extra_names: &[String]) -> BTreeMap
             }
             Value::Object(map) => {
                 for (k, v) in map {
-                    if is_private_key(k) && !is_empty_val(v) {
+                    if is_private_key(k) && !(norm_key(k) == "host" && v.is_object()) && !is_empty_val(v) {
                         add(totals, "user_fields", 1);
                     }
                     walk(v, names, totals);
