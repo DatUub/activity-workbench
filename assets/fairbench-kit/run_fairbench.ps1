@@ -1028,19 +1028,70 @@ function Clear-ColdCaches([string]$exeStem, [string]$workCacheDir) {
     return [ordered]@{ clearedPaths = $cleared; skippedLockedCount = $skipped.Count }
 }
 
+function Enable-PassSettingsStorageWrite([string]$stageDataDir) {
+    $storage = Join-Path $stageDataDir '7952987A\storage\settings'
+    try {
+        New-Item -ItemType Directory -Force -Path $storage | Out-Null
+        $items = @(Get-Item -LiteralPath $storage -Force -ErrorAction SilentlyContinue) + @(Get-ChildItem -LiteralPath $storage -Recurse -Force -ErrorAction SilentlyContinue)
+        foreach ($it in $items) {
+            if (-not $it) { continue }
+            try { if ($it.Attributes -band [IO.FileAttributes]::ReadOnly) { $it.Attributes = $it.Attributes -band (-bnot [IO.FileAttributes]::ReadOnly) } } catch { }
+            try { if ($it.PSObject.Properties['IsReadOnly'] -and $it.IsReadOnly) { $it.IsReadOnly = $false } } catch { }
+        }
+        $xmlPath = Join-Path $storage 'settings.xml'
+        if (Test-Path -LiteralPath $xmlPath) {
+            try { $fi = Get-Item -LiteralPath $xmlPath -Force; if ($fi.IsReadOnly) { $fi.IsReadOnly = $false } } catch { }
+        }
+        try { & icacls $storage /grant '*S-1-5-32-545:(OI)(CI)M' /T /C /Q 2>$null | Out-Null } catch { }
+        try { & icacls $storage /grant "$($env:USERNAME):(OI)(CI)M" /T /C /Q 2>$null | Out-Null } catch { }
+        Write-Host "  permissions: cleared read-only and granted modify on $storage" -ForegroundColor DarkGray
+    } catch {
+        Write-Host "  permissions warning: could not prepare $storage ($($_.Exception.Message))" -ForegroundColor Yellow
+    }
+}
+
+function Format-ParityMismatch($parity) {
+    $parts = @()
+    if ($parity) {
+        if ($parity.wrong) {
+            foreach ($pr in $parity.wrong.PSObject.Properties) { $parts += ("wrong {0} ({1})" -f $pr.Name, $pr.Value) }
+        }
+        foreach ($f in @($parity.findings)) {
+            if ($f -and $f.missing) {
+                foreach ($pr in $f.missing.PSObject.Properties) { $parts += ("missing {0} ({1})" -f $pr.Name, $pr.Value) }
+            }
+            if ($f -and $f.kind -eq 'shortcut_or_override') {
+                $parts += ("override {0} ({1})" -f $f.what, $f.match)
+            }
+        }
+        if ($parity.downscaleDetected) { $parts += 'downscaleDetected=true' }
+        if ($parity.shaderReplacementDetected) { $parts += 'shaderReplacementDetected=true' }
+        if ($parts.Count -eq 0) {
+            foreach ($f in @($parity.findings)) {
+                if ($f -and $f.detail) { $parts += [string]$f.detail } elseif ($f -and $f.kind) { $parts += [string]$f.kind }
+            }
+        }
+    }
+    if ($parts.Count -eq 0) { return 'consoleValuesHeld=false' }
+    return ($parts -join '; ')
+}
+
 function Test-ConsoleParity([string]$logText) {
     $held = $true
     $findingsList = New-Object System.Collections.Generic.List[object]
     $wrong = New-Object System.Collections.Specialized.OrderedDictionary
     $rbCount = 0
+    $noReadback = $false
     if (-not $logText) {
         $held = $false
+        $noReadback = $true
         $findingsList.Add([pscustomobject]@{ kind = 'no_readback'; detail = 'No runtime log text; console parity unverified' })
     } else {
         $readbackMatches = [regex]::Matches($logText, '(?m)readback #(\d+):(.*)$')
         $rbCount = $readbackMatches.Count
         if ($rbCount -eq 0) {
             $held = $false
+            $noReadback = $true
             $findingsList.Add([pscustomobject]@{ kind = 'no_readback'; detail = 'No readback lines emitted in logs; console parity unverified from runtime' })
         } else {
             $lastRb = $readbackMatches[$readbackMatches.Count - 1]
@@ -1077,8 +1128,10 @@ function Test-ConsoleParity([string]$logText) {
             }
         }
     }
+    $noReadback = [bool]($noReadback -and -not $downscaleDetected -and -not $shaderReplacementDetected)
     return [pscustomobject]@{
         held = [bool]$held
+        noReadback = $noReadback
         wrong = $wrong
         readbackCount = $rbCount
         downscaleDetected = [bool]$downscaleDetected
@@ -1390,6 +1443,7 @@ try {
             } else {
                 Write-Host "  settings.ini override disabled for this run" -ForegroundColor DarkGray
             }
+            Enable-PassSettingsStorageWrite $stageDataDir
         } catch {
             $errMsg = "Setup/save-restore failed: $($_.Exception.Message)"
             Write-Host "  SETUP_FAILED: $errMsg" -ForegroundColor Red
@@ -1761,7 +1815,7 @@ try {
                         if ($probeText.EndsWith("`n") -and [regex]::IsMatch($probeText, '(?m)readback #\d+:')) {
                             $probeParity = Test-ConsoleParity $probeText
                             if (-not $probeParity.held) {
-                                $why = "Console parity check failed (consoleValuesHeld=false) during $passName"
+                                $why = "Console parity check failed (consoleValuesHeld=false) during ${passName}: $(Format-ParityMismatch $probeParity)"
                                 Write-Host "  PARITY_FAILED: $why" -ForegroundColor Red
                                 $passResults[$passName].status = 'PARITY_FAILED'
                                 $passResults[$passName].consoleValuesHeld = $false
@@ -1827,7 +1881,7 @@ try {
                 $passResults[$passName].reason = 'completed'
                 Write-AtomicJson $passResults[$passName] $passStatusPath 4
             } else {
-                $why = "Console parity check failed (consoleValuesHeld=false) at $passName"
+                $why = "Console parity check failed (consoleValuesHeld=false) at ${passName}: $(Format-ParityMismatch $finalPassParity)"
                 Write-Host "  PARITY_FAILED: $why" -ForegroundColor Red
                 $passResults[$passName].status = 'PARITY_FAILED'
                 $passResults[$passName].consoleValuesHeld = $false
@@ -1941,6 +1995,8 @@ finally {
     $allLogText = if (Test-Path -LiteralPath $fullLogPath) { [IO.File]::ReadAllText($fullLogPath) } else { '' }
     $parityFinal = Test-ConsoleParity $allLogText
     $held = [bool]$parityFinal.held
+    $parityUnverifiedOnly = [bool]$parityFinal.noReadback
+    $parityMismatch = (-not $held -and -not $parityUnverifiedOnly)
     $downscaleDetected = [bool]$parityFinal.downscaleDetected
     $shaderReplacementDetected = [bool]$parityFinal.shaderReplacementDetected
     $findingsList = New-Object System.Collections.Generic.List[object]
@@ -1953,6 +2009,9 @@ finally {
     $fairObj['frameRate'] = [int]$cfg.frameRate
     $fairObj['frameGeneration'] = $false
     $fairObj['consoleValuesHeld'] = [bool]$held
+    $fairObj['parityUnverified'] = [bool]$parityUnverifiedOnly
+    $fairObj['parityMismatch'] = [bool]$parityMismatch
+    $fairObj['parityStatus'] = if ($held) { 'PASS' } elseif ($parityUnverifiedOnly) { 'HOLD' } else { 'FAIL' }
     $fairObj['downscaleDetected'] = [bool]$downscaleDetected
     $fairObj['shaderReplacementDetected'] = [bool]$shaderReplacementDetected
     $fairObj['wipedEnvVars'] = @($wipedEnvVars.ToArray())
@@ -2014,10 +2073,11 @@ finally {
     }
     if (-not $held -and $overallStatus -eq 'COMPLETED') {
         $overallStatus = 'CANCELLED'
-        $failureKind = 'CONSOLE_VALUES_NOT_HELD'
+        if (-not $failureKind) { $failureKind = 'CONSOLE_VALUES_NOT_HELD' }
         $firstNotDone = $requiredPasses | Where-Object { $passResults[$_].status -ne 'COMPLETED' } | Select-Object -First 1
         $stoppedAtPass = if ($firstNotDone) { $firstNotDone } else { 'pass3_city' }
-        $stopReason = 'Console values not held (consoleValuesHeld=false) during final audit'
+        $stopReason = "Console values not held (consoleValuesHeld=false) during final audit: $(Format-ParityMismatch $parityFinal)"
+        Write-Host "  PARITY_FAILED: $stopReason" -ForegroundColor Red
     }
     if (-not $allFourCompleted -and $overallStatus -eq 'COMPLETED') {
         $overallStatus = 'CANCELLED'
@@ -2095,6 +2155,37 @@ finally {
     } catch {
         Write-Host "WARNING: audit_gates.ps1 failed: $($_.Exception.Message)" -ForegroundColor Yellow
     }
+    $gateOverall = ''
+    $gateStatuses = [ordered]@{}
+    $gateReceiptPath = Join-Path $runDir 'gate_receipt.json'
+    if (Test-Path -LiteralPath $gateReceiptPath) {
+        try {
+            $gr = Get-Content -LiteralPath $gateReceiptPath -Raw | ConvertFrom-Json
+            if (-not $held) {
+                $parityDetail = if ($parityUnverifiedOnly) { 'no_readback; console parity unverified from runtime' } else { "console parity mismatch; $(Format-ParityMismatch $parityFinal)" }
+                $parityStatus = if ($parityUnverifiedOnly) { 'HOLD' } else { 'FAIL' }
+                $gr | Add-Member -NotePropertyName parity -NotePropertyValue ([ordered]@{ status = $parityStatus; detail = $parityDetail }) -Force
+                if ($gr.overall -eq 'PASS') { $gr.overall = 'HOLD' }
+            }
+            $gr | ConvertTo-Json -Depth 7 | Set-Content -LiteralPath $gateReceiptPath -Encoding utf8
+            $gateOverall = [string]$gr.overall
+            if ($gr.gates) {
+                foreach ($gp in $gr.gates.PSObject.Properties) { $gateStatuses[$gp.Name] = [string]$gp.Value.status }
+            }
+            if ($gateOverall -in @('HOLD', 'REJECT') -or -not $held) {
+                $gateLine = (@($gateStatuses.Keys | ForEach-Object { "$_=$($gateStatuses[$_])" }) -join ', ')
+                Write-Host ("  GATE_WARN: Overall {0} RunStatus {1}; {2}; consoleValuesHeld={3}" -f $gateOverall, [string]$gr.runStatus, $gateLine, ([string]$held).ToLower()) -ForegroundColor Yellow
+            }
+        } catch {
+            Write-Host "WARNING: could not finalize gate_receipt parity details: $($_.Exception.Message)" -ForegroundColor Yellow
+        }
+    }
+    $runSummary['gateOverall'] = $gateOverall
+    $runSummary['gateStatuses'] = $gateStatuses
+    $runSummary['parityStatus'] = if ($held) { 'PASS' } elseif ($parityUnverifiedOnly) { 'HOLD' } else { 'FAIL' }
+    $runSummary['parityUnverified'] = [bool]$parityUnverifiedOnly
+    $runSummary['parityMismatch'] = [bool]$parityMismatch
+    Write-AtomicJson $runSummary (Join-Path $runDir 'run_summary.json') 6
 
     # 5b. Emit Luna Benchmark Studio compatible pass summaries (run.json / prologue.json / openworld.json)
     function Write-StudioCompatSummary([int]$pIdx, [string]$pName, [string]$outJsonName) {
