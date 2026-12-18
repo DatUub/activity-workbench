@@ -11,10 +11,13 @@ use std::io::{Cursor, Read};
 use std::net::IpAddr;
 use std::sync::OnceLock;
 
-pub const MAX_ZIP_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_ZIP_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_ZIP_ENTRIES: usize = 256;
-pub const MAX_ZIP_MEMBER_BYTES: usize = 4 * 1024 * 1024;
-pub const MAX_ZIP_TOTAL_UNCOMPRESSED: usize = 24 * 1024 * 1024;
+// A production FairBench pass0 PresentMon CSV legitimately reaches ~10 MB
+// (17 MB at the 2400 s world-load timeout), so a single member must fit the
+// same 32 MiB bound as a standalone file.
+pub const MAX_ZIP_MEMBER_BYTES: usize = 32 * 1024 * 1024;
+pub const MAX_ZIP_TOTAL_UNCOMPRESSED: usize = 64 * 1024 * 1024;
 pub const MAX_FILE_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_ZIP_DEPTH: usize = 2;
 

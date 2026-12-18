@@ -23,7 +23,7 @@ use workbench_core::drafts::{
 use workbench_core::scrub::{
     counts_total, decode_text_bytes, sanitize_zip_member_name, scan_payload_for_pii, scan_pii,
     scrub_payload, scrub_text, scrub_zip_bytes, ScrubOptions, MAX_ZIP_BYTES, MAX_ZIP_DEPTH,
-    MAX_ZIP_MEMBER_BYTES,
+    MAX_ZIP_MEMBER_BYTES, MAX_ZIP_TOTAL_UNCOMPRESSED,
 };
 use workbench_core::settings::Settings;
 use workbench_core::telemetry::{FrameStats, PcInfo};
@@ -491,16 +491,21 @@ fn zip_bounds_raw_member_total_and_entry_count() {
     let refs256: Vec<(&str, &[u8])> = owned256.iter().map(|(n, d)| (n.as_str(), d.as_slice())).collect();
     let ok256 = make_zip(&refs256);
     assert!(scrub_zip_bytes(&ok256, &ScrubOptions::default(), &[]).is_ok());
-    // Single-member guard: one byte over 4 MiB uncompressed.
+    // Single-member guard: one byte over the per-member limit uncompressed.
     let big_member = vec![b'a'; MAX_ZIP_MEMBER_BYTES + 1];
     let zip_big = make_zip(&[("big.log", big_member.as_slice())]);
     let err = scrub_zip_bytes(&zip_big, &ScrubOptions::default(), &[]).unwrap_err();
     assert!(err.to_string().contains("exceeds size limit"), "err={err}");
-    // Total-uncompressed guard: 7 x 3.6 MB (>4 MiB each? no, each under, sum over 24 MiB).
-    let chunk = vec![b'b'; 3_600_000];
-    let owned7: Vec<(String, Vec<u8>)> = (0..7).map(|i| (format!("m{i}.log"), chunk.clone())).collect();
-    let refs7: Vec<(&str, &[u8])> = owned7.iter().map(|(n, d)| (n.as_str(), d.as_slice())).collect();
-    let zip_total = make_zip(&refs7);
+    // Total-uncompressed guard: 3 members at the per-member limit each pass
+    // individually, but their sum exceeds the total uncompressed budget.
+    let chunk = vec![b'b'; MAX_ZIP_MEMBER_BYTES];
+    debug_assert!(chunk.len() * 3 > MAX_ZIP_TOTAL_UNCOMPRESSED);
+    let refs3: Vec<(&str, &[u8])> = vec![
+        ("m0.log", chunk.as_slice()),
+        ("m1.log", chunk.as_slice()),
+        ("m2.log", chunk.as_slice()),
+    ];
+    let zip_total = make_zip(&refs3);
     let err = scrub_zip_bytes(&zip_total, &ScrubOptions::default(), &[]).unwrap_err();
     assert!(err.to_string().contains("total uncompressed"), "err={err}");
 }
