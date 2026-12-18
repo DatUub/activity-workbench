@@ -21,15 +21,27 @@ pub struct RunSpec {
     pub expires_at: i64,
 }
 
+/// Normalize a console value for draft building: only `S`/`X` (trimmed,
+/// case-insensitive) are valid on a draft.
+pub fn normalize_draft_console(console: &str) -> Option<String> {
+    match console.trim().to_ascii_uppercase().as_str() {
+        "S" => Some("S".to_string()),
+        "X" => Some("X".to_string()),
+        _ => None,
+    }
+}
+
 /// Expand an assignment into per-console run specs.
-/// "BOTH" produces separate Series S and Series X specs.
+/// "BOTH" produces separate Series S and Series X specs. Only `S`, `X`, and
+/// `BOTH` (trimmed, case-insensitive) are accepted; empty or unknown
+/// consoles are rejected by expanding to no specs.
 pub fn expand_assignment(a: &Assignment) -> Vec<RunSpec> {
     let upper = a.console.trim().to_ascii_uppercase();
     let consoles: Vec<String> = match upper.as_str() {
         "BOTH" => vec!["S".to_string(), "X".to_string()],
         "S" => vec!["S".to_string()],
         "X" => vec!["X".to_string()],
-        other => vec![other.to_string()],
+        _ => Vec::new(),
     };
     consoles
         .into_iter()
@@ -146,16 +158,20 @@ pub fn scan_file_malware(path: &Path) -> MalwareScanResult {
                         path: path.display().to_string(),
                         scan: MalwareScanStatus::Clean,
                     },
-                    Ok(out) => MalwareScanResult {
-                        path: path.display().to_string(),
-                        scan: MalwareScanStatus::ThreatFoundOrError {
-                            detail: format!(
-                                "MpCmdRun exit {:?}: {}",
-                                out.status.code(),
-                                String::from_utf8_lossy(&out.stdout)
-                            ),
-                        },
-                    },
+                    Ok(out) => {
+                        let stdout = String::from_utf8_lossy(&out.stdout);
+                        let stderr = String::from_utf8_lossy(&out.stderr);
+                        let detail = format!(
+                            "MpCmdRun exit {:?}: stdout: {} stderr: {}",
+                            out.status.code(),
+                            stdout.trim(),
+                            stderr.trim()
+                        );
+                        MalwareScanResult {
+                            path: path.display().to_string(),
+                            scan: MalwareScanStatus::ThreatFoundOrError { detail },
+                        }
+                    }
                     Err(e) => MalwareScanResult {
                         path: path.display().to_string(),
                         scan: MalwareScanStatus::Unavailable { reason: format!("failed to run MpCmdRun.exe: {e}") },

@@ -127,15 +127,21 @@ fn expired_draft_becomes_dead_expired_and_send_is_blocked_locally() {
 }
 
 #[test]
-fn encoded_pii_in_log_quarantines_at_build() {
+fn encoded_pii_in_log_is_scrubbed_at_build() {
+    // Fixed behaviour: scrub_text redacts URL-encoded emails, so the draft
+    // builds clean (pending) with the address replaced, instead of the
+    // encoded PII surviving into a quarantined draft.
     let tmp = tempfile::tempdir().unwrap();
     let run = tmp.path().join("run");
     std::fs::create_dir_all(&run).unwrap();
     std::fs::write(run.join("run.log"), "contact ari%40example.com fps=60").unwrap();
     let queue = DraftQueue::new(tmp.path().join("queue"));
     let draft = build_in(&queue, &run, "AV-ENC1", "S", false, None);
-    assert_eq!(draft.status, DraftStatus::QuarantinedPii, "counts={:?}", draft.pii_counts);
-    assert!(!draft.pii_counts.is_empty());
+    assert_eq!(draft.status, DraftStatus::Pending, "counts={:?}", draft.pii_counts);
+    assert!(draft.pii_counts.is_empty());
+    let text = draft.file_text("run.log").unwrap();
+    assert!(!text.contains("ari%40example.com") && text.contains("[redacted]"), "text={text}");
+    assert!(draft.replacement_counts.get("emails").copied().unwrap_or(0) >= 1, "counts={:?}", draft.replacement_counts);
 }
 
 #[test]

@@ -498,39 +498,55 @@ function Get-WorkbenchCli {
 }
 
 function Invoke-WorkbenchScrub([string]$PathToScrub) {
+    # Returns $true only when scrubbing completed (or -NoScrub opted out).
+    # Without -NoScrub a missing CLI or a failing scrub returns $false so
+    # callers FAIL CLOSED: no unscrubbed ZIP is mirrored and no .ready
+    # marker is written.
     if ($NoScrub) {
         Write-Host "  Workbench scrub skipped (-NoScrub): $PathToScrub"
-        return
+        return $true
     }
-    if (-not $PathToScrub -or -not (Test-Path -LiteralPath $PathToScrub)) { return }
+    if (-not $PathToScrub -or -not (Test-Path -LiteralPath $PathToScrub)) {
+        Write-Warning "FAILED CLOSED: Workbench scrub artifact missing: $PathToScrub"
+        return $false
+    }
     $cli = Get-WorkbenchCli
     if (-not $cli) {
-        Write-Warning "activity-workbench-cli not found (target/release, target/debug, PATH, or kit folder); leaving packed artifact UNSCRUBBED: $PathToScrub. Build it with: cargo build --release --workspace"
-        return
+        Write-Warning "FAILED CLOSED: activity-workbench-cli not found (target/release, target/debug, PATH, or kit folder); refusing to deliver UNSCRUBBED artifact: $PathToScrub. Build it with: cargo build --release --workspace"
+        return $false
     }
     try {
         if ((Get-Item -LiteralPath $PathToScrub).PSIsContainer) {
             $scrubbedPath = "$PathToScrub-scrubbed.zip"
-            & $cli scrub $PathToScrub -o $scrubbedPath
-            if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $scrubbedPath)) {
+            Remove-Item -LiteralPath $scrubbedPath -Force -ErrorAction SilentlyContinue
+            $null = & $cli scrub $PathToScrub -o $scrubbedPath
+            $scrubExit = $LASTEXITCODE
+            if ($scrubExit -eq 0 -and (Test-Path -LiteralPath $scrubbedPath)) {
                 Write-Host "  Workbench scrub complete: $scrubbedPath" -ForegroundColor Green
-            } else {
-                Write-Warning "Workbench scrub failed (exit $LASTEXITCODE); keeping original failed_runs folder for audit only."
+                return $true
             }
+            Remove-Item -LiteralPath $scrubbedPath -Force -ErrorAction SilentlyContinue
+            Write-Warning "FAILED CLOSED: Workbench scrub failed (exit $scrubExit) for $PathToScrub; no scrubbed artifact produced (original failed_runs folder kept for local audit only)."
+            return $false
         } else {
             $zipDir = [IO.Path]::GetDirectoryName($PathToScrub)
             $zipStem = [IO.Path]::GetFileNameWithoutExtension($PathToScrub)
             $scrubbedPath = Join-Path $zipDir "$zipStem-scrubbed.zip"
-            & $cli scrub $PathToScrub -o $scrubbedPath
-            if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $scrubbedPath)) {
+            Remove-Item -LiteralPath $scrubbedPath -Force -ErrorAction SilentlyContinue
+            $null = & $cli scrub $PathToScrub -o $scrubbedPath
+            $scrubExit = $LASTEXITCODE
+            if ($scrubExit -eq 0 -and (Test-Path -LiteralPath $scrubbedPath)) {
                 Move-Item -LiteralPath $scrubbedPath -Destination $PathToScrub -Force
                 Write-Host "  Workbench scrub complete: $PathToScrub" -ForegroundColor Green
-            } else {
-                Write-Warning "Workbench scrub failed (exit $LASTEXITCODE); keeping original archive unscrubbed."
+                return $true
             }
+            Remove-Item -LiteralPath $scrubbedPath -Force -ErrorAction SilentlyContinue
+            Write-Warning "FAILED CLOSED: Workbench scrub failed (exit $scrubExit) for $PathToScrub; original archive is NOT deliverable."
+            return $false
         }
     } catch {
-        Write-Warning "Workbench scrub error: $($_.Exception.Message); keeping original artifact."
+        Write-Warning "FAILED CLOSED: Workbench scrub error: $($_.Exception.Message); artifact is NOT deliverable."
+        return $false
     }
 }
 
@@ -2127,31 +2143,39 @@ finally {
         [IO.Compression.ZipFile]::CreateFromDirectory($stageZipDir, $tmpZip, [IO.Compression.CompressionLevel]::Optimal, $false)
         Move-Item -LiteralPath $tmpZip -Destination $finalOutZip -Force
         Remove-Item -LiteralPath $stageZipDir -Recurse -Force -ErrorAction SilentlyContinue
-        # Scrub on-device before mirroring (scrubbing ON by default; -NoScrub opts out).
-        Invoke-WorkbenchScrub $finalOutZip
+        # Scrub on-device before mirroring. Scrubbing is ON by default and
+        # FAILS CLOSED without -NoScrub: if the CLI is missing or exits
+        # non-zero, remove the unscrubbed ZIP and write NO mirrors and NO
+        # .ready marker.
+        $workbenchScrubOk = Invoke-WorkbenchScrub $finalOutZip
+        if (-not $NoScrub -and -not $workbenchScrubOk) {
+            Write-Host "Delivery FAILED CLOSED: scrub did not complete; removing unscrubbed ZIP from out\ and writing no mirrors or .ready marker." -ForegroundColor Red
+            Remove-Item -LiteralPath $finalOutZip, (Join-Path $outDir "$runId.ready") -Force -ErrorAction SilentlyContinue
+            Write-Output "FAIRBENCH_SCRUB_FAILED=$runId"
+        } else {
+            Copy-AtomicFile $finalOutZip $finalStudioZip
+            Copy-AtomicFile $finalOutZip $finalTempZip
+            if ($StudioZipDir) {
+                Copy-AtomicFile $finalOutZip (Join-Path $StudioZipDir $zipFileName)
+            }
 
-        Copy-AtomicFile $finalOutZip $finalStudioZip
-        Copy-AtomicFile $finalOutZip $finalTempZip
-        if ($StudioZipDir) {
-            Copy-AtomicFile $finalOutZip (Join-Path $StudioZipDir $zipFileName)
+            $zipSha = (Get-FileHash -LiteralPath $finalOutZip -Algorithm SHA256).Hash
+            $zipLen = (Get-Item -LiteralPath $finalOutZip).Length
+            $readyObj = [ordered]@{
+                runId         = $runId
+                zipPath       = $finalOutZip
+                studioZipPath = $finalStudioZip
+                tempZipPath   = $finalTempZip
+                sha256        = $zipSha
+                sizeBytes     = $zipLen
+                overallStatus = $overallStatus
+                readyUtc      = ([DateTime]::UtcNow.ToString('o'))
+            }
+            Write-AtomicJson $readyObj (Join-Path $outDir "$runId.ready") 4
+
+            Write-Host "Archive ready ($zipLen bytes, SHA256 $zipSha)" -ForegroundColor Green
+            Write-Output "FAIRBENCH_ZIP=$finalOutZip"
         }
-
-        $zipSha = (Get-FileHash -LiteralPath $finalOutZip -Algorithm SHA256).Hash
-        $zipLen = (Get-Item -LiteralPath $finalOutZip).Length
-        $readyObj = [ordered]@{
-            runId         = $runId
-            zipPath       = $finalOutZip
-            studioZipPath = $finalStudioZip
-            tempZipPath   = $finalTempZip
-            sha256        = $zipSha
-            sizeBytes     = $zipLen
-            overallStatus = $overallStatus
-            readyUtc      = ([DateTime]::UtcNow.ToString('o'))
-        }
-        Write-AtomicJson $readyObj (Join-Path $outDir "$runId.ready") 4
-
-        Write-Host "Archive ready ($zipLen bytes, SHA256 $zipSha)" -ForegroundColor Green
-        Write-Output "FAIRBENCH_ZIP=$finalOutZip"
     } else {
         $failedRunDir = Join-Path $failedRunsDir $runId
         if (Test-Path -LiteralPath $failedRunDir) { Remove-Item -LiteralPath $failedRunDir -Recurse -Force -ErrorAction SilentlyContinue }
@@ -2177,7 +2201,9 @@ finally {
         }
         Write-AtomicJson $cancelObj (Join-Path $failedRunDir 'CANCELLED.json') 5
         # Scrub the crash bundle into a sibling scrubbed ZIP (original audit folder kept local).
-        Invoke-WorkbenchScrub $failedRunDir
+        # A scrub failure here produces no scrubbed sibling and publishes
+        # nothing (this path never mirrors ZIPs or writes .ready markers).
+        $null = Invoke-WorkbenchScrub $failedRunDir
 
         # Defense in depth: no .zip.tmp / .ready for this cancelled run in out\ (prior clean build zips are untouched)
         try {

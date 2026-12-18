@@ -12,12 +12,13 @@ use crate::scrub::{
     ScrubOptions, MAX_FILE_BYTES, MAX_ZIP_BYTES, MAX_ZIP_DEPTH, MAX_ZIP_ENTRIES,
     MAX_ZIP_MEMBER_BYTES, MAX_ZIP_TOTAL_UNCOMPRESSED,
 };
+use crate::claims::normalize_draft_console;
 use crate::settings::Settings;
-use crate::telemetry::{compute_frame_stats, DraftRequest, FrameStats, PcInfo, Payload};
+use crate::telemetry::{compute_frame_stats, extract_crash_summary, DraftRequest, FrameStats, PcInfo, Payload};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -89,6 +90,10 @@ pub struct Draft {
     pub last_error: Option<String>,
     #[serde(default)]
     pub source_path: String,
+    /// Crash diagnostics summary extracted from scrubbed logs at build time
+    /// (error codes + module names), when the draft crashed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crash_summary: Option<String>,
 }
 
 impl Draft {
@@ -139,6 +144,18 @@ impl Draft {
                 logs,
                 files: files_map,
                 replacement_counts: self.replacement_counts.clone(),
+                crash_summary: self.crash_summary.clone().or_else(|| {
+                    if self.crashed {
+                        let texts: Vec<&str> = self.files.iter().map(|f| f.text.as_str()).collect();
+                        extract_crash_summary(&texts)
+                    } else {
+                        None
+                    }
+                }),
+                pacing: None,
+                stability: None,
+                graphics: None,
+                gates: None,
             },
         }
     }
@@ -211,7 +228,17 @@ impl DraftQueue {
     }
     pub fn load(&self, id: &str) -> Result<Draft, DraftError> {
         let text = std::fs::read_to_string(self.manifest_path(id))?;
-        serde_json::from_str(&text).map_err(|e| DraftError::Json(e.to_string()))
+        let mut draft: Draft = serde_json::from_str(&text).map_err(|e| DraftError::Json(e.to_string()))?;
+        // Refresh expiry the same way list() does and persist the change so
+        // both paths agree about the on-disk status. The freshly-read draft
+        // is saved back whole, so a quarantined draft keeps its status and
+        // PII counts until it actually expires.
+        let before = draft.status.clone();
+        draft.refresh_expiry(chrono::Utc::now().timestamp());
+        if draft.status != before {
+            let _ = self.save(&draft);
+        }
+        Ok(draft)
     }
     pub fn list(&self) -> Vec<Draft> {
         let now = chrono::Utc::now().timestamp();
@@ -221,7 +248,14 @@ impl DraftQueue {
                 let manifest = entry.path().join("manifest.json");
                 if let Ok(text) = std::fs::read_to_string(&manifest) {
                     if let Ok(mut d) = serde_json::from_str::<Draft>(&text) {
+                        let before = d.status.clone();
                         d.refresh_expiry(now);
+                        // Persist expiry transitions (best-effort) so load()
+                        // and list() stay consistent. Saving the freshly
+                        // read draft preserves quarantined status/counts.
+                        if d.status != before {
+                            let _ = self.save(&d);
+                        }
                         out.push(d);
                     }
                 }
@@ -232,6 +266,24 @@ impl DraftQueue {
     }
     pub fn get(&self, id: &str) -> Option<Draft> {
         self.list().into_iter().find(|d| d.id == id)
+    }
+    /// Delete one draft's queue directory. Returns `true` when a draft was
+    /// removed, `false` when no such draft exists.
+    pub fn delete(&self, id: &str) -> Result<bool, DraftError> {
+        if id.is_empty() || id.contains('/') || id.contains('\\') || id == "." || id == ".." {
+            return Err(DraftError::Message(format!("invalid draft id: {id:?}")));
+        }
+        let path = self.dir.join(id);
+        let meta = match std::fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(_) => return Ok(false),
+        };
+        if meta.is_dir() && !meta.file_type().is_symlink() {
+            std::fs::remove_dir_all(&path)?;
+        } else {
+            std::fs::remove_file(&path)?;
+        }
+        Ok(true)
     }
 }
 
@@ -322,19 +374,31 @@ fn collect_zip(
 
 fn collect_dir(dir: &Path, base: &Path, opts: &ScrubOptions, out: &mut Vec<ExpandedFile>) -> Result<(), DraftError> {
     let mut entries: Vec<PathBuf> = Vec::new();
-    fn walk(p: &Path, acc: &mut Vec<PathBuf>) -> std::io::Result<()> {
+    fn walk(p: &Path, acc: &mut Vec<PathBuf>, visited: &mut BTreeSet<PathBuf>) -> std::io::Result<()> {
+        // Guard symlink cycles: never descend into the same canonical
+        // directory twice.
+        let canonical = std::fs::canonicalize(p)?;
+        if !visited.insert(canonical) {
+            return Ok(());
+        }
         for e in std::fs::read_dir(p)? {
             let e = e?;
             let path = e.path();
-            if path.is_dir() {
-                walk(&path, acc)?;
+            let is_dir = match e.file_type() {
+                Ok(ft) if ft.is_dir() => true,
+                Ok(ft) if ft.is_symlink() => path.is_dir(),
+                _ => false,
+            };
+            if is_dir {
+                walk(&path, acc, visited)?;
             } else {
                 acc.push(path);
             }
         }
         Ok(())
     }
-    walk(dir, &mut entries)?;
+    let mut visited: BTreeSet<PathBuf> = BTreeSet::new();
+    walk(dir, &mut entries, &mut visited)?;
     entries.sort();
     for path in entries {
         let rel = path.strip_prefix(base).unwrap_or(&path).to_string_lossy().replace('\\', "/");
@@ -435,13 +499,63 @@ fn extract_stats(files: &[ExpandedFile]) -> (FrameStats, Vec<f64>) {
     for f in files {
         if extension_of(&f.name) == ".csv" {
             if let Some(text) = &f.text {
-                for line in text.lines().skip(1) {
-                    let cols: Vec<&str> = line.split(',').collect();
-                    for c in &cols {
-                        if let Ok(v) = c.trim().parse::<f64>() {
-                            if v > 0.0 && v < 10000.0 {
+                let lines: Vec<&str> = text.lines().collect();
+                if !lines.is_empty() {
+                    let norm = |s: &str| s.trim().to_lowercase().replace(['_', '-', ' '], "");
+                    let header: Vec<String> = lines[0].split(',').map(norm).collect();
+                    let has_header = lines[0]
+                        .split(',')
+                        .any(|c| !c.trim().is_empty() && c.trim().parse::<f64>().is_err());
+                    let preferred = header.iter().position(|h| {
+                        h == "frametime"
+                            || h == "frametimems"
+                            || h == "msbetweenpresents"
+                            || h.contains("frametime")
+                            || h.contains("msbetweenpresents")
+                    });
+                    let parse_sample = |cols: &[&str], idx: usize| -> Option<f64> {
+                        cols.get(idx)
+                            .and_then(|c| c.trim().parse::<f64>().ok())
+                            .filter(|v| *v > 0.0 && *v < 10000.0)
+                    };
+                    if let Some(idx) = preferred {
+                        // Named frametime column wins; never read the frame
+                        // index column (1, 2, 3...) as a sample.
+                        for line in &lines[1..] {
+                            let cols: Vec<&str> = line.split(',').collect();
+                            if let Some(v) = parse_sample(&cols, idx) {
                                 samples.push(v);
-                                break;
+                            }
+                        }
+                    } else if has_header {
+                        // No named frametime column: use the first column
+                        // that is not an index/id/timestamp-style column.
+                        let index_like = |h: &str| {
+                            matches!(
+                                h,
+                                "frame" | "index" | "idx" | "id" | "row" | "rowindex" | "frameindex"
+                                    | "framenumber" | "timestamp" | "time" | "count" | "number"
+                            ) || h.contains("index")
+                        };
+                        let idx = header.iter().position(|h| !h.is_empty() && !index_like(h));
+                        if let Some(idx) = idx {
+                            for line in &lines[1..] {
+                                let cols: Vec<&str> = line.split(',').collect();
+                                if let Some(v) = parse_sample(&cols, idx) {
+                                    samples.push(v);
+                                }
+                            }
+                        }
+                    } else {
+                        for line in &lines {
+                            let cols: Vec<&str> = line.split(',').collect();
+                            for c in &cols {
+                                if let Ok(v) = c.trim().parse::<f64>() {
+                                    if v > 0.0 && v < 10000.0 {
+                                        samples.push(v);
+                                        break;
+                                    }
+                                }
                             }
                         }
                     }
@@ -493,6 +607,8 @@ pub fn build_draft(
     if !input.exists() {
         return Err(DraftError::Message(format!("input not found: {}", input.display())));
     }
+    let console = normalize_draft_console(console)
+        .ok_or_else(|| DraftError::Message(format!("invalid console {console:?}: expected S or X")))?;
     let opts = ScrubOptions { include_screenshots: options.include_screenshots };
     let mut expanded: Vec<ExpandedFile> = Vec::new();
     if input.is_dir() {
@@ -530,6 +646,12 @@ pub fn build_draft(
 
     let pc_info = extract_pc_info(&expanded);
     let (stats, samples) = extract_stats(&expanded);
+    let crash_summary = if options.crashed {
+        let texts: Vec<&str> = expanded.iter().filter_map(|f| f.text.as_deref()).collect();
+        extract_crash_summary(&texts)
+    } else {
+        None
+    };
     let now = chrono::Utc::now().timestamp();
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -558,6 +680,7 @@ pub fn build_draft(
         samples,
         last_error: None,
         source_path: input.display().to_string(),
+        crash_summary,
     };
 
     // Pre-send PII gate on the exact payload that would be uploaded.
@@ -582,14 +705,25 @@ fn value_to_counts(map: &serde_json::Map<String, Value>) -> BTreeMap<String, u64
     map.iter().map(|(k, v)| (k.clone(), v.as_u64().unwrap_or(0))).collect()
 }
 
-/// Send one draft. Expired drafts are blocked locally (no socket);
-/// quarantine findings block sending before any network call.
+/// Send one draft. Only `pending` drafts may be transmitted: expired drafts
+/// are blocked locally (no socket) and return `DeadExpired`; every other
+/// non-pending status (quarantined, sent, late-accepted, hardware mismatch)
+/// is rejected with an explicit error before any socket is opened. A pending
+/// draft whose payload still trips the pre-send PII scan is quarantined
+/// locally instead of being sent.
 pub fn send_draft(queue: &DraftQueue, client: &ActivityClient, draft: &mut Draft) -> Result<DraftStatus, DraftError> {
     let now = chrono::Utc::now().timestamp();
     draft.refresh_expiry(now);
     if draft.status == DraftStatus::DeadExpired {
         queue.save(draft)?;
         return Ok(DraftStatus::DeadExpired);
+    }
+    if draft.status != DraftStatus::Pending {
+        return Err(DraftError::Message(format!(
+            "draft {} cannot be sent: status is {} (only pending drafts may be sent); no network call made",
+            draft.id,
+            draft.status.as_str()
+        )));
     }
     // Pre-send verification gate.
     let request = draft.to_request();
@@ -598,7 +732,7 @@ pub fn send_draft(queue: &DraftQueue, client: &ActivityClient, draft: &mut Draft
     let findings = scan_payload_for_pii(&probe_value, &[]);
     // replacement_counts lives inside payload; its keys are category names,
     // not PII. scan_payload_for_pii only walks strings/keys, so no false hit.
-    if !findings.is_empty() && draft.status != DraftStatus::QuarantinedPii {
+    if !findings.is_empty() {
         draft.status = DraftStatus::QuarantinedPii;
         draft.pii_counts = findings;
         queue.save(draft)?;

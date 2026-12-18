@@ -36,6 +36,9 @@ pub struct Settings {
     pub transparency_accepted: bool,
     #[serde(default = "default_device_label")]
     pub device_label: String,
+    /// Optional override for the FairBench kit folder (UI Advanced picker).
+    #[serde(default)]
+    pub kit_path_override: Option<String>,
 }
 
 impl Default for Settings {
@@ -50,6 +53,7 @@ impl Default for Settings {
             discord_id: None,
             transparency_accepted: false,
             device_label: default_device_label(),
+            kit_path_override: None,
         }
     }
 }
@@ -103,10 +107,35 @@ impl Settings {
     }
 
     pub fn load_from(path: &std::path::Path) -> Self {
+        Self::load_from_with_warning(path).0
+    }
+
+    /// Load with a warning surfaced when the file exists but is corrupt, so
+    /// callers can tell the user instead of silently wiping stored tokens
+    /// with defaults. The corrupt file is left untouched until an explicit
+    /// save. A missing file yields defaults with no warning.
+    pub fn load_from_with_warning(path: &std::path::Path) -> (Self, Option<String>) {
         match std::fs::read_to_string(path) {
-            Ok(text) => serde_json::from_str(&text).unwrap_or_default(),
-            Err(_) => Self::default(),
+            Ok(text) => match serde_json::from_str::<Self>(&text) {
+                Ok(s) => (s, None),
+                Err(e) => (
+                    Self::default(),
+                    Some(format!(
+                        "settings.json at {} is corrupt ({e}); loaded defaults without overwriting it. Re-pair if needed.",
+                        path.display()
+                    )),
+                ),
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Self::default(), None),
+            Err(e) => (
+                Self::default(),
+                Some(format!("could not read settings at {} ({e}); loaded defaults.", path.display())),
+            ),
         }
+    }
+
+    pub fn load_with_warning() -> (Self, Option<String>) {
+        Self::load_from_with_warning(&Self::default_path())
     }
 
     pub fn save(&self) -> std::io::Result<()> {
@@ -120,7 +149,23 @@ impl Settings {
             }
         }
         let text = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
-        std::fs::write(path, text)
+        // Atomic save: write a sibling temp file, then rename over the
+        // destination so a crash mid-write cannot truncate settings.
+        let tmp_path = {
+            let mut os = path.as_os_str().to_owned();
+            os.push(format!(".tmp-{}", std::process::id()));
+            PathBuf::from(os)
+        };
+        std::fs::write(&tmp_path, &text)?;
+        match std::fs::rename(&tmp_path, path) {
+            Ok(()) => Ok(()),
+            Err(first) => {
+                // Windows rename should replace, but fall back to
+                // remove-then-rename once before giving up.
+                let _ = std::fs::remove_file(path);
+                std::fs::rename(&tmp_path, path).map_err(|_| first)
+            }
+        }
     }
 
     pub fn base_url_trimmed(&self) -> String {

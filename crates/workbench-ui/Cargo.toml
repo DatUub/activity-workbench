@@ -15,3 +15,4 @@ eframe = { version = "0.31", default-features = false, features = ["default_font
 egui = "0.31"
 serde_json = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
+rfd = "0.15"

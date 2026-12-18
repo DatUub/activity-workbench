@@ -8,7 +8,11 @@
 use crate::settings::Settings;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::io::Read;
 use std::time::Duration;
+
+/// Upper bound for HTTP response bodies read into memory.
+pub const MAX_RESPONSE_BODY_BYTES: u64 = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ClientError {
@@ -176,14 +180,32 @@ impl ActivityClient {
     }
 
     fn read_error_body(resp: ureq::Response) -> String {
-        resp.into_string().unwrap_or_default()
+        // Cap error bodies too, truncating instead of failing so the HTTP
+        // status and leading body text are preserved.
+        let mut buf: Vec<u8> = Vec::new();
+        let _ = resp.into_reader().take(MAX_RESPONSE_BODY_BYTES).read_to_end(&mut buf);
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    fn read_body_limited(resp: ureq::Response) -> Result<String, ClientError> {
+        let mut buf: Vec<u8> = Vec::new();
+        resp.into_reader()
+            .take(MAX_RESPONSE_BODY_BYTES + 1)
+            .read_to_end(&mut buf)
+            .map_err(|e| ClientError::Network(e.to_string()))?;
+        if buf.len() as u64 > MAX_RESPONSE_BODY_BYTES {
+            return Err(ClientError::Network(format!(
+                "response body exceeds maximum size ({MAX_RESPONSE_BODY_BYTES} bytes)"
+            )));
+        }
+        Ok(String::from_utf8_lossy(&buf).into_owned())
     }
 
     fn call(&self, req: ureq::Request) -> Result<(u16, String), ClientError> {
         match req.call() {
             Ok(resp) => {
                 let status = resp.status();
-                let body = resp.into_string().map_err(|e| ClientError::Network(e.to_string()))?;
+                let body = Self::read_body_limited(resp)?;
                 Ok((status, body))
             }
             Err(ureq::Error::Status(status, resp)) => Err(ClientError::Status { status, body: Self::read_error_body(resp) }),
@@ -217,7 +239,7 @@ impl ActivityClient {
         match req.send_json(payload.clone()) {
             Ok(resp) => {
                 let status = resp.status();
-                let body = resp.into_string().map_err(|e| ClientError::Network(e.to_string()))?;
+                let body = Self::read_body_limited(resp)?;
                 Ok((status, body))
             }
             Err(ureq::Error::Status(status, resp)) => Err(ClientError::Status { status, body: Self::read_error_body(resp) }),
@@ -235,8 +257,13 @@ impl ActivityClient {
                 .set("Authorization", &format!("Bearer {token}"))
                 .set("Content-Type", "application/json");
             let (_status, body) = self.call_with_json(req, &json!({}))?;
-            let v: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
-            Ok(v.get("unlinked").and_then(|x| x.as_bool()).unwrap_or(false))
+            let v: Value = serde_json::from_str(&body).map_err(|e| ClientError::Json(e.to_string()))?;
+            match v.get("unlinked").and_then(|x| x.as_bool()) {
+                Some(b) => Ok(b),
+                None => Err(ClientError::Json(
+                    "unlink response missing boolean \"unlinked\" field".to_string(),
+                )),
+            }
         })
     }
 
@@ -267,19 +294,31 @@ impl ActivityClient {
             self.call_with_json(req, payload)
         });
         match result {
-            Ok((status, body)) => {
-                let raw: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
-                Ok(Self::draft_response(status, raw))
-            }
-            Err(ClientError::Status { status: 422, body }) => {
-                let raw: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
-                Ok(Self::draft_response(422, raw))
-            }
+            Ok((status, body)) => Self::draft_response(status, &body),
+            Err(ClientError::Status { status: 422, body }) => Self::draft_response(422, &body),
             Err(e) => Err(e),
         }
     }
 
-    fn draft_response(status: u16, raw: Value) -> DraftSendResponse {
+    /// Map a draft-send response body to an outcome. Non-JSON (or
+    /// non-object) bodies are decode errors, never `Accepted`: a garbage
+    /// `200` is a JSON error and a garbage/other `422` stays an HTTP status
+    /// error carrying the raw body.
+    fn draft_response(status: u16, body: &str) -> Result<DraftSendResponse, ClientError> {
+        let raw: Value = serde_json::from_str(body).map_err(|e| {
+            if status == 422 {
+                ClientError::Status { status, body: body.to_string() }
+            } else {
+                ClientError::Json(format!("invalid JSON in HTTP {status} response: {e}"))
+            }
+        })?;
+        if !raw.is_object() {
+            return Err(if status == 422 {
+                ClientError::Status { status, body: body.to_string() }
+            } else {
+                ClientError::Json(format!("non-object JSON in HTTP {status} response"))
+            });
+        }
         let outcome = if status == 202 {
             DraftSendOutcome::LateAccepted
         } else if raw.get("quarantined").and_then(|v| v.as_bool()).unwrap_or(false) {
@@ -292,9 +331,11 @@ impl ActivityClient {
         } else if raw.get("error").and_then(|v| v.as_str()) == Some("hardware_profile_mismatch") {
             let field = raw.get("field").and_then(|v| v.as_str()).unwrap_or("gpu").to_string();
             DraftSendOutcome::HardwareMismatch { field }
+        } else if status == 422 {
+            return Err(ClientError::Status { status, body: body.to_string() });
         } else {
             DraftSendOutcome::Accepted
         };
-        DraftSendResponse { status, outcome, raw }
+        Ok(DraftSendResponse { status, outcome, raw })
     }
 }

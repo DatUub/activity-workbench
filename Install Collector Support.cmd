@@ -1,3 +1,0 @@
-@echo off
-python -m pip install "psutil>=5.9" "pynput>=1.7" "mss>=9.0" "Pillow>=10.0"
-pause

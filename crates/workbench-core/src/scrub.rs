@@ -1,6 +1,7 @@
 //! Kelvaroq-style PII scrubber.
 //!
-//! Rust port of `activity-bench-kit/scripts/scrub.py` (open reference spec).
+//! Self-contained scrubber implementing the contract in
+//! `docs/TELEMETRY-SCHEMA.md`.
 //! Replaces only private substrings (`[folder]`, `[user]`, `[redacted]`)
 //! while preserving benchmark metrics, module names and crash error codes.
 
@@ -86,6 +87,12 @@ fn is_private_key(key: &str) -> bool {
             | "userdomain"
             | "home"
             | "userprofile"
+            | "sid"
+            | "usersid"
+            | "windowssid"
+            | "host"
+            | "machinename"
+            | "devicename"
     )
 }
 
@@ -98,7 +105,7 @@ const BINARY_EXTS: &[&str] = &[
     ".dylib", ".bin", ".dmp", ".zst", ".gz", ".7z", ".rar", ".tar", ".xz", ".pdf",
 ];
 const ALWAYS_STRIP_EXTS: &[&str] = &[".dmp", ".mdmp", ".etl", ".evtx"];
-const SCREENSHOT_EXTS: &[&str] = &[".png", ".jpg", ".jpeg", ".webp", ".bmp"];
+const SCREENSHOT_EXTS: &[&str] = &[".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif"];
 
 pub fn extension_of(name: &str) -> String {
     let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
@@ -175,17 +182,29 @@ macro_rules! static_re {
     };
 }
 
-static_re!(win_quoted_dq, r#"(?i)"(?:[A-Za-z]:|\\\\|//)[^"\r\n]*?(?:Users|Documents and Settings)[^"\r\n]*?""#);
-static_re!(win_quoted_sq, r"(?i)'(?:[A-Za-z]:|\\\\|//)[^'\r\n]*?(?:Users|Documents and Settings)[^'\r\n]*?'");
-static_re!(win_user_path, r#"(?i)(?:[A-Za-z]:|\\\\|//)[^\s"'<>|]*?(?:Users|Documents and Settings)(?:\\|/)[^\s"'<>|]+"#);
+static_re!(win_quoted_dq, r#"(?i)"(?:[A-Za-z]:|\\\\|//)[^"\r\n]*?(?:Users|Documents and Settings|home)[^"\r\n]*?""#);
+static_re!(win_quoted_sq, r"(?i)'(?:[A-Za-z]:|\\\\|//)[^'\r\n]*?(?:Users|Documents and Settings|home)[^'\r\n]*?'");
+static_re!(win_user_path, r#"(?i)(?:[A-Za-z]:|\\\\|//)[^\s"'<>|;,:]*?(?:Users|Documents and Settings|home)(?:\\|/)[^\s"'<>|;,:]+"#);
 static_re!(posix_quoted_dq, "\"/(?:home|Users)/[^\"\\r\\n]+?\"");
 static_re!(posix_quoted_sq, r"'/(?:home|Users)/[^'\r\n]+?'");
-static_re!(posix_user_path, r##"/(?:home|Users)/[^\s\"'<>|]+(?:/[^\s\"'<>|]*)?"##);
-static_re!(urlenc_user_path, r##"(?i)(?:[A-Za-z]%3A%5C|%5C%5C[^%\s]+%5C|%2F)(?:Users|Documents%20and%20Settings|home)(?:%5C|%2F)[^\s\"'<>|&;]+"##);
-static_re!(win_user_env, r#"(?i)(["']?(?:username|user_name|computername|pcname|pc_name|hostname|host_name|userdomain|serial_number|serialnumber|serial|ip_address|ipaddress|mac_address|macaddress)["']?\s*[:=]\s*)("([^"\r\n]+)"|'([^'\r\n]+)'|([^\s,;\r\n"']+))"#);
-static_re!(pem_key, r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:.{0,8192}?-----END [A-Z0-9 ]*PRIVATE KEY-----)?");
+static_re!(posix_user_path, r##"/(?:home|Users)/[^\s\"'<>|;,:]+(?:/[^\s\"'<>|]*)?"##);
+static_re!(urlenc_user_path, r##"(?i)(?:[A-Za-z]%3A%5C|%5C%5C[^%\s]+%5C|%2F)(?:Users|Documents%20and%20Settings|home)(?:%5C|%2F)[^\s\"'<>|&;,:]+"##);
+static_re!(urlenc_bare_path, r##"(?i)(?:%5C|%255C|%2F|%252F)(?:Users|home|Documents(?:%20|%2520)and(?:%20|%2520)Settings)(?:%5C|%255C|%2F|%252F|\\|/)[^\s\"'<>|&;,:]+"##);
+static_re!(urlenc_drive_path, r##"(?i)[A-Za-z](?:%3A|%253A|:)(?:%5C|%255C|%2F|%252F|\\|/)[^\s\"'<>|&;,:]*?(?:Users|home|Documents(?:%20|%2520)and(?:%20|%2520)Settings)(?:%5C|%255C|%2F|%252F|\\|/)[^\s\"'<>|&;,:]*"##);
+static_re!(urlenc_file_path, r##"(?i)file(?:%3A|%253A)(?:%2F|%252F){2}[^\s\"'<>|&;,:]+"##);
+static_re!(mixed_posix_path, r##"(?i)/(?:home|Users)(?:%2F|%252F|%5C|/)[^\s\"'<>|&;,:]+"##);
+static_re!(steam_userdata_path, r##"(?i)Steam(?:\\|/|%5C|%2F)userdata(?:\\|/|%5C|%2F)\d+(?:(?:\\|/|%5C|%2F)[^\s\"'<>|&;,:]+)?"##);
+static_re!(generic_drive_path, r##"(^|[^\w:/])([A-Za-z]:(?:\\|/)[^\s\"'<>|;,:]+)"##);
+static_re!(unc_backslash_path, r##"\\\\[A-Za-z0-9._-]+(?:\\[^\s\"'<>|\\]+){2,}"##);
+static_re!(unc_forward_path, r##"(^|[^\w:/])(//[A-Za-z][A-Za-z0-9._-]*/[A-Za-z0-9._-]+(?:/[^\s\"'<>|;,:]+)+)"##);
+static_re!(win_user_env, r#"(?i)(["']?(?:username|user_name|computername|pcname|pc_name|hostname|host_name|machine_name|device_name|computer_name|windows_sid|user_sid|sid|host|userdomain|serial_number|serialnumber|serial|ip_address|ipaddress|mac_address|macaddress)["']?\s*[:=]\s*)("([^"\r\n]+)"|'([^'\r\n]+)'|([^\s,;\r\n"']+))"#);
+static_re!(pem_begin, r"(?i)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----");
+static_re!(pem_end, r"(?i)-----END [A-Z0-9 ]*PRIVATE KEY-----");
 static_re!(webhook, r"(?i)https?://(?:(?:ptb|canary)\.)?discord(?:app)?\.com/api/(?:v\d+/)?webhooks/\d+/[A-Za-z0-9_-]{20,}");
 static_re!(discord_token, r"\b[A-Za-z0-9_-]{23,28}\.[A-Za-z0-9_-]{6,7}\.[A-Za-z0-9_-]{27,}\b");
+static_re!(discord_mfa_token, r"(?i)\bmfa\.[A-Za-z0-9_-]{20,}");
+static_re!(win_sid, r"\bS-1-5-21-\d+-\d+-\d+(?:-\d+)?\b");
+static_re!(email_enc, r"[A-Za-z0-9._%+\-]{1,64}(?:%40|%2540)(?:[A-Za-z0-9-]{1,63}\.){1,8}[A-Za-z]{2,24}\b");
 static_re!(jwt, r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b");
 static_re!(secret_kv, r#"(?i)(["']?(?:x-api-key|api[_-]?key|access[_-]?token|auth[_-]?token|secret[_-]?key|client[_-]?secret|password|passwd)["']?\s*[:=]\s*)("([^"\r\n]+)"|'([^'\r\n]+)'|([^\s,;\r\n"']+))"#);
 static_re!(bearer_key, r"(?i)\b(?:(?:Bearer|Basic|Bot|Token)(?:\s+|%20)[A-Za-z0-9._~+/=-]{6,}|sk[-_](?:live|test|proj|ant|[A-Za-z0-9_-]{2,})[A-Za-z0-9_-]{8,}|gh[opusr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|ASIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{30,}|ACTV-[A-F0-9]{4,8}-[A-F0-9]{4,8})\b");
@@ -216,6 +235,153 @@ fn scrub_ipv6(text: &str, counts: &mut BTreeMap<String, u64>) -> String {
     out
 }
 
+/// Replace unquoted path matches with `[folder]`, re-emitting any trailing
+/// `,;:` punctuation that was part of the match so sentence punctuation and
+/// separators after a path survive.
+fn replace_with_folder(text: &str, re: &regex::Regex, counts: &mut BTreeMap<String, u64>, key: &str) -> String {
+    let mut hits: u64 = 0;
+    let out = re
+        .replace_all(text, |caps: &regex::Captures| {
+            let raw = caps.get(0).map(|m| m.as_str()).unwrap_or("");
+            let core = raw.trim_end_matches([',', ';', ':']);
+            let trailing = &raw[core.len()..];
+            if core.is_empty() {
+                return raw.to_string();
+            }
+            hits += 1;
+            format!("[folder]{trailing}")
+        })
+        .into_owned();
+    add(counts, key, hits);
+    out
+}
+
+/// Forward-slash UNC (`//HOST/share/...`). The leading capture is a boundary
+/// char that is not a word char, `/`, or `:` (the colon in `http://` excludes
+/// URLs), and the host must contain a letter so metric numbers never match.
+/// The same boundary guard covers drive-letter paths (`C:\Games\...`).
+fn replace_prefixed_folder(
+    text: &str,
+    re: &regex::Regex,
+    counts: &mut BTreeMap<String, u64>,
+) -> String {
+    let mut hits: u64 = 0;
+    let out = re
+        .replace_all(text, |caps: &regex::Captures| {
+            let prefix = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+            let raw = caps.get(2).map(|m| m.as_str()).unwrap_or("");
+            let core = raw.trim_end_matches([',', ';', ':']);
+            let trailing = &raw[core.len()..];
+            if core.is_empty() {
+                return caps.get(0).map(|m| m.as_str().to_string()).unwrap_or_default();
+            }
+            hits += 1;
+            format!("{prefix}[folder]{trailing}")
+        })
+        .into_owned();
+    add(counts, "folder_paths", hits);
+    out
+}
+
+fn is_base64_line(line: &str) -> bool {
+    let t = line.trim();
+    !t.is_empty()
+        && t.len() >= 4
+        && t.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/' || b == b'=')
+}
+
+/// Redact PEM private-key blocks. Terminated blocks lose header, body, and
+/// footer; unterminated blocks lose the header plus following base64 lines
+/// even though the END marker is missing.
+fn scrub_pem_blocks(text: &str, counts: &mut BTreeMap<String, u64>) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut consumed = 0usize;
+    let mut hits: u64 = 0;
+    let mut search_from = 0usize;
+    while let Some(begin) = pem_begin().find(&text[search_from..]) {
+        let begin_start = search_from + begin.start();
+        let header_end = search_from + begin.end();
+        if begin_start > text.len() || header_end > text.len() {
+            break;
+        }
+        out.push_str(&text[consumed..begin_start]);
+        out.push_str("[redacted]");
+        hits += 1;
+        let block_end = match pem_end().find(&text[header_end..]) {
+            Some(end) if end.start() <= 8192 => header_end + end.end(),
+            _ => {
+                // Unterminated: consume the rest of the header line (when it
+                // is base64) plus following base64 body lines.
+                let mut idx = header_end;
+                let mut first_line = true;
+                while idx < text.len() {
+                    let rest = &text[idx..];
+                    let line_len = rest.find('\n').map(|p| p + 1).unwrap_or(rest.len());
+                    let line = &rest[..line_len];
+                    let check = if first_line { line.trim_end_matches(['\r', '\n']) } else { line };
+                    first_line = false;
+                    if check.trim().is_empty() || is_base64_line(check) {
+                        idx += line_len;
+                        if line_len == 0 {
+                            break;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                idx
+            }
+        };
+        consumed = block_end;
+        search_from = block_end;
+        if search_from >= text.len() {
+            break;
+        }
+    }
+    out.push_str(&text[consumed.min(text.len())..]);
+    add(counts, "tokens", hits);
+    out
+}
+
+/// Replace an extra name case-insensitively when it is not flanked by word
+/// characters. Unlike a `\bname\b` regex this also matches names that start
+/// or end with non-word characters (for example `a+b` or `a+b[.]`).
+fn scrub_extra_name(text: &str, name: &str, counts: &mut BTreeMap<String, u64>) -> String {
+    if name.chars().count() < 3 {
+        return text.to_string();
+    }
+    let lower_text = text.to_ascii_lowercase();
+    let lower_name = name.to_ascii_lowercase();
+    let mut out = String::with_capacity(text.len());
+    let mut start = 0usize;
+    let mut i = 0usize;
+    let mut hits: u64 = 0;
+    while i < lower_text.len() {
+        let Some(rel) = lower_text[i..].find(&lower_name) else { break };
+        let s = i + rel;
+        let e = s + lower_name.len();
+        let before_ok = s == 0
+            || !text[..s].chars().last().map(|c| c.is_alphanumeric() || c == '_').unwrap_or(false);
+        let after_ok = e == text.len()
+            || !text[e..].chars().next().map(|c| c.is_alphanumeric() || c == '_').unwrap_or(false);
+        if before_ok && after_ok {
+            out.push_str(&text[start..s]);
+            out.push_str("[user]");
+            start = e;
+            hits += 1;
+            i = e;
+        } else {
+            i = s + 1;
+        }
+    }
+    if hits == 0 {
+        return text.to_string();
+    }
+    out.push_str(&text[start..]);
+    add(counts, "user_fields", hits);
+    out
+}
+
 /// Scrub one text blob. Returns (scrubbed, non-zero counts by category).
 pub fn scrub_text(text: &str, extra_names: &[String]) -> (String, BTreeMap<String, u64>) {
     let mut counts: BTreeMap<String, u64> = BTreeMap::new();
@@ -234,11 +400,22 @@ pub fn scrub_text(text: &str, extra_names: &[String]) -> (String, BTreeMap<Strin
 
     counted!(win_quoted_dq(), "\"[folder]\"", "folder_paths");
     counted!(win_quoted_sq(), "'[folder]'", "folder_paths");
-    counted!(win_user_path(), "[folder]", "folder_paths");
     counted!(posix_quoted_dq(), "\"[folder]\"", "folder_paths");
     counted!(posix_quoted_sq(), "'[folder]'", "folder_paths");
-    counted!(posix_user_path(), "[folder]", "folder_paths");
-    counted!(urlenc_user_path(), "[folder]", "folder_paths");
+    // Encoded / mixed-separator paths first (bare, double-encoded, file://,
+    // drive-relative, and /home%2F forms), then plain paths, Steam userdata
+    // trees, and finally UNC shares.
+    out = replace_with_folder(&out, urlenc_file_path(), &mut counts, "folder_paths");
+    out = replace_with_folder(&out, urlenc_drive_path(), &mut counts, "folder_paths");
+    out = replace_with_folder(&out, urlenc_bare_path(), &mut counts, "folder_paths");
+    out = replace_with_folder(&out, mixed_posix_path(), &mut counts, "folder_paths");
+    out = replace_with_folder(&out, urlenc_user_path(), &mut counts, "folder_paths");
+    out = replace_with_folder(&out, win_user_path(), &mut counts, "folder_paths");
+    out = replace_with_folder(&out, posix_user_path(), &mut counts, "folder_paths");
+    out = replace_with_folder(&out, steam_userdata_path(), &mut counts, "folder_paths");
+    out = replace_prefixed_folder(&out, generic_drive_path(), &mut counts);
+    out = replace_with_folder(&out, unc_backslash_path(), &mut counts, "folder_paths");
+    out = replace_prefixed_folder(&out, unc_forward_path(), &mut counts);
 
     // username=/hostname= style env pairs (value only).
     // Already-scrubbed placeholders ([user]) are not raw PII and do not count.
@@ -268,16 +445,16 @@ pub fn scrub_text(text: &str, extra_names: &[String]) -> (String, BTreeMap<Strin
 
     for raw_name in extra_names {
         let name = raw_name.trim();
-        if name.len() >= 3 {
-            if let Ok(pat) = regex::Regex::new(&format!(r"(?i)\b{}\b", regex::escape(name))) {
-                counted!(pat, "[user]", "user_fields");
-            }
+        if name.chars().count() >= 3 {
+            out = scrub_extra_name(&out, name, &mut counts);
         }
     }
 
-    counted!(pem_key(), "[redacted]", "tokens");
+    out = scrub_pem_blocks(&out, &mut counts);
     counted!(webhook(), "[redacted]", "tokens");
+    counted!(discord_mfa_token(), "[redacted]", "tokens");
     counted!(discord_token(), "[redacted]", "tokens");
+    counted!(win_sid(), "[redacted]", "tokens");
     counted!(jwt(), "[redacted]", "tokens");
 
     {
@@ -305,6 +482,7 @@ pub fn scrub_text(text: &str, extra_names: &[String]) -> (String, BTreeMap<Strin
     }
 
     counted!(bearer_key(), "[redacted]", "tokens");
+    counted!(email_enc(), "[redacted]", "emails");
     counted!(email(), "[redacted]", "emails");
     counted!(mac(), "[redacted]", "network_ids");
 
@@ -317,7 +495,14 @@ pub fn scrub_text(text: &str, extra_names: &[String]) -> (String, BTreeMap<Strin
             out = r
                 .replace_all(&out, |caps: &regex::Captures| {
                     let raw = caps.get(0).unwrap().as_str();
-                    if raw == "127.0.0.1" || raw == "0.0.0.0" || raw.starts_with("255.255.255.") {
+                    let valid_ipv4 = raw.split('.').count() == 4
+                        && raw.split('.').all(|part| {
+                            !part.is_empty()
+                                && part.len() <= 3
+                                && part.bytes().all(|b| b.is_ascii_digit())
+                                && part.parse::<u32>().map(|v| v <= 255).unwrap_or(false)
+                        });
+                    if !valid_ipv4 || raw == "127.0.0.1" || raw == "0.0.0.0" || raw.starts_with("255.255.255.") {
                         raw.to_string()
                     } else {
                         hits += 1;
@@ -378,7 +563,10 @@ fn collect_private_names(val: &Value, out: &mut BTreeSet<String>) {
     match val {
         Value::Object(map) => {
             for (k, v) in map {
-                if matches!(norm_key(k).as_str(), "username" | "user" | "pcname" | "computername" | "hostname") {
+                if matches!(
+                    norm_key(k).as_str(),
+                    "username" | "user" | "pcname" | "computername" | "hostname" | "host" | "machinename" | "devicename"
+                ) {
                     if let Value::String(s) = v {
                         let name = s.trim();
                         if name.len() >= 3 {
@@ -574,18 +762,18 @@ fn scrub_zip_entries_inner(
                 for (k, v) in &ne.counts {
                     add(&mut merged, k, *v);
                 }
-                if !ne.counts.is_empty() {
-                    // Nested-file detail counted again under analysis is same
-                    // replacement set; merge without double counting merged total.
-                    let _ = &ne.counts;
-                }
                 for (rk, rv) in &ne.report {
                     report.insert(format!("{safe_name}/{rk}"), rv.clone());
                 }
             }
-            // Per-file report keys for direct nested entries (python parity).
+            // Per-file report keys only for leaf entries. An entry that
+            // already carries a descendant report must not also gain a
+            // parent-total key: counts_total would sum the same hits twice.
             for ne in &nested {
-                if !ne.counts.is_empty() && !report.contains_key(&format!("{safe_name}/{}", ne.name)) {
+                if !ne.counts.is_empty()
+                    && ne.report.is_empty()
+                    && !report.contains_key(&format!("{safe_name}/{}", ne.name))
+                {
                     report.insert(format!("{safe_name}/{}", ne.name), ne.counts.clone());
                 }
             }
@@ -656,15 +844,107 @@ pub fn scrub_zip_bytes(
 }
 
 pub fn counts_total(report: &BTreeMap<String, BTreeMap<String, u64>>) -> BTreeMap<String, u64> {
-    // Report for a nested zip contains both the parent entry total and its
-    // children; callers needing a strict total should sum leaf reports only.
-    // Here we sum every entry's counts (top-level scrub results are keyed by
-    // file), which matches scrub.py report totals for flat archives.
+    // Sum leaf entries only: a key that is a path prefix of another key is a
+    // parent total for that subtree and would double-count at depth 2.
     let mut totals = BTreeMap::new();
-    for counts in report.values() {
+    for (key, counts) in report {
+        let prefix = format!("{key}/");
+        if report.keys().any(|other| other != key && other.starts_with(&prefix)) {
+            continue;
+        }
         for (k, v) in counts {
             add(&mut totals, k, *v);
         }
     }
     totals
+}
+
+/// Scan a ZIP archive's original entries with `scan_pii` semantics (including
+/// one percent-decode pass) and return true per-file findings. Unlike the
+/// scrub report, this never depends on what scrubbing happened to replace.
+pub fn scan_zip_bytes(
+    raw: &[u8],
+    opts: &ScrubOptions,
+) -> Result<BTreeMap<String, BTreeMap<String, u64>>, ScrubError> {
+    fn scan_inner(
+        raw: &[u8],
+        opts: &ScrubOptions,
+        depth: usize,
+        budget: &mut usize,
+        prefix: &str,
+        out: &mut BTreeMap<String, BTreeMap<String, u64>>,
+    ) -> Result<(), ScrubError> {
+        if raw.len() > MAX_ZIP_BYTES {
+            return Err(ScrubError::Message(format!(
+                "Archive exceeds maximum compressed size ({MAX_ZIP_BYTES} bytes)."
+            )));
+        }
+        if depth > MAX_ZIP_DEPTH {
+            return Err(ScrubError::Message("Nested archive depth limit exceeded.".to_string()));
+        }
+        let mut archive = zip::ZipArchive::new(Cursor::new(raw))?;
+        if archive.len() > MAX_ZIP_ENTRIES {
+            return Err(ScrubError::Message(format!(
+                "Archive exceeds maximum entry count ({MAX_ZIP_ENTRIES})."
+            )));
+        }
+        for i in 0..archive.len() {
+            let mut entry = archive.by_index(i)?;
+            if entry.is_dir() {
+                continue;
+            }
+            if entry.size() as usize > MAX_ZIP_MEMBER_BYTES {
+                return Err(ScrubError::Message(format!(
+                    "Archive member {:?} exceeds size limit.",
+                    entry.name()
+                )));
+            }
+            let mut data: Vec<u8> = Vec::with_capacity(entry.size() as usize);
+            entry.read_to_end(&mut data)?;
+            if data.len() > MAX_ZIP_MEMBER_BYTES {
+                return Err(ScrubError::Message("Archive member exceeds size limit.".to_string()));
+            }
+            *budget += data.len();
+            if *budget > MAX_ZIP_TOTAL_UNCOMPRESSED {
+                return Err(ScrubError::Message(
+                    "Archive total uncompressed size limit exceeded.".to_string(),
+                ));
+            }
+            let safe_name = sanitize_zip_member_name(entry.name());
+            if is_stripped_entry(&safe_name, opts) {
+                continue;
+            }
+            let full_name = format!("{prefix}{safe_name}");
+            let ext = extension_of(&safe_name);
+            if ext == ".zip" {
+                scan_inner(&data, opts, depth + 1, budget, &format!("{full_name}/"), out)?;
+                continue;
+            }
+            let base = safe_name.rsplit('/').next().unwrap_or(&safe_name).to_lowercase();
+            let is_text = TEXT_EXTS.contains(&ext.as_str())
+                || data.starts_with(b"\xff\xfe")
+                || data.starts_with(b"\xfe\xff")
+                || (!BINARY_EXTS.contains(&ext.as_str()) && !data.iter().take(512).any(|&b| b == 0));
+            if !is_text {
+                continue;
+            }
+            let decoded = decode_text_bytes(&data);
+            let counts = if base == "pc-info.json" {
+                match serde_json::from_str::<Value>(&decoded) {
+                    Ok(parsed) => scan_payload_for_pii(&parsed, &[]),
+                    Err(_) => scan_pii(&decoded, &[]),
+                }
+            } else {
+                scan_pii(&decoded, &[])
+            };
+            if !counts.is_empty() {
+                out.insert(full_name, counts);
+            }
+        }
+        Ok(())
+    }
+    let mut budget = 0usize;
+    let mut out: BTreeMap<String, BTreeMap<String, u64>> = BTreeMap::new();
+    scan_inner(raw, opts, 0, &mut budget, "", &mut out)?;
+    Ok(out)
 }

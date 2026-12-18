@@ -8,7 +8,9 @@ pub mod scrub;
 pub mod settings;
 pub mod telemetry;
 
-pub use claims::{expand_assignment, expand_assignments, scan_file_malware, verify_sha256, RunSpec};
+pub use claims::{
+    expand_assignment, expand_assignments, normalize_draft_console, scan_file_malware, verify_sha256, RunSpec,
+};
 pub use client::{ActivityClient, Assignment, ClientError};
 pub use drafts::{build_draft, Draft, DraftQueue, DraftStatus};
 pub use scrub::{
