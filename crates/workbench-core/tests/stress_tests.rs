@@ -606,6 +606,71 @@ fn url_encoded_and_unc_paths() {
 }
 
 #[test]
+fn encoded_unc_prefix_and_sid_count_parity() {
+    // Encoded UNC with a share segment between host and Users (and its
+    // double-encoded, encoded-IP-host, and mixed-separator forms): the
+    // whole encoded prefix must be consumed, never left before [folder].
+    for input in [
+        r"%5C%5CDESKTOP-XYZ%5Cshare%5CUsers%5CJohnDoe%5Crun.log fps=59.9",
+        r"%255C%255CDESKTOP-XYZ%255Cshare%255CUsers%255CJohnDoe%255Crun.log fps=59.9",
+        r"%255C%255CDESKTOP-XYZ%255CUsers%255CJohnDoe%255Crun.log fps=59.9",
+        r"%5C%5C192%2E168%2E1%2E42%5CUsers%5CJohnDoe%5Crun.log fps=59.9",
+        r"%5C%5CDESKTOP-XYZ\Users\JohnDoe\run.log fps=59.9",
+        r"p=%5C%5CDESKTOP-XYZ%5Cshare%5CUsers%5CJohnDoe%5Crun.log fps=59.9",
+    ] {
+        let (out, counts) = scrub_text(input, &[]);
+        assert_eq!(counts.get("folder_paths").copied().unwrap_or(0), 1, "input={input} out={out} counts={counts:?}");
+        assert!(!out.to_lowercase().contains("desktop-xyz") && !out.to_lowercase().contains("johndoe"), "input={input} out={out}");
+        assert!(out.contains("[folder]") && out.contains("fps=59.9"), "input={input} out={out}");
+        assert!(!out.contains("%5C") && !out.contains("%255C"), "encoded prefix leaked: input={input} out={out}");
+    }
+    // The share-segment case scrubs to exactly "[folder] fps=59.9".
+    let (out, _) = scrub_text(r"%5C%5CDESKTOP-XYZ%5Cshare%5CUsers%5CJohnDoe%5Crun.log fps=59.9", &[]);
+    assert_eq!(out, "[folder] fps=59.9");
+    // Encoded UNC share path without a Users segment mirrors plain UNC.
+    let (out, _) = scrub_text(r"%5C%5Cserver%5Cshare%5Cgames%5Crun.log fps=60", &[]);
+    assert_eq!(out, "[folder] fps=60", "encoded UNC share must be scrubbed: {out}");
+    // A bare Windows SID counts under both buckets (Python parity: a single
+    // SID is tokens=1 + user_fields=1, total 2), in scrub and scan alike.
+    let sid_input = "owner S-1-5-21-1111111111-2222222222-3333333333-1001 fps=59.9";
+    let (out, counts) = scrub_text(sid_input, &[]);
+    assert!(out.contains("[redacted]") && !out.contains("S-1-5-21"), "out={out}");
+    assert_eq!(counts.get("tokens").copied().unwrap_or(0), 1, "counts={counts:?}");
+    assert_eq!(counts.get("user_fields").copied().unwrap_or(0), 1, "counts={counts:?}");
+    assert_eq!(workbench_core::scrub::total_counts(&counts), 2, "counts={counts:?}");
+    let scanned = scan_pii(sid_input, &[]);
+    assert_eq!(scanned.get("tokens").copied().unwrap_or(0), 1, "scanned={scanned:?}");
+    assert_eq!(scanned.get("user_fields").copied().unwrap_or(0), 1, "scanned={scanned:?}");
+    // SID + JWT: tokens=2 (one each), user_fields=1 (the SID only).
+    let (_, counts2) = scrub_text("owner S-1-5-21-111-222-333-1001 tok eyJaaaaaaaa.eyJaaaaaaaa.aaaaaaaaaaaa fps=60", &[]);
+    assert_eq!(counts2.get("tokens").copied().unwrap_or(0), 2, "counts={counts2:?}");
+    assert_eq!(counts2.get("user_fields").copied().unwrap_or(0), 1, "counts={counts2:?}");
+    // Idempotent: the scrubbed SID output does not recount on a second pass.
+    let (out2, counts3) = scrub_text(&out, &[]);
+    assert_eq!(out2, out);
+    assert!(counts3.is_empty(), "second pass must count zero: {counts3:?}");
+    // .gif is a screenshot extension through the draft builder too: stripped
+    // by default, kept only when screenshots are opted in.
+    let tmp = tempfile::tempdir().unwrap();
+    let run = tmp.path().join("run");
+    std::fs::create_dir_all(&run).unwrap();
+    std::fs::write(run.join("run.log"), "fps=60").unwrap();
+    std::fs::write(run.join("shot.gif"), b"GIF89a-fake").unwrap();
+    let queue = DraftQueue::new(tmp.path().join("queue"));
+    let draft = build_in(&queue, &run, "AV-GIF1", "S", false, None);
+    assert!(!draft.files.iter().any(|f| f.name == "shot.gif"), "gif must be stripped by default: {:?}", draft.files.iter().map(|f| &f.name).collect::<Vec<_>>());
+    let draft_gc = build_draft(
+        &queue,
+        &run,
+        "AV-GIF2",
+        "S",
+        &BuildOptions { include_screenshots: true, ..Default::default() },
+    )
+    .unwrap();
+    assert!(draft_gc.files.iter().any(|f| f.name == "shot.gif"), "gif kept when opted in: {:?}", draft_gc.files.iter().map(|f| &f.name).collect::<Vec<_>>());
+}
+
+#[test]
 fn scan_pii_percent_decodes_once_for_encoded_email() {
     // Fixed: scrub_text itself redacts URL-encoded emails (%40).
     let (out, counts) = scrub_text("contact ari%40example.com fps=60", &[]);

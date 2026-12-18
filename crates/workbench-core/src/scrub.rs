@@ -189,6 +189,16 @@ static_re!(posix_quoted_dq, "\"/(?:home|Users)/[^\"\\r\\n]+?\"");
 static_re!(posix_quoted_sq, r"'/(?:home|Users)/[^'\r\n]+?'");
 static_re!(posix_user_path, r##"/(?:home|Users)/[^\s\"'<>|;,:]+(?:/[^\s\"'<>|]*)?"##);
 static_re!(urlenc_user_path, r##"(?i)(?:[A-Za-z]%3A%5C|%5C%5C[^%\s]+%5C|%2F)(?:Users|Documents%20and%20Settings|home)(?:%5C|%2F)[^\s\"'<>|&;,:]+"##);
+// Encoded UNC paths: doubled encoded separator prefix (%5C%5C, %255C%255C,
+// %2F%2F, %252F%252F), then host/share segments (lazy, so a share segment or
+// an encoded IP host like 192%2E168%2E1%2E42 stays inside the match) before
+// the Users/home segment. Mixed literal/encoded separators are accepted
+// between segments. Without this, the bare-%5CUsers patterns below scrubbed
+// only the tail and left `%5C%5CDESKTOP-XYZ%5Cshare[folder]` behind.
+static_re!(urlenc_unc_path, r##"(?i)(?:%255C%255C|%5C%5C|%252F%252F|%2F%2F)[^\s\"'<>|&;,:]+?(?:%255C|%252F|%5C|%2F|\\|/)(?:Users|Documents(?:%20|%2520)and(?:%20|%2520)Settings|home)(?:%255C|%252F|%5C|%2F|\\|/)[^\s\"'<>|&;,:]+"##);
+// Encoded UNC share paths without a Users segment (host + at least two more
+// segments), mirroring unc_backslash_path for the plain form.
+static_re!(urlenc_unc_share_path, r##"(?i)(?:%255C%255C|%5C%5C|%252F%252F|%2F%2F)[^\s\"'<>|&;,:]+?(?:%255C|%252F|%5C|%2F|\\|/)[^\s\"'<>|&;,:]+?(?:%255C|%252F|%5C|%2F|\\|/)[^\s\"'<>|&;,:]+"##);
 static_re!(urlenc_bare_path, r##"(?i)(?:%5C|%255C|%2F|%252F)(?:Users|home|Documents(?:%20|%2520)and(?:%20|%2520)Settings)(?:%5C|%255C|%2F|%252F|\\|/)[^\s\"'<>|&;,:]+"##);
 static_re!(urlenc_drive_path, r##"(?i)[A-Za-z](?:%3A|%253A|:)(?:%5C|%255C|%2F|%252F|\\|/)[^\s\"'<>|&;,:]*?(?:Users|home|Documents(?:%20|%2520)and(?:%20|%2520)Settings)(?:%5C|%255C|%2F|%252F|\\|/)[^\s\"'<>|&;,:]*"##);
 static_re!(urlenc_file_path, r##"(?i)file(?:%3A|%253A)(?:%2F|%252F){2}[^\s\"'<>|&;,:]+"##);
@@ -402,10 +412,12 @@ pub fn scrub_text(text: &str, extra_names: &[String]) -> (String, BTreeMap<Strin
     counted!(win_quoted_sq(), "'[folder]'", "folder_paths");
     counted!(posix_quoted_dq(), "\"[folder]\"", "folder_paths");
     counted!(posix_quoted_sq(), "'[folder]'", "folder_paths");
-    // Encoded / mixed-separator paths first (full drive/UNC/URL paths before
-    // bare %5CUsers fragments, then file://, drive-relative, and /home%2F forms),
-    // then plain paths, Steam userdata trees, and finally UNC shares.
+    // Encoded / mixed-separator paths first (full file:// and encoded-UNC
+    // paths before drive/bare %5CUsers fragments, then /home%2F forms), then
+    // plain paths, Steam userdata trees, and finally UNC shares.
     out = replace_with_folder(&out, urlenc_file_path(), &mut counts, "folder_paths");
+    out = replace_with_folder(&out, urlenc_unc_path(), &mut counts, "folder_paths");
+    out = replace_with_folder(&out, urlenc_unc_share_path(), &mut counts, "folder_paths");
     out = replace_with_folder(&out, urlenc_user_path(), &mut counts, "folder_paths");
     out = replace_with_folder(&out, urlenc_drive_path(), &mut counts, "folder_paths");
     out = replace_with_folder(&out, urlenc_bare_path(), &mut counts, "folder_paths");
@@ -454,7 +466,18 @@ pub fn scrub_text(text: &str, extra_names: &[String]) -> (String, BTreeMap<Strin
     counted!(webhook(), "[redacted]", "tokens");
     counted!(discord_mfa_token(), "[redacted]", "tokens");
     counted!(discord_token(), "[redacted]", "tokens");
-    counted!(win_sid(), "[redacted]", "tokens");
+    // Windows SIDs are user/machine identifiers; count under both buckets so
+    // quarantine reporting surfaces them on either surface (Python parity:
+    // a bare SID counts 1 tokens + 1 user_fields).
+    {
+        let r = win_sid();
+        let n = r.find_iter(&out).count() as u64;
+        if n > 0 {
+            out = r.replace_all(&out, "[redacted]").into_owned();
+            add(&mut counts, "tokens", n);
+            add(&mut counts, "user_fields", n);
+        }
+    }
     counted!(jwt(), "[redacted]", "tokens");
 
     {
