@@ -35,7 +35,8 @@ param(
     [switch]$NoLegacyFamilyDefaults,
     [string]$DirectorDll = '',
     [string]$TimelineDir = '',
-    [switch]$NoDirector
+    [switch]$NoDirector,
+    [switch]$NoScrub
 )
 
 $ErrorActionPreference = 'Continue'
@@ -469,6 +470,68 @@ function Release-AllHeldInput {
     }
     $script:HeldMouseButtons.Clear()
     return ,@($released.ToArray())
+}
+
+function Get-WorkbenchCli {
+    $candidates = New-Object System.Collections.Generic.List[string]
+    if ($env:ACTIVITY_WORKBENCH_CLI) { $candidates.Add($env:ACTIVITY_WORKBENCH_CLI) }
+    try {
+        $repoRoot = Split-Path -Parent (Split-Path -Parent $KitRoot)
+        if ($repoRoot) {
+            $candidates.Add((Join-Path $repoRoot 'target\release\activity-workbench-cli.exe'))
+            $candidates.Add((Join-Path $repoRoot 'target\debug\activity-workbench-cli.exe'))
+        }
+    } catch { }
+    $candidates.Add((Join-Path $KitRoot 'activity-workbench-cli.exe'))
+    $candidates.Add((Join-Path $KitRoot 'activity-workbench-cli'))
+    foreach ($cand in $candidates) {
+        if ($cand -and (Test-Path -LiteralPath $cand)) { return $cand }
+    }
+    foreach ($name in @('activity-workbench-cli.exe', 'activity-workbench-cli')) {
+        $cmd = Get-Command $name -ErrorAction SilentlyContinue
+        if ($cmd) {
+            if ($cmd.Source) { return $cmd.Source }
+            if ($cmd.Path) { return $cmd.Path }
+        }
+    }
+    return $null
+}
+
+function Invoke-WorkbenchScrub([string]$PathToScrub) {
+    if ($NoScrub) {
+        Write-Host "  Workbench scrub skipped (-NoScrub): $PathToScrub"
+        return
+    }
+    if (-not $PathToScrub -or -not (Test-Path -LiteralPath $PathToScrub)) { return }
+    $cli = Get-WorkbenchCli
+    if (-not $cli) {
+        Write-Warning "activity-workbench-cli not found (target/release, target/debug, PATH, or kit folder); leaving packed artifact UNSCRUBBED: $PathToScrub. Build it with: cargo build --release --workspace"
+        return
+    }
+    try {
+        if ((Get-Item -LiteralPath $PathToScrub).PSIsContainer) {
+            $scrubbedPath = "$PathToScrub-scrubbed.zip"
+            & $cli scrub $PathToScrub -o $scrubbedPath
+            if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $scrubbedPath)) {
+                Write-Host "  Workbench scrub complete: $scrubbedPath" -ForegroundColor Green
+            } else {
+                Write-Warning "Workbench scrub failed (exit $LASTEXITCODE); keeping original failed_runs folder for audit only."
+            }
+        } else {
+            $zipDir = [IO.Path]::GetDirectoryName($PathToScrub)
+            $zipStem = [IO.Path]::GetFileNameWithoutExtension($PathToScrub)
+            $scrubbedPath = Join-Path $zipDir "$zipStem-scrubbed.zip"
+            & $cli scrub $PathToScrub -o $scrubbedPath
+            if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $scrubbedPath)) {
+                Move-Item -LiteralPath $scrubbedPath -Destination $PathToScrub -Force
+                Write-Host "  Workbench scrub complete: $PathToScrub" -ForegroundColor Green
+            } else {
+                Write-Warning "Workbench scrub failed (exit $LASTEXITCODE); keeping original archive unscrubbed."
+            }
+        }
+    } catch {
+        Write-Warning "Workbench scrub error: $($_.Exception.Message); keeping original artifact."
+    }
 }
 
 function Disconnect-Director {
@@ -2064,6 +2127,8 @@ finally {
         [IO.Compression.ZipFile]::CreateFromDirectory($stageZipDir, $tmpZip, [IO.Compression.CompressionLevel]::Optimal, $false)
         Move-Item -LiteralPath $tmpZip -Destination $finalOutZip -Force
         Remove-Item -LiteralPath $stageZipDir -Recurse -Force -ErrorAction SilentlyContinue
+        # Scrub on-device before mirroring (scrubbing ON by default; -NoScrub opts out).
+        Invoke-WorkbenchScrub $finalOutZip
 
         Copy-AtomicFile $finalOutZip $finalStudioZip
         Copy-AtomicFile $finalOutZip $finalTempZip
@@ -2111,6 +2176,8 @@ finally {
             noLunaDelivery = $true
         }
         Write-AtomicJson $cancelObj (Join-Path $failedRunDir 'CANCELLED.json') 5
+        # Scrub the crash bundle into a sibling scrubbed ZIP (original audit folder kept local).
+        Invoke-WorkbenchScrub $failedRunDir
 
         # Defense in depth: no .zip.tmp / .ready for this cancelled run in out\ (prior clean build zips are untouched)
         try {

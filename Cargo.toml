@@ -1,0 +1,10 @@
+[workspace]
+resolver = "2"
+members = [
+  "crates/workbench-core",
+  "crates/workbench-cli",
+  "crates/workbench-ui",
+]
+exclude = [
+  "assets/fairbench-kit/director",
+]

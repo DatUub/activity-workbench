@@ -1,0 +1,129 @@
+//! Persistent opt-in settings.
+//!
+//! All four opt-in switches default `false`. Location:
+//! `%APPDATA%\activity-workbench\settings.json` on Windows,
+//! `~/.config/activity-workbench/settings.json` on Linux(xdg config).
+
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+pub const DEFAULT_API_BASE_URL: &str = "http://127.0.0.1:8765";
+
+fn default_api_base_url() -> String {
+    DEFAULT_API_BASE_URL.to_string()
+}
+fn default_device_label() -> String {
+    "activity-workbench".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Settings {
+    #[serde(default)]
+    pub connect_activity: bool,
+    #[serde(default)]
+    pub send_screenshots: bool,
+    #[serde(default)]
+    pub auto_send_runs: bool,
+    #[serde(default)]
+    pub check_github_updates: bool,
+    #[serde(default = "default_api_base_url")]
+    pub api_base_url: String,
+    #[serde(default)]
+    pub token: Option<String>,
+    #[serde(default)]
+    pub discord_id: Option<String>,
+    #[serde(default)]
+    pub transparency_accepted: bool,
+    #[serde(default = "default_device_label")]
+    pub device_label: String,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            connect_activity: false,
+            send_screenshots: false,
+            auto_send_runs: false,
+            check_github_updates: false,
+            api_base_url: default_api_base_url(),
+            token: None,
+            discord_id: None,
+            transparency_accepted: false,
+            device_label: default_device_label(),
+        }
+    }
+}
+
+impl Settings {
+    /// Default settings path. Honours `ACTIVITY_WORKBENCH_SETTINGS` override
+    /// (used by tests and the CLI sandbox), otherwise the platform config dir.
+    pub fn default_path() -> PathBuf {
+        if let Ok(p) = std::env::var("ACTIVITY_WORKBENCH_SETTINGS") {
+            if !p.trim().is_empty() {
+                return PathBuf::from(p);
+            }
+        }
+        if let Some(home) = std::env::var_os("ACTIVITY_WORKBENCH_HOME") {
+            return PathBuf::from(home).join("settings.json");
+        }
+        let base = dirs::config_dir().unwrap_or_else(|| {
+            dirs::home_dir()
+                .unwrap_or_else(|| PathBuf::from("."))
+                .join(".config")
+        });
+        base.join("activity-workbench").join("settings.json")
+    }
+
+    /// Explicit path override helper for tests.
+    pub fn path_with_override(override_path: Option<PathBuf>) -> PathBuf {
+        override_path.unwrap_or_else(Self::default_path)
+    }
+
+    pub fn app_data_dir() -> PathBuf {
+        if let Ok(p) = std::env::var("ACTIVITY_WORKBENCH_HOME") {
+            if !p.trim().is_empty() {
+                return PathBuf::from(p);
+            }
+        }
+        if let Some(settings_path) = std::env::var_os("ACTIVITY_WORKBENCH_SETTINGS") {
+            if let Some(parent) = PathBuf::from(settings_path).parent().map(|p| p.to_path_buf()) {
+                return parent;
+            }
+        }
+        let base = dirs::config_dir().unwrap_or_else(|| {
+            dirs::home_dir()
+                .unwrap_or_else(|| PathBuf::from("."))
+                .join(".config")
+        });
+        base.join("activity-workbench")
+    }
+
+    pub fn load() -> Self {
+        Self::load_from(&Self::default_path())
+    }
+
+    pub fn load_from(path: &std::path::Path) -> Self {
+        match std::fs::read_to_string(path) {
+            Ok(text) => serde_json::from_str(&text).unwrap_or_default(),
+            Err(_) => Self::default(),
+        }
+    }
+
+    pub fn save(&self) -> std::io::Result<()> {
+        self.save_to(&Self::default_path())
+    }
+
+    pub fn save_to(&self, path: &std::path::Path) -> std::io::Result<()> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        let text = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
+        std::fs::write(path, text)
+    }
+
+    pub fn base_url_trimmed(&self) -> String {
+        self.api_base_url.trim().trim_end_matches('/').to_string()
+    }
+}

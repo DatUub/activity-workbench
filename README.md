@@ -1,5 +1,62 @@
 # LUNA Benchmark Studio
 
+## Pure-Rust actiVIty Workbench (this fork)
+
+This repository also carries a pure-Rust fork of the Workbench side of LUNA
+Benchmark Studio, built on the root Cargo workspace. The original Python
+LUNA app below is unchanged; the Rust crates implement the same telemetry
+and privacy contract documented in `docs/TELEMETRY-SCHEMA.md` (the Rust port
+of the open `scrub.py` rules) and talk to the same `activity-bot` HTTP API.
+
+Crates and binaries:
+
+| Crate | Binary | Role |
+| --- | --- | --- |
+| `crates/workbench-core` | (library) | PII scrubber (UTF-8/UTF-16, ZIPs incl. nested depth 2), opt-in `ureq` client, claims/SHA-256/Defender helpers, draft queue, telemetry types |
+| `crates/workbench-cli` | `activity-workbench-cli` | `scrub`, `scan`, `draft build/list/send/batch-send`, `status` |
+| `crates/workbench-ui` | `activity-workbench` | Dark-mode `eframe`/`egui` GUI: Workspace, Assignments, Scrubbed Drafts, Settings (incl. the mandatory Transparency Screen) |
+
+`assets/fairbench-kit/director` is excluded from the workspace: it is a
+standalone injected-DLL build (`rustc --crate-type cdylib` via `build.ps1`),
+not a workspace member.
+
+Build and run (Rust 1.99.x):
+
+```sh
+cargo test --workspace
+cargo build --release --workspace
+cargo run --release -p workbench-ui        # GUI
+cargo run --release -p workbench-cli -- status
+cargo run --release -p workbench-cli -- scrub run.zip -o run-scrubbed.zip
+cargo run --release -p workbench-cli -- draft build --input <run-dir-or-zip> --code AV-... --console S [--crashed]
+```
+
+Privacy defaults are opt-in, never opt-out. All four switches in
+`%APPDATA%\activity-workbench\settings.json` (Windows) /
+`~/.config/activity-workbench/settings.json` (Linux) default OFF:
+`connect_activity` (master switch; OFF means no socket is ever opened),
+`send_screenshots`, `auto_send_runs`, `check_github_updates`. Pairing
+additionally requires explicitly accepting the Transparency Screen.
+Scrubbing replaces only private substrings (`[folder]`, `[user]`,
+`[redacted]`) while preserving FPS/frametime metrics and crash diagnostics
+(`VK_ERROR_*`, `0x887A0005`, module names); `.dmp`/`.mdmp`/`.etl`/`.evtx`
+are always stripped and screenshots are stripped unless enabled. A
+pre-send `scan_payload_for_pii` gate quarantines anything that still
+contains raw PII patterns.
+
+`assets/fairbench-kit/run_fairbench.ps1` now scrubs after packing (clean-run
+ZIPs before mirroring, and `failed_runs` crash bundles into a sibling
+scrubbed ZIP) by locating `activity-workbench-cli` in `target/release`,
+`target/debug`, PATH, or the kit folder. Scrubbing is ON by default; pass
+`-NoScrub` to opt out. If the CLI binary is not built yet, the runner warns
+and keeps the original artifact.
+
+Relationship to upstream LUNA Benchmark Studio: upstream is the Python/Tk
+app documented below (same repo history, same bundled FairBench kit and
+assets). The Rust Workbench is a fork of its linking/draft workflow, not a
+replacement for the Python bench runner; the kit scripts and results
+formats are shared.
+
 LUNA Benchmark Studio is a desktop app for Windows and Linux for compiling builds, running bench kits, and comparing results. It includes the supplied actiVIty FAIRkit (Windows) and supports custom kits that use UniversalFAIRkit's collector on both Windows and Linux.
 
 ## Launch

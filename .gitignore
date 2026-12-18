@@ -6,3 +6,13 @@ __pycache__/
 /dist-*/
 /screens/
 /.venv/
+# Rust workspace (activity-workbench fork)
+/target
+**/*.rs.bk
+# Local draft / scrub test artifacts
+/drafts/
+*-scrubbed.zip
+*-scrubbed.txt
+*.zip.tmp
+*.dmp
+*.mdmp

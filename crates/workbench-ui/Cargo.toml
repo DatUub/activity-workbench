@@ -1,0 +1,17 @@
+[package]
+name = "workbench-ui"
+version = "0.1.0"
+edition = "2021"
+description = "activity-workbench GUI (pure-Rust eframe/egui front end over workbench-core)."
+license = "MIT"
+
+[[bin]]
+name = "activity-workbench"
+path = "src/main.rs"
+
+[dependencies]
+workbench-core = { path = "../workbench-core" }
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow"] }
+egui = "0.31"
+serde_json = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
