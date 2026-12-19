@@ -780,6 +780,17 @@ function Connect-Director([int]$targetPid) {
     }
 }
 
+function Test-FairBenchElevated {
+    # amd-smi internally spawns diskpart (auto-elevate): from an un-elevated token
+    # each call hangs on a UAC consent prompt and leaks a consent.exe + cmd pair.
+    # Gate every amd-smi spawn behind this check. Elevated production runs (admin
+    # runner) keep the real API values at the same call frequency as before.
+    try {
+        $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
+        return $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    } catch { return $false }
+}
+
 function Write-ResultsScreenArtifacts {
     $runDir = $script:ResultsRunDir
     $manifest = $script:ResultsManifest
@@ -850,7 +861,12 @@ function Write-ResultsScreenArtifacts {
             if ("$nvTotal" -match '^\s*(\d+)') { $gpuMemMb = [int]$Matches[1] }
         } catch { }
     }
-    if (-not $gpuMemMb -and (Get-Command amd-smi -ErrorAction SilentlyContinue)) {
+    $amdSmiPresent = [bool](Get-Command amd-smi -ErrorAction SilentlyContinue)
+    if ($amdSmiPresent -and -not (Test-FairBenchElevated)) {
+        $script:AmdSmiSkippedNotElevated = $true
+        Write-Host "  amd-smi skipped (not elevated): VRAM total falls back to registry/CIM"
+    }
+    if (-not $gpuMemMb -and $amdSmiPresent -and (Test-FairBenchElevated)) {
         $amdOut = [IO.Path]::GetTempFileName(); $amdErr = [IO.Path]::GetTempFileName(); $amdProc = $null
         try {
             $amdProc = Start-Process -FilePath (Get-Command amd-smi).Path -ArgumentList @('metric', '--gpu', '0', '--mem-usage', '--json') -NoNewWindow -PassThru -RedirectStandardOutput $amdOut -RedirectStandardError $amdErr -ErrorAction Stop

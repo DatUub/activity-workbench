@@ -12,7 +12,7 @@ official schedule. The legacy 4-pass schedule stays selectable for comparison ru
   save restore, env/cache hygiene). See Run protocols below.
 - `audit_gates.ps1` - Automated 4-Gate (`G1`-`G4`) + `Item 5` parser generating `gate_receipt.json`.
 - `collect_telemetry.ps1` - 1 Hz hardware/process telemetry sampler (`hw_telemetry_pass<N>.csv`) and
-  PresentMon ETW metrics parser (`metrics_pass<N>.json`).
+  PresentMon ETW metrics parser (`metrics_pass<N>.json`). On AMD systems `amd-smi` runs at most once per Sample session and only from an elevated token: amd-smi spawns diskpart internally, which hangs on a UAC consent prompt (leaking consent.exe/cmd pairs) from un-elevated parents. Un-elevated sampling skips amd-smi, records `amdSmiSkippedNotElevated` in the telemetry CSV and metrics JSON, and uses Windows GPU counters instead. Elevated runs reuse the one cached amd-smi sample for the whole session instead of a fresh 1 Hz spawn.
 - `config\series_s.json`, `config\series_x.json` - Console parity `settings.ini` (90 keys), readback
   expectations, 46 fair env switches, and shortcut/downscale/shader-replacement rules.
 - `scripts\memguard.ps1` - Memory watchdog. Started by `run_fairbench.ps1`, it samples memory every

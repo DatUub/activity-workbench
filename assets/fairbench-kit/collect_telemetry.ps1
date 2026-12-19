@@ -5,7 +5,7 @@
 .DESCRIPTION
   Mode Sample:
     Polls every 1s using Win32 GlobalMemoryStatusEx, .NET Process working set / private bytes,
-    PerformanceCounter CPU load/frequency, and nvidia-smi / amd-smi / Windows GPU counters.
+    PerformanceCounter CPU load/frequency, and nvidia-smi / amd-smi / Windows GPU counters. amd-smi is elevation-gated and called at most once per Sample session (see Get-GpuSample).
     Writes unbuffered (AutoFlush) rows to hw_telemetry_pass<N>.csv until StopFile appears or
     the target process exits.
 
@@ -36,6 +36,21 @@ param(
 
 $ErrorActionPreference = 'Continue'
 $Inv = [Globalization.CultureInfo]::InvariantCulture
+
+function Test-Elevated {
+    try {
+        $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
+        return $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    } catch { return $false }
+}
+
+# amd-smi internally spawns diskpart (auto-elevate). From an un-elevated token
+# every amd-smi call hangs on a UAC consent prompt and leaks a consent.exe + cmd
+# pair, so amd-smi runs only when elevated, at most once per invocation.
+$script:IsElevated = Test-Elevated
+$script:AmdSmiAttempted = $false
+$script:AmdSmiSample = $null
+$script:AmdSmiSkippedNotElevated = $false
 
 if (-not ('FairBenchMem' -as [type])) {
     Add-Type @'
@@ -146,32 +161,47 @@ function Get-GpuSample {
 
     $amdCmd = Get-Command amd-smi -ErrorAction SilentlyContinue
     if ($amdCmd) {
-        try {
-            $amdRaw = Invoke-CaptureWithTimeout $amdCmd.Path @('metric', '--gpu', '0', '--usage', '--mem-usage', '--clock', '--power', '--temperature', '--json') 2000
-            if ($amdRaw) {
-                $j = $amdRaw | ConvertFrom-Json
-                if ($j) {
-                    $u = Find-Num $j @('gfxactivity', 'gpuutil', 'gpuutilization', 'gpuusage', 'gfxutilization')
-                    $usedRaw = Find-Num $j @('vramused', 'usedvram', 'memoryused', 'memused')
-                    $totRaw = Find-Num $j @('vramtotal', 'totalvram', 'memorytotal', 'memtotal')
-                    $coreRaw = Find-Num $j @('gfxclock', 'gfxclk', 'coreclock', 'gpuclock')
-                    $memRaw = Find-Num $j @('memclock', 'memclk', 'memoryclock')
-                    $powerRaw = Find-Num $j @('averagesocketpower', 'socketpower', 'averagepower', 'power', 'ppower', 'gfxpower')
-                    $tempRaw = Find-Num $j @('temperature', 'temp', 'edge', 'gputemp')
-                    $hotRaw = Find-Num $j @('hotspot', 'junction', 'hotspottemperature', 'junctiontemperature')
-                    $parsed = $false
-                    if ($null -ne $usedRaw) { $vramUsed = [int]$usedRaw; if ($vramUsed -gt 1048576) { $vramUsed = [int]($vramUsed / 1MB) }; $parsed = $true }
-                    if ($null -ne $totRaw) { $vramTotal = [int]$totRaw; if ($vramTotal -gt 1048576) { $vramTotal = [int]($vramTotal / 1MB) }; $parsed = $true }
-                    if ($null -ne $u) { $gpuLoad = [int]$u; $parsed = $true }
-                    if ($null -ne $coreRaw) { $coreClk = [int]$coreRaw; $parsed = $true }
-                    if ($null -ne $memRaw) { $memClk = [int]$memRaw; $parsed = $true }
-                    if ($null -ne $powerRaw) { $powerW = [math]::Round([double]$powerRaw, 2); $parsed = $true }
-                    if ($null -ne $tempRaw) { $tempC = [math]::Round([double]$tempRaw, 1); $parsed = $true }
-                    if ($null -ne $hotRaw) { $hotspotC = [math]::Round([double]$hotRaw, 1); $parsed = $true }
-                    if ($parsed) { return @($vramUsed, $vramTotal, $coreClk, $memClk, $gpuLoad, $powerW, $tempC, $hotspotC) }
+        # Elevation gate + once-per-invocation cache: un-elevated tokens never
+        # spawn amd-smi (skipped flag recorded in CSV/JSON output); elevated
+        # tokens reuse the first parsed sample for the whole Sample session
+        # instead of a fresh amd-smi spawn every 1 Hz tick. A failed attempt
+        # is not retried this session; Windows counters below still run.
+        if (-not $script:IsElevated) {
+            $script:AmdSmiSkippedNotElevated = $true
+        } elseif ($script:AmdSmiSample) {
+            return $script:AmdSmiSample
+        } elseif (-not $script:AmdSmiAttempted) {
+            $script:AmdSmiAttempted = $true
+            try {
+                $amdRaw = Invoke-CaptureWithTimeout $amdCmd.Path @('metric', '--gpu', '0', '--usage', '--mem-usage', '--clock', '--power', '--temperature', '--json') 2000
+                if ($amdRaw) {
+                    $j = $amdRaw | ConvertFrom-Json
+                    if ($j) {
+                        $u = Find-Num $j @('gfxactivity', 'gpuutil', 'gpuutilization', 'gpuusage', 'gfxutilization')
+                        $usedRaw = Find-Num $j @('vramused', 'usedvram', 'memoryused', 'memused')
+                        $totRaw = Find-Num $j @('vramtotal', 'totalvram', 'memorytotal', 'memtotal')
+                        $coreRaw = Find-Num $j @('gfxclock', 'gfxclk', 'coreclock', 'gpuclock')
+                        $memRaw = Find-Num $j @('memclock', 'memclk', 'memoryclock')
+                        $powerRaw = Find-Num $j @('averagesocketpower', 'socketpower', 'averagepower', 'power', 'ppower', 'gfxpower')
+                        $tempRaw = Find-Num $j @('temperature', 'temp', 'edge', 'gputemp')
+                        $hotRaw = Find-Num $j @('hotspot', 'junction', 'hotspottemperature', 'junctiontemperature')
+                        $parsed = $false
+                        if ($null -ne $usedRaw) { $vramUsed = [int]$usedRaw; if ($vramUsed -gt 1048576) { $vramUsed = [int]($vramUsed / 1MB) }; $parsed = $true }
+                        if ($null -ne $totRaw) { $vramTotal = [int]$totRaw; if ($vramTotal -gt 1048576) { $vramTotal = [int]($vramTotal / 1MB) }; $parsed = $true }
+                        if ($null -ne $u) { $gpuLoad = [int]$u; $parsed = $true }
+                        if ($null -ne $coreRaw) { $coreClk = [int]$coreRaw; $parsed = $true }
+                        if ($null -ne $memRaw) { $memClk = [int]$memRaw; $parsed = $true }
+                        if ($null -ne $powerRaw) { $powerW = [math]::Round([double]$powerRaw, 2); $parsed = $true }
+                        if ($null -ne $tempRaw) { $tempC = [math]::Round([double]$tempRaw, 1); $parsed = $true }
+                        if ($null -ne $hotRaw) { $hotspotC = [math]::Round([double]$hotRaw, 1); $parsed = $true }
+                        if ($parsed) {
+                            $script:AmdSmiSample = @($vramUsed, $vramTotal, $coreClk, $memClk, $gpuLoad, $powerW, $tempC, $hotspotC)
+                            return $script:AmdSmiSample
+                        }
+                    }
                 }
-            }
-        } catch { }
+            } catch { }
+        }
     }
     try {
         $c = Get-Counter '\GPU Adapter Memory(*)\Dedicated Usage', '\GPU Engine(*engtype_3D)\Utilization Percentage' -ErrorAction Stop
@@ -211,7 +241,7 @@ if ($Mode -eq 'Sample') {
 
     $sw = New-Object System.IO.StreamWriter($OutCsv, $false, [Text.Encoding]::UTF8)
     $sw.AutoFlush = $true
-    $sw.WriteLine('timestamp_utc,elapsed_s,pid,dedicated_vram_mb,vram_total_mb,process_ws_mb,process_private_mb,system_commit_mb,free_ram_mb,gpu_core_clock_mhz,gpu_mem_clock_mhz,gpu_load_pct,board_power_w,gpu_temp_c,hotspot_temp_c,cpu_load_pct,cpu_clock_mhz')
+    $sw.WriteLine('timestamp_utc,elapsed_s,pid,dedicated_vram_mb,vram_total_mb,process_ws_mb,process_private_mb,system_commit_mb,free_ram_mb,gpu_core_clock_mhz,gpu_mem_clock_mhz,gpu_load_pct,board_power_w,gpu_temp_c,hotspot_temp_c,cpu_load_pct,cpu_clock_mhz,amd_smi_skipped_not_elevated')
 
     $startUtc = [DateTime]::UtcNow
     try {
@@ -255,11 +285,12 @@ if ($Mode -eq 'Sample') {
 
             $nowUtc = [DateTime]::UtcNow
             $elapsed = [math]::Round(($nowUtc - $startUtc).TotalSeconds, 2)
-            $line = [string]::Format($Inv, '{0},{1},{2},{3},{4},{5},{6},{7},{8},{9},{10},{11},{12},{13},{14},{15},{16}',
+            $amdSkipFlag = if ($script:AmdSmiSkippedNotElevated) { 1 } else { 0 }
+            $line = [string]::Format($Inv, '{0},{1},{2},{3},{4},{5},{6},{7},{8},{9},{10},{11},{12},{13},{14},{15},{16},{17}',
                 $nowUtc.ToString('o'), $elapsed, $activePid,
                 $g[0], $g[1], $wsMb, $privMb, $commitMb, $freeRamMb,
                 $g[2], $g[3], $g[4], $g[5], $g[6], $g[7],
-                $cpuLoad, $cpuClk)
+                $cpuLoad, $cpuClk, $amdSkipFlag)
             $sw.WriteLine($line)
 
             $spentMs = ([DateTime]::UtcNow - $loopBegan).TotalMilliseconds
@@ -556,6 +587,7 @@ $hwSummary = [ordered]@{
     peakGpuTempC      = $null
     avgCpuLoadPct     = $null
     avgCpuClockMhz    = $null
+    amdSmiSkippedNotElevated = $null
 }
 
 if ($HwCsv -and (Test-Path -LiteralPath $HwCsv)) {
@@ -563,6 +595,9 @@ if ($HwCsv -and (Test-Path -LiteralPath $HwCsv)) {
     if ($rows.Count -gt 0) {
         $hwSummary.present = $true
         $hwSummary.samples = $rows.Count
+        if ($rows[0].PSObject.Properties['amd_smi_skipped_not_elevated']) {
+            $hwSummary.amdSmiSkippedNotElevated = [bool](@($rows | Where-Object { "$($_.amd_smi_skipped_not_elevated)" -eq '1' }).Count -gt 0)
+        }
         function Stat-Col([string]$col, [string]$agg) {
             $vals = @(foreach ($r in $rows) { $v = Parse-Double $r.$col -1.0; if ($v -ge 0) { $v } })
             if (-not $vals.Count) { return $null }
