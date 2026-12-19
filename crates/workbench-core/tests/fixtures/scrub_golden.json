@@ -1,0 +1,90 @@
+{
+ "description": "Shared Python/Rust scrub golden corpus. Keep byte-identical copies in activity-bot/tests/fixtures/scrub_golden.json and activity-workbench/crates/workbench-core/tests/fixtures/scrub_golden.json. Every case asserts one shared expected output in both implementations.",
+ "cases": [
+  {
+   "name": "win_unquoted",
+   "input": "log at C:\\Users\\Ari\\Documents\\dev\\run.log fps=60",
+   "expected": "log at [folder] fps=60"
+  },
+  {
+   "name": "win_quoted",
+   "input": "\"C:\\Users\\Ari\\secret\\file.txt\" done",
+   "expected": "\"[folder]\" done"
+  },
+  {
+   "name": "posix_home",
+   "input": "/home/ari/project/file.log started",
+   "expected": "[folder] started"
+  },
+  {
+   "name": "user_kv",
+   "input": "username=ari hostname=PC1 user=bob",
+   "expected": "username=[user] hostname=[user] user=bob"
+  },
+  {
+   "name": "email",
+   "input": "contact ari@example.com now",
+   "expected": "contact [redacted] now"
+  },
+  {
+   "name": "network",
+   "input": "mac AA:BB:CC:DD:EE:FF ip 192.168.1.42",
+   "expected": "mac [redacted] ip [redacted]"
+  },
+  {
+   "name": "crash_preserved",
+   "input": "error 0x887A0005 VK_ERROR_DEVICE_LOST in mothercore_gpu.dll",
+   "expected": "error 0x887A0005 VK_ERROR_DEVICE_LOST in mothercore_gpu.dll"
+  },
+  {
+   "name": "discord_token",
+   "input": "token = MTIzNDU2Nzg5MDEyMzQ1Njc4OTA.Gabcde.abcdefghijklmnopqrstuvwxyz0123456789abc",
+   "expected": "token = [redacted]"
+  },
+  {
+   "name": "jwt",
+   "input": "auth eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3AAAAA end",
+   "expected": "auth [redacted] end"
+  },
+  {
+   "name": "urlenc_path",
+   "input": "C%3A%5CUsers%5CAri%5Crun.log",
+   "expected": "[folder]"
+  },
+  {
+   "name": "unc_path",
+   "input": "\\\\SERVER\\share\\Users\\Ari\\file.log",
+   "expected": "[folder]"
+  },
+  {
+   "name": "pem_block",
+   "input": "-----BEGIN PRIVATE KEY-----\nMIIBdummykeymaterial\n-----END PRIVATE KEY-----",
+   "expected": "[redacted]"
+  },
+  {
+   "name": "bearer_token",
+   "input": "Authorization: Bearer abcdef0123456789abcdef0123",
+   "expected": "Authorization: [redacted]"
+  },
+  {
+   "name": "clean_log",
+   "input": "[18:44:36] INFO worker: 60.0 fps, 16.7 ms/frame, 13 draws/frame",
+   "expected": "[18:44:36] INFO worker: 60.0 fps, 16.7 ms/frame, 13 draws/frame"
+  },
+  {
+   "name": "host_kv_quirk",
+   "input": "[18:44:36] INFO host: 60.0 fps, 16.7 ms/frame, 13 draws/frame",
+   "expected": "[18:44:36] INFO host: [user] fps, 16.7 ms/frame, 13 draws/frame"
+  },
+  {
+   "name": "env_userprofile",
+   "input": "USERPROFILE=\"C:\\Users\\Ari\"",
+   "expected": "USERPROFILE=\"[folder]\""
+  },
+  {
+   "name": "steam_userdata",
+   "input": "C:\\Program Files (x86)\\Steam\\userdata\\12345678\\730\\local\\cfg\\file.vdf",
+   "expected": "C:\\Program Files (x86)\\[folder]"
+  }
+ ]
+}

@@ -11,8 +11,12 @@ use std::io::{Cursor, Read};
 use std::net::IpAddr;
 use std::sync::OnceLock;
 
+pub use crate::archive7z::{
+    pack_solid_7z_from_entries, scan_7z_bytes, scrub_7z_bytes, validate_archive_entry_path,
+};
+
 pub const MAX_ZIP_BYTES: usize = 32 * 1024 * 1024;
-pub const MAX_ZIP_ENTRIES: usize = 256;
+pub const MAX_ZIP_ENTRIES: usize = 512;
 // A production FairBench pass0 PresentMon CSV legitimately reaches ~10 MB
 // (17 MB at the 2400 s world-load timeout), so a single member must fit the
 // same 32 MiB bound as a standalone file.
@@ -99,11 +103,11 @@ fn is_private_key(key: &str) -> bool {
     )
 }
 
-const TEXT_EXTS: &[&str] = &[
+pub(crate) const TEXT_EXTS: &[&str] = &[
     ".txt", ".log", ".json", ".csv", ".ini", ".cfg", ".conf", ".md", ".yaml", ".yml", ".xml",
     ".toml", ".properties", ".env", ".out", ".err", ".trace", ".stackdump", ".tsv",
 ];
-const BINARY_EXTS: &[&str] = &[
+pub(crate) const BINARY_EXTS: &[&str] = &[
     ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".ico", ".pdb", ".exe", ".dll", ".so",
     ".dylib", ".bin", ".dmp", ".zst", ".gz", ".7z", ".rar", ".tar", ".xz", ".pdf",
 ];
@@ -296,6 +300,170 @@ fn replace_prefixed_folder(
     out
 }
 
+fn ci_starts_with(s: &str, prefix: &str) -> bool {
+    let sb = s.as_bytes();
+    let pb = prefix.as_bytes();
+    sb.len() >= pb.len() && sb[..pb.len()].eq_ignore_ascii_case(pb)
+}
+
+/// Whether a `generic_drive_path` match is the already-scrubbed tail of a
+/// well-known system prefix, i.e. steam scrubbing left
+/// `C:\Program Files (x86)\[folder]` behind. The generic regex stops at the
+/// space in `Program Files`, so the match is only `C:\Program` and the rest
+/// (` Files (x86)\[folder]`) lies in `following`. These matches must be
+/// left untouched (idempotency, clean `scan_pii`), while every other drive
+/// path, including `C:\Windows\Temp\secret`, `D:\MySecret\foo`,
+/// `C:\Games\Private\foo`, and a `Program Files` prefix not followed by
+/// `[folder]` (e.g. `\Users\Ari\...`), is still scrubbed.
+fn system_folder_exempt(path: &str, following: &str) -> bool {
+    let p = path.replace('/', "\\").to_ascii_lowercase();
+    let is_drive_root = |rest: &str| -> bool {
+        let b = p.as_bytes();
+        b.len() == 3 + rest.len()
+            && b[0].is_ascii_alphabetic()
+            && b[1] == b':'
+            && b[2] == b'\\'
+            && &p[3..] == rest
+    };
+    let starts_drive = |rest: &str| -> bool {
+        let b = p.as_bytes();
+        b.len() >= 3 + rest.len()
+            && b[0].is_ascii_alphabetic()
+            && b[1] == b':'
+            && b[2] == b'\\'
+            && p[3..].starts_with(rest)
+    };
+    if is_drive_root("program") {
+        return [
+            " files\\[folder]",
+            " files/[folder]",
+            " files (x86)\\[folder]",
+            " files (x86)/[folder]",
+        ]
+        .iter()
+        .any(|pre| ci_starts_with(following, pre));
+    }
+    if is_drive_root("program files")
+        || is_drive_root("program files (x86)")
+        || is_drive_root("windows")
+    {
+        return ci_starts_with(following, "\\[folder]")
+            || ci_starts_with(following, "/[folder]");
+    }
+    starts_drive("windows\\[folder]")
+        || starts_drive("program files\\[folder]")
+        || starts_drive("program files (x86)\\[folder]")
+}
+
+fn normalized_drive_starts(p: &str, rest: &str) -> bool {
+    let b = p.as_bytes();
+    b.len() >= 3 + rest.len()
+        && b[0].is_ascii_alphabetic()
+        && b[1] == b':'
+        && b[2] == b'\\'
+        && p[3..].starts_with(rest)
+}
+
+/// For a match truncated at `C:\Program`, measure the ` Files[ (x86)]...`
+/// remainder in `following`: returns the byte length of `following` that
+/// belongs to the same path token (the spaced `Program Files` segment plus
+/// everything up to the next whitespace or `"'<>|;,:` delimiter). Returns
+/// `None` unless `path` is exactly a drive-rooted `Program` and the
+/// remainder really is the `Files` segment (so `Program Filesomething`
+/// keeps the plain truncated-match behavior).
+fn program_files_extended_len(path: &str, following: &str) -> Option<usize> {
+    let p = path.replace('/', "\\").to_ascii_lowercase();
+    let b = p.as_bytes();
+    if !(b.len() == 10
+        && b[0].is_ascii_alphabetic()
+        && b[1] == b':'
+        && b[2] == b'\\'
+        && &p[3..] == "program")
+    {
+        return None;
+    }
+    if !ci_starts_with(following, " files") {
+        return None;
+    }
+    let mut idx = " files".len();
+    if ci_starts_with(&following[idx..], " (x86)") {
+        idx += " (x86)".len();
+    }
+    match following.as_bytes().get(idx) {
+        None => {}
+        Some(&c) if c == b'\\' || c == b'/' || c.is_ascii_whitespace() => {}
+        Some(_) => return None,
+    }
+    let bytes = following.as_bytes();
+    let mut end = idx;
+    while end < bytes.len() {
+        let c = bytes[end];
+        if c.is_ascii_whitespace()
+            || matches!(c, b'"' | b'\'' | b'<' | b'>' | b'|' | b';' | b',' | b':')
+        {
+            break;
+        }
+        end += 1;
+    }
+    Some(end)
+}
+
+/// Like `replace_prefixed_folder` for `generic_drive_path`, but spares
+/// matches that are a system prefix already followed by `[folder]` (see
+/// `system_folder_exempt`). Manual iteration is required because the
+/// exemption depends on the text after the match, which the regex match
+/// itself (stopped at the space in `Program Files`) does not contain.
+/// A truncated `Program Files` match is first extended over its spaced
+/// segment, so a non-exempt remainder such as
+/// ` Files (x86)\Users\Ari\secret.log` is scrubbed whole to `[folder]`
+/// instead of leaving `Files (x86)\Users\...` behind.
+fn replace_generic_drive_path(text: &str, counts: &mut BTreeMap<String, u64>) -> String {
+    let re = generic_drive_path();
+    if !re.is_match(text) {
+        return text.to_string();
+    }
+    let mut hits: u64 = 0;
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0usize;
+    for caps in re.captures_iter(text) {
+        let m = caps.get(0).unwrap();
+        out.push_str(&text[last..m.start()]);
+        let prefix = caps.get(1).map(|x| x.as_str()).unwrap_or("");
+        let raw = caps.get(2).map(|x| x.as_str()).unwrap_or("");
+        let core = raw.trim_end_matches([',', ';', ':']);
+        let trailing = &raw[core.len()..];
+        let following = &text[m.end()..];
+        if let Some(ext_len) = program_files_extended_len(core, following) {
+            let combined = format!("{core}{}", &following[..ext_len]);
+            let normalized = combined.replace('/', "\\").to_ascii_lowercase();
+            let exempt = normalized_drive_starts(&normalized, "program files\\[folder]")
+                || normalized_drive_starts(&normalized, "program files (x86)\\[folder]");
+            if exempt {
+                out.push_str(prefix);
+                out.push_str(&combined);
+            } else {
+                hits += 1;
+                out.push_str(prefix);
+                out.push_str("[folder]");
+            }
+            last = m.end() + ext_len;
+            continue;
+        }
+        if core.is_empty() || system_folder_exempt(core, following) {
+            out.push_str(m.as_str());
+        } else {
+            hits += 1;
+            out.push_str(prefix);
+            out.push_str("[folder]");
+            out.push_str(trailing);
+        }
+        last = m.end();
+    }
+    out.push_str(&text[last..]);
+    add(counts, "folder_paths", hits);
+    out
+}
+
 fn is_base64_line(line: &str) -> bool {
     let t = line.trim();
     !t.is_empty()
@@ -428,7 +596,7 @@ pub fn scrub_text(text: &str, extra_names: &[String]) -> (String, BTreeMap<Strin
     out = replace_with_folder(&out, win_user_path(), &mut counts, "folder_paths");
     out = replace_with_folder(&out, posix_user_path(), &mut counts, "folder_paths");
     out = replace_with_folder(&out, steam_userdata_path(), &mut counts, "folder_paths");
-    out = replace_prefixed_folder(&out, generic_drive_path(), &mut counts);
+    out = replace_generic_drive_path(&out, &mut counts);
     out = replace_with_folder(&out, unc_backslash_path(), &mut counts, "folder_paths");
     out = replace_prefixed_folder(&out, unc_forward_path(), &mut counts);
 
@@ -720,7 +888,7 @@ pub struct ScrubbedEntry {
     pub data: Vec<u8>,
 }
 
-fn entries_to_zip_bytes(entries: &[ScrubbedEntry]) -> Result<Vec<u8>, ScrubError> {
+pub(crate) fn entries_to_zip_bytes(entries: &[ScrubbedEntry]) -> Result<Vec<u8>, ScrubError> {
     let mut cursor = Cursor::new(Vec::new());
     {
         let mut writer = zip::ZipWriter::new(&mut cursor);
@@ -736,7 +904,7 @@ fn entries_to_zip_bytes(entries: &[ScrubbedEntry]) -> Result<Vec<u8>, ScrubError
     Ok(cursor.into_inner())
 }
 
-fn scrub_zip_entries_inner(
+pub(crate) fn scrub_zip_entries_inner(
     raw: &[u8],
     opts: &ScrubOptions,
     depth: usize,

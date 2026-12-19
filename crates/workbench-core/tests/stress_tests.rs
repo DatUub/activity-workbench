@@ -480,17 +480,17 @@ fn zip_bounds_raw_member_total_and_entry_count() {
     let raw_big = vec![0u8; MAX_ZIP_BYTES + 1];
     let err = scrub_zip_bytes(&raw_big, &ScrubOptions::default(), &[]).unwrap_err();
     assert!(err.to_string().contains("compressed size"), "err={err}");
-    // Entry-count guard: 257 tiny entries.
-    let owned: Vec<(String, Vec<u8>)> = (0..257).map(|i| (format!("f{i}.txt"), b"x".to_vec())).collect();
+    // Entry-count guard: 513 tiny entries.
+    let owned: Vec<(String, Vec<u8>)> = (0..513).map(|i| (format!("f{i}.txt"), b"x".to_vec())).collect();
     let refs: Vec<(&str, &[u8])> = owned.iter().map(|(n, d)| (n.as_str(), d.as_slice())).collect();
     let many = make_zip(&refs);
     let err = scrub_zip_bytes(&many, &ScrubOptions::default(), &[]).unwrap_err();
     assert!(err.to_string().contains("entry count"), "err={err}");
-    // Exactly 256 entries is allowed.
-    let owned256: Vec<(String, Vec<u8>)> = (0..256).map(|i| (format!("f{i}.txt"), b"x".to_vec())).collect();
-    let refs256: Vec<(&str, &[u8])> = owned256.iter().map(|(n, d)| (n.as_str(), d.as_slice())).collect();
-    let ok256 = make_zip(&refs256);
-    assert!(scrub_zip_bytes(&ok256, &ScrubOptions::default(), &[]).is_ok());
+    // Exactly 512 entries is allowed.
+    let owned512: Vec<(String, Vec<u8>)> = (0..512).map(|i| (format!("f{i}.txt"), b"x".to_vec())).collect();
+    let refs512: Vec<(&str, &[u8])> = owned512.iter().map(|(n, d)| (n.as_str(), d.as_slice())).collect();
+    let ok512 = make_zip(&refs512);
+    assert!(scrub_zip_bytes(&ok512, &ScrubOptions::default(), &[]).is_ok());
     // Single-member guard: one byte over the per-member limit uncompressed.
     let big_member = vec![b'a'; MAX_ZIP_MEMBER_BYTES + 1];
     let zip_big = make_zip(&[("big.log", big_member.as_slice())]);
