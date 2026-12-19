@@ -175,9 +175,15 @@ pub fn canonical_rig(raw: Option<&str>) -> String {
     let repls = REPLS.get_or_init(|| {
         [
             (r"(?i)\bnvidia\b", "NVIDIA"),
+            (r"(?i)\bgeforce\b", "GeForce"),
+            (r"(?i)\bquadro\b", "Quadro"),
+            (r"(?i)\btitan\b", "Titan"),
             (r"(?i)\bamd\b", "AMD"),
             (r"(?i)\bradeon\b", "Radeon"),
+            (r"(?i)\brdna\b", "RDNA"),
+            (r"(?i)\bvega\b", "Vega"),
             (r"(?i)\bintel\b", "Intel"),
+            (r"(?i)\barc\b", "Arc"),
             (r"(?i)\brtx\b", "RTX"),
             (r"(?i)\bgtx\b", "GTX"),
             (r"(?i)\brx\b", "RX"),
@@ -198,19 +204,36 @@ pub fn canonical_rig(raw: Option<&str>) -> String {
 
 pub fn rig_vendor(rig_id: &str) -> &'static str {
     static RX_WORD: OnceLock<Regex> = OnceLock::new();
+    static ARC_MODEL: OnceLock<Regex> = OnceLock::new();
     let text = rig_id.to_ascii_lowercase();
+    // Token set mirrors `hardware::infer_gpu_vendor` (which reports these
+    // as "geforce"); scoring keeps its historic "nvidia" vocabulary.
     if text.contains("nvidia")
         || text.contains("rtx")
         || text.contains("gtx")
         || text.contains("geforce")
+        || text.contains("quadro")
+        || text.contains("titan")
     {
         return "nvidia";
     }
-    let rx_re = RX_WORD.get_or_init(|| Regex::new(r"\brx\b").expect("regex"));
-    if text.contains("amd") || text.contains("radeon") || rx_re.is_match(&text) {
+    let rx_re = RX_WORD.get_or_init(|| Regex::new(r"\brx(?:\b|\d)").expect("regex"));
+    if text.contains("amd")
+        || text.contains("radeon")
+        || text.contains("rdna")
+        || text.contains("vega")
+        || rx_re.is_match(&text)
+    {
         return "amd";
     }
     if text.contains("intel") || text.contains("arc") {
+        return "intel";
+    }
+    // Bare Arc model numbers ("B580", "A770") with no brand token, matching
+    // `hardware::infer_gpu_vendor`. NVIDIA/AMD checks above run first, so
+    // e.g. "RTX A5000" (four digits, and NVIDIA) is unaffected.
+    let arc_model_re = ARC_MODEL.get_or_init(|| Regex::new(r"\b[ab]\d{3}\b").expect("regex"));
+    if arc_model_re.is_match(&text) {
         return "intel";
     }
     "other"
@@ -1517,4 +1540,301 @@ pub fn spearman_rho(pairs: &[(f64, f64)]) -> Option<f64> {
         return None;
     }
     finite(num / (den_x * den_y).sqrt())
+}
+
+#[cfg(test)]
+mod tests {
+    // NOTE on vocabulary: `hardware`/`coverage` call the three GPU families
+    // "geforce" / "radeon" / "arc" (and "" for unknown). Scoring's historic
+    // vocabulary, relied on by `fit_model` strata (`nvidia_ref_fps`,
+    // `amd_ref_fps`, `intel_ref_fps`, `other_ref_fps`), is "nvidia" / "amd" /
+    // "intel" / "other". These tests assert the scoring vocabulary: inputs
+    // of the GeForce family must classify as "nvidia", Radeon as "amd", and
+    // Arc as "intel".
+    use super::*;
+
+    fn obs(build: &str, rig: &str, fps: f64) -> Observation {
+        Observation::make(
+            build,
+            fps,
+            rig,
+            "Xbox Series S",
+            Some("unknown"),
+            None,
+            "fairbench",
+            None,
+        )
+    }
+
+    fn fps_at(beta: f64, alpha: f64) -> f64 {
+        fps_from_y_sat_log(beta + alpha).unwrap()
+    }
+
+    fn skey(build: &str, console: &str) -> StratumKey {
+        (
+            build.to_string(),
+            "unknown".to_string(),
+            console.to_string(),
+            "fairbench".to_string(),
+        )
+    }
+
+    #[test]
+    fn rig_vendor_nvidia_geforce_family() {
+        for rig in [
+            "NVIDIA GeForce RTX 4080",
+            "GeForce RTX 4090",
+            "NVIDIA RTX A5000",
+            "RTX A5000",
+            "GTX 1660",
+            "GeForce GTX 1660 SUPER",
+            "Quadro P2000",
+            "NVIDIA Quadro RTX A5000",
+            "Titan V",
+            "Titan RTX",
+        ] {
+            assert_eq!(rig_vendor(rig), "nvidia", "{rig}");
+            assert_eq!(
+                rig_vendor(&canonical_rig(Some(rig))),
+                "nvidia",
+                "canonical: {rig}"
+            );
+        }
+    }
+
+    #[test]
+    fn rig_vendor_amd_radeon_family() {
+        for rig in [
+            "AMD Radeon RX 7900 XTX",
+            "Radeon RX 9070 XT",
+            "Radeon Pro W6800",
+            "RX 6800",
+            "AMD RX 7800 XT 16 GB",
+            "RX7900XTX",
+            "RX-7900 XTX",
+            "Vega 64",
+            "RDNA 3",
+        ] {
+            assert_eq!(rig_vendor(rig), "amd", "{rig}");
+            assert_eq!(
+                rig_vendor(&canonical_rig(Some(rig))),
+                "amd",
+                "canonical: {rig}"
+            );
+        }
+    }
+
+    #[test]
+    fn rig_vendor_intel_arc_family() {
+        for rig in [
+            "Intel Arc A770",
+            "Intel(R) Arc(TM) B580 Graphics",
+            "ARC A380",
+            "Intel Arc B580 12 GB",
+            "Arc A750",
+            "ARC A770",
+            "B580",
+            "A770",
+        ] {
+            assert_eq!(rig_vendor(rig), "intel", "{rig}");
+            assert_eq!(
+                rig_vendor(&canonical_rig(Some(rig))),
+                "intel",
+                "canonical: {rig}"
+            );
+        }
+    }
+
+    #[test]
+    fn rig_vendor_standalone_vendor_strings_and_unknown() {
+        // Bare vendor tokens (as produced by hardware::normalize_gpu),
+        // both directly and after canonical_rig.
+        for (raw, vendor) in [
+            ("geforce", "nvidia"),
+            ("nvidia", "nvidia"),
+            ("radeon", "amd"),
+            ("amd", "amd"),
+            ("arc", "intel"),
+            ("intel", "intel"),
+        ] {
+            assert_eq!(rig_vendor(raw), vendor, "{raw}");
+            assert_eq!(rig_vendor(&canonical_rig(Some(raw))), vendor, "{raw}");
+        }
+        // Scoring's unknown bucket is "other" (hardware uses "").
+        for rig in ["", "Unknown GPU", "Apple M2"] {
+            assert_eq!(rig_vendor(rig), "other", "{rig}");
+        }
+        assert_eq!(rig_vendor(&canonical_rig(None)), "other");
+    }
+
+    #[test]
+    fn canonical_rig_existing_names_keep_vendor_and_tier() {
+        // Pre-existing behavior for rigs already in use.
+        assert_eq!(
+            canonical_rig(Some("NVIDIA RTX 5070 Ti 16 GB (desktop)")),
+            "NVIDIA RTX 5070 Ti 16 GB"
+        );
+        assert_eq!(
+            canonical_rig(Some("nvidia rtx 5070 ti 16 gb (desktop)")),
+            "NVIDIA RTX 5070 Ti 16 GB"
+        );
+        for (rig, vendor) in [
+            ("NVIDIA RTX 5050 Laptop 8 GB", "nvidia"),
+            ("NVIDIA RTX 4070 12 GB", "nvidia"),
+            ("AMD RX 7800 XT 16 GB", "amd"),
+            ("AMD Radeon RX 9070 XT", "amd"),
+            ("Intel Arc B580 12 GB", "intel"),
+            ("ARC A770", "intel"),
+        ] {
+            assert_eq!(rig_vendor(rig), vendor, "{rig}");
+            assert_eq!(rig_vendor(&canonical_rig(Some(rig))), vendor, "{rig}");
+        }
+        // Tier tokens are checked against an uppercased rig, so they are
+        // unaffected by the title-case canonical form.
+        assert_eq!(rig_tier(&canonical_rig(Some("ARC A770"))), "Mid");
+        assert_eq!(rig_tier("Intel Arc B580 12 GB"), "Low");
+        assert_eq!(rig_tier("NVIDIA GeForce RTX 4080"), "High");
+    }
+
+    #[test]
+    fn canonical_rig_normalizes_geforce_and_arc_case() {
+        assert_eq!(canonical_rig(Some("geforce")), "GeForce");
+        assert_eq!(canonical_rig(Some("radeon")), "Radeon");
+        assert_eq!(canonical_rig(Some("arc")), "Arc");
+        assert_eq!(
+            canonical_rig(Some("nvidia geforce rtx 4080")),
+            "NVIDIA GeForce RTX 4080"
+        );
+        assert_eq!(canonical_rig(Some("ARC A770")), "Arc A770");
+        assert_eq!(canonical_rig(Some("ARC A380")), "Arc A380");
+        assert_eq!(canonical_rig(Some("quadro p2000")), "Quadro p2000");
+        assert_eq!(canonical_rig(Some("TITAN V")), "Titan V");
+        // Parentheticals are stripped before token normalization.
+        assert_eq!(
+            canonical_rig(Some("Intel(R) Arc(TM) B580 Graphics")),
+            "Intel Arc B580 Graphics"
+        );
+        // The same GPU spelled with different casing now shares one rig key.
+        assert_eq!(
+            canonical_rig(Some("arc a770")),
+            canonical_rig(Some("ARC a770"))
+        );
+        assert_ne!(
+            canonical_rig(Some("NVIDIA RTX 5050 Laptop 8 GB")),
+            canonical_rig(Some("NVIDIA RTX 5050 8 GB"))
+        );
+    }
+
+    #[test]
+    fn observation_make_assigns_vendor_for_arc_and_nvidia() {
+        let arc = Observation::make(
+            "b1",
+            20.0,
+            "Intel(R) Arc(TM) B580 Graphics",
+            "Xbox Series S",
+            Some("unknown"),
+            None,
+            "fairbench",
+            None,
+        );
+        assert_eq!(arc.rig, "Intel Arc B580 Graphics");
+        assert_eq!(arc.vendor, "intel");
+        assert_eq!(arc.tier, "Low");
+
+        let arc770 = obs("b1", "Intel Arc A770", 25.0);
+        assert_eq!(arc770.vendor, "intel");
+        assert_eq!(arc770.tier, "Mid");
+
+        let quadro = obs("b1", "Quadro P2000", 12.0);
+        assert_eq!(quadro.vendor, "nvidia");
+
+        let titan = obs("b1", "Titan V", 18.0);
+        assert_eq!(titan.vendor, "nvidia");
+
+        let geforce = obs("b1", "NVIDIA GeForce RTX 4080", 40.0);
+        assert_eq!(geforce.vendor, "nvidia");
+        assert_eq!(geforce.tier, "High");
+    }
+
+    #[test]
+    fn fit_model_with_arc_and_nvidia_is_deterministic() {
+        let anchor = ANCHOR_DEFAULT;
+        let arc_rig = "Intel Arc A770";
+        let fast_rig = "NVIDIA GeForce RTX 4070";
+        let rigs = [(anchor, 0.0), (arc_rig, 0.55), (fast_rig, 0.35)];
+        let mut data = Vec::new();
+        for (idx, true_fps) in [10.0f64, 14.0, 18.0, 12.0].into_iter().enumerate() {
+            let build = format!("b{idx}");
+            for (rig, alpha) in rigs {
+                data.push(obs(&build, rig, fps_at(true_fps.ln(), alpha)));
+            }
+        }
+
+        let cfg = FitConfig::default();
+        let model = fit_model(&data, &cfg);
+
+        let arc_info = &model.rigs[arc_rig];
+        assert_eq!(arc_info.vendor, "intel");
+        assert!((arc_info.alpha_mle.unwrap() - 0.55).abs() < 0.15);
+        assert_eq!(model.rigs[fast_rig].vendor, "nvidia");
+        assert_eq!(model.rigs[anchor].vendor, "nvidia");
+
+        for (idx, true_fps) in [10.0f64, 14.0, 18.0, 12.0].into_iter().enumerate() {
+            let entry = &model.strata[&skey(&format!("b{idx}"), "Xbox Series S")];
+            let intel_fps = entry.intel_ref_fps.expect("intel stratum estimate");
+            assert!(intel_fps.is_finite() && intel_fps > 0.0);
+            assert!(
+                (intel_fps - true_fps).abs() < true_fps * 0.25,
+                "b{idx}: intel {intel_fps} vs true {true_fps}"
+            );
+            assert!(entry.nvidia_ref_fps.is_some());
+            assert!(!entry.vendor_asymmetric);
+            let pooled = entry.ref_fps_pooled.unwrap();
+            assert!((pooled - true_fps).abs() < true_fps * 0.08);
+        }
+
+        // Predicting from an Arc observation runs and is finite.
+        let target = obs("target", arc_rig, fps_at(15.0f64.ln(), 0.55));
+        let pred = predict_ref_fps_from_model(&model, &[target]).unwrap();
+        assert!(pred.is_finite() && pred > 0.0);
+        assert!((pred - 15.0).abs() < 15.0 * 0.25);
+
+        // Bit-identical under reversed input order.
+        let mut reversed = data.clone();
+        reversed.reverse();
+        let model2 = fit_model(&reversed, &cfg);
+        assert_eq!(model.alphas, model2.alphas);
+        assert_eq!(model.strata, model2.strata);
+        assert_eq!(model.rigs, model2.rigs);
+    }
+
+    #[test]
+    fn console_profile_is_xbox_only_linux_macos_pass_through() {
+        // Scoring has no tester-OS field: `console_profile` is the Xbox
+        // Series target profile. OS normalization ("windows"/"linux"/
+        // "macos") lives in `hardware::normalize_os`; scoring must not
+        // invent platform strata, so non-Xbox values pass through as
+        // opaque distinct profile strings and are ignored by gamma.
+        assert_eq!(canonical_console(Some("series-x")), "Xbox Series X");
+        assert_eq!(canonical_console(Some("Xbox Series S")), "Xbox Series S");
+        assert_eq!(canonical_console(Some("linux")), "linux");
+        assert_eq!(canonical_console(Some("macos")), "macos");
+
+        let mut data = Vec::new();
+        for idx in 0..2 {
+            let build = format!("lx{idx}");
+            for (rig, alpha) in [(ANCHOR_DEFAULT, 0.0), ("Intel Arc A770", 0.55)] {
+                let mut o = obs(&build, rig, fps_at(12.0f64.ln(), alpha));
+                o.console_profile = "linux".to_string();
+                data.push(o);
+            }
+        }
+        let norm = normalize_observations(&data, "sat_log", F_CAP, F_SAT);
+        let (gamma, diffs) = estimate_gamma(&norm);
+        assert!(gamma.is_none() && diffs.is_empty());
+
+        let model = fit_model(&data, &FitConfig::default());
+        assert!(model.strata.contains_key(&skey("lx0", "linux")));
+        assert!(model.strata[&skey("lx0", "linux")].intel_ref_fps.is_some());
+    }
 }
