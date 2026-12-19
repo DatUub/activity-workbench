@@ -6,6 +6,7 @@ pub mod families;
 pub mod mod_scan;
 pub mod presentmon;
 pub mod process_tree;
+pub mod virage072;
 pub mod virage_proc;
 
 pub use adapter::{
@@ -20,6 +21,12 @@ pub use presentmon::{build_presentmon_args, parse_presentmon_csv, MetricSummary,
 pub use process_tree::{
     check_stray_processes, child_pids_of, compute_effective_fg_ratio, filter_stray_names,
     sample_foreground, write_xel_stop_file,
+};
+pub use virage072::{
+    build_virage072_command, convert_virage072_run, parse_virage072_frames_csv, parse_virage072_run_dir,
+    parse_virage072_run_json, ScoredEnvelope, Virage072BuildError, Virage072Command, Virage072CommandSpec,
+    Virage072ConvertError, Virage072Failure, Virage072FramesSummary, Virage072ParseError, Virage072Pass,
+    Virage072Run, Virage072Status, VIRAGE072_ENGINE, VIRAGE072_PINNED_VERSION, VIRAGE072_SOURCE,
 };
 pub use virage_proc::{
     build_virage_env, clear_stale_marker, invoke_verify, log_byte_offset,
