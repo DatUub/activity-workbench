@@ -712,10 +712,6 @@ pub fn scrub_text(text: &str, extra_names: &[String]) -> (String, BTreeMap<Strin
     (out, counts)
 }
 
-pub fn scrub_text_simple(text: &str) -> (String, BTreeMap<String, u64>) {
-    scrub_text(text, &[])
-}
-
 fn percent_decode(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
@@ -858,14 +854,6 @@ pub fn scan_payload_for_pii(payload: &Value, extra_names: &[String]) -> BTreeMap
     }
     walk(payload, &name_vec, &mut totals);
     totals
-}
-
-/// Findings list form of the pre-send gate (empty vec = clean).
-pub fn scan_payload_findings(payload: &Value, extra_names: &[String]) -> Vec<String> {
-    scan_payload_for_pii(payload, extra_names)
-        .into_iter()
-        .map(|(k, v)| format!("{k}:{v}"))
-        .collect()
 }
 
 pub fn sanitize_zip_member_name(name: &str) -> String {
