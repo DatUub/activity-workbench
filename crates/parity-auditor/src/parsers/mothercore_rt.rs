@@ -38,6 +38,13 @@ impl GateCounterParser for MothercoreRtParser {
         let mut peak_refused = 0u64;
         let mut sum_instance_misses = 0u64;
         let mut sum_dropped_not_ready = 0u64;
+        // Canonical mothercore-rt-v1 fields (see audit_gates.ps1 G2 block):
+        // per-window maxima plus a bad-refused window count. The legacy
+        // sum_*/peak_* keys below are retained unchanged for existing
+        // consumers; the canonical *_max keys are emitted alongside them.
+        let mut peak_instance_misses = 0u64;
+        let mut peak_dropped_not_ready = 0u64;
+        let mut refused_bad_windows = 0u64;
 
         for cap in rt_re.captures_iter(input.log_text) {
             windows += 1;
@@ -55,6 +62,11 @@ impl GateCounterParser for MothercoreRtParser {
             peak_refused = peak_refused.max(refused);
             sum_instance_misses += misses;
             sum_dropped_not_ready += dropped;
+            peak_instance_misses = peak_instance_misses.max(misses);
+            peak_dropped_not_ready = peak_dropped_not_ready.max(dropped);
+            if refused > 0 {
+                refused_bad_windows += 1;
+            }
         }
 
         ev.g2_raw_counters.insert("rt_windows".into(), json!(windows));
@@ -72,6 +84,45 @@ impl GateCounterParser for MothercoreRtParser {
             "sum_dispatches_dropped_not_ready".into(),
             json!(sum_dropped_not_ready),
         );
+
+        // Canonical mothercore-rt-v1 counter names, mirroring the
+        // mothercoreRtEquivalence block in audit_gates.ps1. The producer
+        // counts bad refused matches; this parser counts windows with
+        // refused > 0 (zero exactly when no window refused). RT-memory MB
+        // (`rtMemoryMaxMb`) is not emitted here: this parser does not parse
+        // RT-memory lines, and inventing a zero would be misleading. The
+        // typed MothercoreRtEquivalence field covers receipt decoding.
+        fn max_counter(log_text: &str, pattern: &str) -> u64 {
+            Regex::new(pattern)
+                .expect("regex")
+                .captures_iter(log_text)
+                .filter_map(|c| c[1].parse::<u64>().ok())
+                .max()
+                .unwrap_or(0)
+        }
+        ev.g2_raw_counters.insert(
+            "updates_without_source_max".into(),
+            json!(max_counter(input.log_text, r"updates_without_source=(\d+)")),
+        );
+        ev.g2_raw_counters.insert(
+            "copies_without_source_max".into(),
+            json!(max_counter(input.log_text, r"copies_without_source=(\d+)")),
+        );
+        ev.g2_raw_counters.insert(
+            "title_failed_allocations_max".into(),
+            json!(max_counter(
+                input.log_text,
+                r"title_failed_allocations=(\d+)"
+            )),
+        );
+        ev.g2_raw_counters
+            .insert("instance_misses_max".into(), json!(peak_instance_misses));
+        ev.g2_raw_counters.insert(
+            "dispatches_dropped_not_ready_max".into(),
+            json!(peak_dropped_not_ready),
+        );
+        ev.g2_raw_counters
+            .insert("refused_bad".into(), json!(refused_bad_windows));
 
         let max_skips = skip_re
             .captures_iter(input.log_text)

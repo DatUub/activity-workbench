@@ -39,6 +39,7 @@ pub use scrub::{
 };
 pub use telemetry::{
     DirtyParityManifest, DraftRequest, FrameStats, GateEvidence, GpuAdapterInfo, HwProbeSnapshot,
-    LossyShortcut, ParityDiffItem, ParityReceipt, PassStats, Payload, PcInfo,
+    LossyShortcut, MothercoreRtEquivalence, ParityDiffItem, ParityReceipt, PassStats, Payload,
+    PcInfo, MOTHERCORE_RT_EQUIVALENCE_SCHEMA,
 };
 pub use transcript::{parse_tester_transcript, ParsedTesterTranscript};

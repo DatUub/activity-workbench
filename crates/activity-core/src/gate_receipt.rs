@@ -547,6 +547,221 @@ mod tests {
         assert_eq!(legacy.run_status(), None);
     }
 
+    // Golden fixtures beside schemas/gate_receipt.schema.json. Decoding them
+    // here keeps the typed consumer and the producer-shaped fixtures (and
+    // the schema definition home) in sync.
+
+    #[test]
+    fn golden_mothercore_v1_fixture_decodes() {
+        use crate::telemetry::{MothercoreRtEquivalence, MOTHERCORE_RT_EQUIVALENCE_SCHEMA};
+
+        let receipt = decode_gate_receipt(include_str!(
+            "../../../schemas/fixtures/gate_receipt_v1_mothercore.json"
+        ))
+        .expect("mothercore golden decodes");
+        assert!(receipt.is_v1());
+        assert_eq!(receipt.overall().as_deref(), Some("HOLD"));
+        assert_eq!(receipt.run_status().as_deref(), Some("COMPLETED"));
+        assert_eq!(
+            receipt.parity(),
+            Some(("PASS".to_string(), "console values held".to_string()))
+        );
+
+        let g1 = entry(&receipt, "G1");
+        assert_eq!(g1.status, "PASS");
+        assert_eq!(g1.manual_review_required, Some(false));
+        assert!(!g1.effective_manual_review);
+        assert_eq!(
+            g1.extra.get("coldPass0Window"),
+            Some(&serde_json::json!(true))
+        );
+
+        let g2 = entry(&receipt, "G2");
+        assert_eq!(g2.status, "PASS");
+        assert_eq!(g2.manual_review_required, Some(false));
+        assert!(!g2.effective_manual_review);
+        assert_eq!(
+            g2.extra.get("rtMemoryMaxMb").and_then(Value::as_f64),
+            Some(1212.75)
+        );
+        let equiv = MothercoreRtEquivalence::from_value(
+            g2.extra
+                .get("mothercoreRtEquivalence")
+                .expect("equivalence present"),
+        )
+        .expect("equivalence block decodes");
+        assert_eq!(equiv.schema, MOTHERCORE_RT_EQUIVALENCE_SCHEMA);
+        assert!(equiv.equivalence_all_zero);
+        assert!(equiv.is_all_zero());
+        assert_eq!(equiv.rt_memory_max_mb, 1212.75);
+
+        let g3 = entry(&receipt, "G3");
+        assert_eq!(g3.status, "HOLD");
+        assert_eq!(g3.manual_review_required, Some(false));
+        assert!(!g3.effective_manual_review);
+        assert_eq!(display_status(&g3), "HOLD");
+
+        let g4 = entry(&receipt, "G4");
+        assert_eq!(g4.status, "HOLD");
+        assert_eq!(g4.manual_review_required, Some(true));
+        assert!(g4.effective_manual_review);
+        assert_eq!(display_status(&g4), "MANUAL");
+
+        // Item 5 PASS by the owner-approved evidence rule carries an
+        // explicit manualReviewRequired=false from the producer.
+        let item5 = entry(&receipt, "Item5");
+        assert_eq!(item5.status, "PASS");
+        assert_eq!(item5.manual_review_required, Some(false));
+        assert!(!item5.effective_manual_review);
+        let evidence = item5.extra.get("evidence").expect("item5 evidence");
+        assert_eq!(
+            evidence.get("fg_enabled_detected"),
+            Some(&serde_json::json!(false))
+        );
+        assert_eq!(evidence.get("sdk_presented_frames"), Some(&Value::Null));
+    }
+
+    #[test]
+    fn golden_clancy_partial_v1_fixture_decodes() {
+        let receipt = decode_gate_receipt(include_str!(
+            "../../../schemas/fixtures/gate_receipt_v1_clancy_partial.json"
+        ))
+        .expect("clancy golden decodes");
+        assert!(receipt.is_v1());
+        assert_eq!(receipt.overall().as_deref(), Some("REJECT"));
+        let (parity_status, parity_detail) = receipt.parity().expect("parity present");
+        assert_eq!(parity_status, "FAIL");
+        assert!(parity_detail.contains("gamma"), "detail: {parity_detail}");
+
+        let g1 = entry(&receipt, "G1");
+        assert_eq!(g1.status, "FAIL");
+        assert_eq!(g1.manual_review_required, Some(false));
+        let counts = g1.extra.get("counts").expect("g1 counts");
+        assert_eq!(
+            counts.get("dropped_per_frame_max").and_then(Value::as_f64),
+            Some(1.0)
+        );
+
+        let g2 = entry(&receipt, "G2");
+        assert_eq!(g2.status, "HOLD");
+        assert_eq!(g2.manual_review_required, Some(true));
+        assert!(g2.effective_manual_review);
+        assert_eq!(g2.extra.get("rt10sLines"), Some(&serde_json::json!(0)));
+        // No mothercore host on this run: the producer emits null here.
+        assert_eq!(g2.extra.get("mothercoreRtEquivalence"), Some(&Value::Null));
+
+        let g3 = entry(&receipt, "G3");
+        assert_eq!(g3.status, "HOLD");
+        assert_eq!(g3.manual_review_required, Some(false));
+        assert!(!g3.effective_manual_review);
+
+        let g4 = entry(&receipt, "G4");
+        assert_eq!(g4.status, "HOLD");
+        assert_eq!(g4.manual_review_required, Some(true));
+        assert!(g4.effective_manual_review);
+        assert!(
+            g4.detail.contains("pass3_city log missing"),
+            "{}",
+            g4.detail
+        );
+
+        // Item 5 is PASS by evidence on this fixture, so the producer
+        // manual flag (HOLD-only for G2/G4/Item5) is false.
+        let item5 = entry(&receipt, "Item5");
+        assert_eq!(item5.status, "PASS");
+        assert_eq!(item5.manual_review_required, Some(false));
+        assert!(!item5.effective_manual_review);
+    }
+
+    #[test]
+    fn golden_legacy_unversioned_fixture_decodes() {
+        let raw = include_str!("../../../schemas/fixtures/gate_receipt_legacy_unversioned.json");
+        let parsed: Value = serde_json::from_str(raw).expect("legacy golden is JSON");
+        assert!(parsed.get("schema").is_none());
+        assert!(parsed.get("schemaVersion").is_none());
+        assert!(parsed.get("parity").is_none());
+        let g2_raw = parsed
+            .get("gates")
+            .and_then(|g| g.get("G2"))
+            .expect("legacy G2");
+        assert!(g2_raw.get("manualReviewRequired").is_none());
+
+        let receipt = decode_gate_receipt(raw).expect("legacy golden decodes");
+        assert!(receipt.is_legacy());
+        assert_eq!(receipt.overall().as_deref(), Some("HOLD"));
+        assert_eq!(receipt.parity(), None);
+        assert_eq!(entry(&receipt, "G1").status, "PASS");
+        for key in ["G1", "G2", "G3", "G4", "Item5"] {
+            assert_eq!(
+                entry(&receipt, key).manual_review_required,
+                None,
+                "{key} legacy has no explicit manual flag"
+            );
+        }
+        for key in ["G2", "G4", "Item5"] {
+            let e = entry(&receipt, key);
+            assert_eq!(e.status, "HOLD");
+            assert!(e.effective_manual_review, "{key} legacy HOLD is manual");
+            assert_eq!(display_status(&e), "MANUAL");
+        }
+        let g3 = entry(&receipt, "G3");
+        assert_eq!(g3.status, "HOLD");
+        assert!(!g3.effective_manual_review);
+    }
+
+    #[test]
+    fn schema_definition_home_matches_v1_contract() {
+        // Lightweight sync check without a json-schema dependency: the
+        // schema file must stay a 2020-12 schema with the v1 consts and
+        // required blocks the consumer relies on.
+        let raw = include_str!("../../../schemas/gate_receipt.schema.json");
+        let schema: Value = serde_json::from_str(raw).expect("schema is JSON");
+        assert!(
+            schema
+                .get("$schema")
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.contains("2020-12")),
+            "schema must declare JSON Schema 2020-12"
+        );
+        assert_eq!(
+            schema.get("required"),
+            Some(&serde_json::json!([
+                "schema",
+                "schemaVersion",
+                "gates",
+                "parity"
+            ]))
+        );
+        assert_eq!(
+            schema.pointer("/properties/schema/const"),
+            Some(&serde_json::json!(GATE_RECEIPT_SCHEMA))
+        );
+        assert_eq!(
+            schema.pointer("/properties/schemaVersion/const"),
+            Some(&serde_json::json!(GATE_RECEIPT_SCHEMA_VERSION))
+        );
+        assert_eq!(
+            schema.pointer("/$defs/gates/required"),
+            Some(&serde_json::json!(["G1", "G2", "G3", "G4", "Item5"]))
+        );
+        assert_eq!(
+            schema.pointer("/$defs/gate/required"),
+            Some(&serde_json::json!(["status"]))
+        );
+        assert_eq!(
+            schema.pointer("/$defs/gate/properties/manualReviewRequired/type"),
+            Some(&serde_json::json!("boolean"))
+        );
+        assert_eq!(
+            schema.pointer("/$defs/parity/properties/status/enum"),
+            Some(&serde_json::json!(["PASS", "HOLD", "FAIL"]))
+        );
+        assert_eq!(
+            schema.get("additionalProperties"),
+            Some(&serde_json::json!(true))
+        );
+    }
+
     #[test]
     fn manual_review_note_text() {
         assert_eq!(

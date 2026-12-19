@@ -1,0 +1,57 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "activity/gate-receipt.schema.json",
+  "title": "FairBench gate receipt (activity/gate-receipt, schema v1)",
+  "description": "Definition home for gate_receipt.json schema v1. Produced additively by assets/fairbench-kit/audit_gates.ps1 (schema, schemaVersion, per-gate manualReviewRequired, always-present parity) and consumed by crates/activity-core/src/gate_receipt.rs with legacy fallback for unversioned receipts. Golden fixtures live beside this schema in fixtures/. Deliberately permissive: unknown extra properties are allowed at every level so real receipts (counts, evidence, mothercoreRtEquivalence, coldPass0Window, and future producer extras) validate.",
+  "type": "object",
+  "required": ["schema", "schemaVersion", "gates", "parity"],
+  "properties": {
+    "schema": { "const": "activity/gate-receipt" },
+    "schemaVersion": { "const": 1 },
+    "generatedUtc": { "type": "string" },
+    "runDir": { "type": "string" },
+    "overall": { "enum": ["PASS", "HOLD", "REJECT"] },
+    "runStatus": { "type": "string" },
+    "gates": { "$ref": "#/$defs/gates" },
+    "parity": { "$ref": "#/$defs/parity" }
+  },
+  "additionalProperties": true,
+  "$defs": {
+    "gates": {
+      "type": "object",
+      "required": ["G1", "G2", "G3", "G4", "Item5"],
+      "properties": {
+        "G1": { "$ref": "#/$defs/gate" },
+        "G2": { "$ref": "#/$defs/gate" },
+        "G3": { "$ref": "#/$defs/gate" },
+        "G4": { "$ref": "#/$defs/gate" },
+        "Item5": { "$ref": "#/$defs/gate" }
+      },
+      "additionalProperties": true
+    },
+    "gate": {
+      "type": "object",
+      "required": ["status"],
+      "properties": {
+        "status": {
+          "anyOf": [
+            { "enum": ["PASS", "FAIL", "HOLD"] },
+            { "type": "string", "pattern": "^[A-Z][A-Z0-9_-]*$" }
+          ]
+        },
+        "detail": { "type": "string" },
+        "manualReviewRequired": { "type": "boolean" }
+      },
+      "additionalProperties": true
+    },
+    "parity": {
+      "type": "object",
+      "required": ["status", "detail"],
+      "properties": {
+        "status": { "enum": ["PASS", "HOLD", "FAIL"] },
+        "detail": { "type": "string" }
+      },
+      "additionalProperties": true
+    }
+  }
+}

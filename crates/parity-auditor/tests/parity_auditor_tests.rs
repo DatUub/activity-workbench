@@ -280,3 +280,50 @@ fn dirty_parity_pack_scrubs_writes_solid_7z_and_never_creates_ready_marker() {
     assert!(!log_text.contains("secret@example.com"));
     assert!(log_text.contains("fps=24.5"));
 }
+
+#[test]
+fn mothercore_parser_emits_canonical_counter_names_and_keeps_legacy_keys() {
+    use activity_core::telemetry::MothercoreRtEquivalence;
+
+    // Two RT windows chosen so sums and maxima differ, proving the
+    // canonical *_max keys carry maxima rather than the legacy sums.
+    let log = concat!(
+        "INFO mothercore_gpu::rt: RT: 10 s: builds=100, updates=10, tlas=50, refused=0, instance_misses=4, dispatches_dropped_not_ready=2, updates_without_source=3, copies_without_source=1, title_failed_allocations=5\n",
+        "INFO mothercore_gpu::rt: RT: 10 s: builds=200, updates=20, tlas=60, refused=1, instance_misses=1, dispatches_dropped_not_ready=0, updates_without_source=0, copies_without_source=0, title_failed_allocations=0\n",
+    );
+    let ev = parser_for_family("mothercore").parse(&ParserInput {
+        log_text: log,
+        world_active: true,
+        port_settings: None,
+        env_used: &[],
+        present_modes: &[],
+    });
+    assert_eq!(ev.parser_id, "mothercore-rt-v1");
+    assert_eq!(ev.g2_display_status, "hold");
+
+    // Legacy keys preserved with their original sum/peak semantics.
+    assert_eq!(ev.g2_raw_counters["peak_refused"], json!(1));
+    assert_eq!(ev.g2_raw_counters["sum_instance_misses"], json!(5));
+    assert_eq!(ev.g2_raw_counters["sum_dispatches_dropped_not_ready"], json!(2));
+
+    // Canonical mothercore-rt-v1 names (audit_gates.ps1 equivalence block).
+    assert_eq!(ev.g2_raw_counters["updates_without_source_max"], json!(3));
+    assert_eq!(ev.g2_raw_counters["copies_without_source_max"], json!(1));
+    assert_eq!(
+        ev.g2_raw_counters["dispatches_dropped_not_ready_max"],
+        json!(2)
+    );
+    assert_eq!(ev.g2_raw_counters["title_failed_allocations_max"], json!(5));
+    assert_eq!(ev.g2_raw_counters["instance_misses_max"], json!(4));
+    assert_eq!(ev.g2_raw_counters["refused_bad"], json!(1));
+
+    // The counter map decodes into the typed equivalence view: canonical
+    // *_max fields win, legacy sum/peak keys land in extras untouched.
+    let counters = serde_json::to_value(&ev.g2_raw_counters).unwrap();
+    let equiv = MothercoreRtEquivalence::from_value(&counters).expect("counters decode");
+    assert_eq!(equiv.instance_misses_max, 4);
+    assert_eq!(equiv.dispatches_dropped_not_ready_max, 2);
+    assert_eq!(equiv.updates_without_source_max, 3);
+    assert_eq!(equiv.refused_bad, 1);
+    assert!(!equiv.is_all_zero());
+}

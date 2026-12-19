@@ -1,0 +1,106 @@
+{
+  "schema": "activity/gate-receipt",
+  "schemaVersion": 1,
+  "generatedUtc": "2026-12-19T05:10:00Z",
+  "runDir": "C:\\runs\\fairbench_clancy_20261219",
+  "overall": "REJECT",
+  "runStatus": "COMPLETED",
+  "gates": {
+    "G1": {
+      "status": "FAIL",
+      "detail": "dropped_per_frame_max=1",
+      "coldPass0Window": true,
+      "coldPass0BeingMadeMax": 45938,
+      "counts": {
+        "not_ready_skips": 0,
+        "since_start_max": 0,
+        "draws_and_dispatches_not_run": 0,
+        "dropped_per_frame_max": 1.0,
+        "dropped": 0,
+        "skip_warnings": 0,
+        "counter_lines_pass0": 6
+      },
+      "warningsSample": [],
+      "manualReviewRequired": false
+    },
+    "G2": {
+      "status": "HOLD",
+      "detail": "no RT 10s telemetry lines emitted",
+      "rt10sLines": 0,
+      "rtMemoryLines": 0,
+      "rtMemoryScope": "all_passes",
+      "rtMemoryMaxMb": 0.0,
+      "missingCounters": [
+        "refused",
+        "instance_misses",
+        "skipped_total",
+        "why_sum",
+        "geom",
+        "remap_active_miss",
+        "lru_evicted",
+        "live_rt_memory"
+      ],
+      "mothercoreRtEquivalence": null,
+      "counts": {
+        "refused_bad": 0,
+        "instance_misses": 0,
+        "skipped_total": 0,
+        "why_sum": 0,
+        "geom_skipped": 0,
+        "remap_active_miss": 0,
+        "lru_evicted": 0,
+        "dispatches_dropped_not_ready": 0,
+        "title_failed_allocations": 0
+      },
+      "manualReviewRequired": true
+    },
+    "G3": {
+      "status": "HOLD",
+      "detail": "no usable PresentMon ETW frames captured (needs Admin or Performance Log Users)",
+      "counterLines": 0,
+      "presentmon": [],
+      "counts": {
+        "waits_passed_unmet": 0,
+        "forced_submissions": 0,
+        "presents_waited_unmet": 0,
+        "bypass_warnings": 0
+      },
+      "manualReviewRequired": false
+    },
+    "G4": {
+      "status": "HOLD",
+      "detail": "pass3_city log missing; G4 mesh/indirect city check incomplete",
+      "scope": "all_passes",
+      "counts": {
+        "loops_stopped": 0,
+        "loop_limit": 0,
+        "mesh_yz_ignored": 0,
+        "indirect_dropped": 0,
+        "indirect_per_frame_max": 0.0,
+        "dispatch_mesh_sum": 0,
+        "execute_indirect_sum": 0,
+        "counter_lines": 0
+      },
+      "manualReviewRequired": true
+    },
+    "Item5": {
+      "status": "PASS",
+      "detail": "fg_enabled=false confirmed (no FG/POST_REARM_GRACE markers; fair.json frameGeneration=false); sdk_presented_frames not emitted by this host - PASS by owner-approved evidence rule (2026-12-19)",
+      "fg_enabled": false,
+      "sdk_presented_frames": null,
+      "presentmon_presented_frames": 0,
+      "delta": null,
+      "evidence": {
+        "fg_enabled_detected": false,
+        "sdk_presented_frames": null,
+        "presentmon_presented_frames": 0,
+        "note": "Owner-approved evidence PASS (2026-12-19): fg_enabled=false confirmed by env/log markers + fair.json frameGeneration=false; sdk counter not emitted by this host"
+      },
+      "manualReviewRequired": false
+    }
+  },
+  "parity": {
+    "status": "FAIL",
+    "detail": "console parity mismatch; wrong gamma (2.2)"
+  }
+}

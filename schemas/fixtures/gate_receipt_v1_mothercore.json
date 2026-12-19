@@ -1,0 +1,114 @@
+{
+  "schema": "activity/gate-receipt",
+  "schemaVersion": 1,
+  "generatedUtc": "2026-12-19T04:06:33Z",
+  "runDir": "C:\\runs\\fairbench_mothercore_20261219",
+  "overall": "HOLD",
+  "runStatus": "COMPLETED",
+  "gates": {
+    "G1": {
+      "status": "PASS",
+      "detail": "cold pass0 being_made_max=17759, not_ready_skips=0, draws_not_run=0, dropped=0, warnings=0",
+      "coldPass0Window": true,
+      "coldPass0BeingMadeMax": 17759,
+      "counts": {
+        "not_ready_skips": 0,
+        "since_start_max": 0,
+        "draws_and_dispatches_not_run": 0,
+        "dropped_per_frame_max": 0.0,
+        "dropped": 0,
+        "skip_warnings": 0,
+        "counter_lines_pass0": 3
+      },
+      "warningsSample": [],
+      "manualReviewRequired": false
+    },
+    "G2": {
+      "status": "PASS",
+      "detail": "equivalence PASS (owner-approved rule 2026-12-19): schema=mothercore-rt-v1 equivalenceAllZero=true, refused=0, instance_misses=0, dispatches_dropped_not_ready=0, title_failed_allocations=0, max_rt_mem=1212.75 MiB (pass3_city), rt_10s_lines=4; missing fairness counters: skipped_total, why_sum, geom, remap_active_miss, lru_evicted",
+      "rt10sLines": 4,
+      "rtMemoryLines": 2,
+      "rtMemoryScope": "pass3_city",
+      "rtMemoryMaxMb": 1212.75,
+      "missingCounters": [
+        "skipped_total",
+        "why_sum",
+        "geom",
+        "remap_active_miss",
+        "lru_evicted"
+      ],
+      "mothercoreRtEquivalence": {
+        "schema": "mothercore-rt-v1",
+        "updates_without_source_max": 0,
+        "copies_without_source_max": 0,
+        "dispatches_dropped_not_ready_max": 0,
+        "title_failed_allocations_max": 0,
+        "instance_misses_max": 0,
+        "refused_bad": 0,
+        "rtMemoryMaxMb": 1212.75,
+        "equivalenceAllZero": true,
+        "note": "mothercore RT equivalents recorded; owner-approved equivalence rule (2026-12-19): allZero + live RT memory > 0 => G2 PASS"
+      },
+      "counts": {
+        "refused_bad": 0,
+        "instance_misses": 0,
+        "skipped_total": 0,
+        "why_sum": 0,
+        "geom_skipped": 0,
+        "remap_active_miss": 0,
+        "lru_evicted": 0,
+        "dispatches_dropped_not_ready": 0,
+        "title_failed_allocations": 0
+      },
+      "manualReviewRequired": false
+    },
+    "G3": {
+      "status": "HOLD",
+      "detail": "no usable PresentMon ETW frames captured (needs Admin or Performance Log Users)",
+      "counterLines": 3,
+      "presentmon": [],
+      "counts": {
+        "waits_passed_unmet": 0,
+        "forced_submissions": 0,
+        "presents_waited_unmet": 0,
+        "bypass_warnings": 0
+      },
+      "manualReviewRequired": false
+    },
+    "G4": {
+      "status": "HOLD",
+      "detail": "no G4 counter receipt emitted (loops_stopped / mesh_yz_ignored / indirect_dropped / DispatchMesh / ExecuteIndirect)",
+      "scope": "pass3_city",
+      "counts": {
+        "loops_stopped": 0,
+        "loop_limit": 0,
+        "mesh_yz_ignored": 0,
+        "indirect_dropped": 0,
+        "indirect_per_frame_max": 0.0,
+        "dispatch_mesh_sum": 0,
+        "execute_indirect_sum": 0,
+        "counter_lines": 0
+      },
+      "manualReviewRequired": true
+    },
+    "Item5": {
+      "status": "PASS",
+      "detail": "fg_enabled=false confirmed (no FG/POST_REARM_GRACE markers; fair.json frameGeneration=false); sdk_presented_frames not emitted by this host - PASS by owner-approved evidence rule (2026-12-19)",
+      "fg_enabled": false,
+      "sdk_presented_frames": null,
+      "presentmon_presented_frames": 0,
+      "delta": null,
+      "evidence": {
+        "fg_enabled_detected": false,
+        "sdk_presented_frames": null,
+        "presentmon_presented_frames": 0,
+        "note": "Owner-approved evidence PASS (2026-12-19): fg_enabled=false confirmed by env/log markers + fair.json frameGeneration=false; sdk counter not emitted by this host"
+      },
+      "manualReviewRequired": false
+    }
+  },
+  "parity": {
+    "status": "PASS",
+    "detail": "console values held"
+  }
+}

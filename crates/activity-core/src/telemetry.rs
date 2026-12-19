@@ -321,6 +321,68 @@ impl Default for GateEvidence {
     }
 }
 
+/// Schema identifier of the `mothercoreRtEquivalence` block emitted by
+/// `audit_gates.ps1` on G2.
+pub const MOTHERCORE_RT_EQUIVALENCE_SCHEMA: &str = "mothercore-rt-v1";
+
+/// Typed view of the G2 `mothercoreRtEquivalence` block (schema
+/// `mothercore-rt-v1`) that `audit_gates.ps1` records as evidence.
+///
+/// Canonical field names mirror the producer block. Serde aliases accept
+/// the raw log-token names (`updates_without_source=…`,
+/// `instance_misses=…`, …) and the snake_case form of `rtMemoryMaxMb`, so
+/// gate-receipt JSON and parity-auditor counter maps decode into one type.
+/// The parity-auditor legacy `sum_*` / `peak_*` keys are sums/peaks with
+/// different semantics and are deliberately not aliased onto the `*_max`
+/// fields; the parser emits the canonical `*_max` keys alongside them.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct MothercoreRtEquivalence {
+    #[serde(default)]
+    pub schema: String,
+    #[serde(default, alias = "updates_without_source")]
+    pub updates_without_source_max: u64,
+    #[serde(default, alias = "copies_without_source")]
+    pub copies_without_source_max: u64,
+    #[serde(default, alias = "dispatches_dropped_not_ready")]
+    pub dispatches_dropped_not_ready_max: u64,
+    #[serde(default, alias = "title_failed_allocations")]
+    pub title_failed_allocations_max: u64,
+    #[serde(default, alias = "instance_misses")]
+    pub instance_misses_max: u64,
+    #[serde(default)]
+    pub refused_bad: u64,
+    #[serde(rename = "rtMemoryMaxMb", alias = "rt_memory_max_mb", default)]
+    pub rt_memory_max_mb: f64,
+    #[serde(rename = "equivalenceAllZero", alias = "equivalence_all_zero", default)]
+    pub equivalence_all_zero: bool,
+    #[serde(default)]
+    pub note: String,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+impl MothercoreRtEquivalence {
+    /// Decode from a JSON value (for example the `mothercoreRtEquivalence`
+    /// entry of a decoded gate receipt, or a counter map). Returns `None`
+    /// when the value is not an object that decodes into this shape.
+    pub fn from_value(value: &Value) -> Option<Self> {
+        if !value.is_object() {
+            return None;
+        }
+        serde_json::from_value(value.clone()).ok()
+    }
+
+    /// True when every equivalence counter is zero.
+    pub fn is_all_zero(&self) -> bool {
+        self.updates_without_source_max == 0
+            && self.copies_without_source_max == 0
+            && self.dispatches_dropped_not_ready_max == 0
+            && self.title_failed_allocations_max == 0
+            && self.instance_misses_max == 0
+            && self.refused_bad == 0
+    }
+}
+
 /// Receipt emitted by Module 2 (`parity-auditor`) for a run.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct ParityReceipt {
@@ -383,5 +445,69 @@ impl DirtyParityManifest {
             pc_info,
             created_at,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn mothercore_equivalence_decodes_canonical_and_alias_names() {
+        // Canonical producer (audit_gates.ps1) block shape.
+        let canonical = json!({
+            "schema": "mothercore-rt-v1",
+            "updates_without_source_max": 0,
+            "copies_without_source_max": 0,
+            "dispatches_dropped_not_ready_max": 2,
+            "title_failed_allocations_max": 0,
+            "instance_misses_max": 4,
+            "refused_bad": 1,
+            "rtMemoryMaxMb": 1212.75,
+            "equivalenceAllZero": false,
+            "note": "n"
+        });
+        let eq = MothercoreRtEquivalence::from_value(&canonical).expect("canonical decodes");
+        assert_eq!(eq.schema, MOTHERCORE_RT_EQUIVALENCE_SCHEMA);
+        assert_eq!(eq.dispatches_dropped_not_ready_max, 2);
+        assert_eq!(eq.instance_misses_max, 4);
+        assert_eq!(eq.refused_bad, 1);
+        assert_eq!(eq.rt_memory_max_mb, 1212.75);
+        assert!(!eq.equivalence_all_zero);
+        assert!(!eq.is_all_zero());
+
+        // Raw log-token names and snake_case rt memory alias onto the same fields.
+        let aliased = json!({
+            "schema": "mothercore-rt-v1",
+            "updates_without_source": 3,
+            "copies_without_source": 1,
+            "dispatches_dropped_not_ready": 2,
+            "title_failed_allocations": 5,
+            "instance_misses": 4,
+            "refused_bad": 0,
+            "rt_memory_max_mb": 10.5,
+            "equivalence_all_zero": false
+        });
+        let eq = MothercoreRtEquivalence::from_value(&aliased).expect("alias decodes");
+        assert_eq!(eq.updates_without_source_max, 3);
+        assert_eq!(eq.copies_without_source_max, 1);
+        assert_eq!(eq.title_failed_allocations_max, 5);
+        assert_eq!(eq.rt_memory_max_mb, 10.5);
+
+        // Serializing emits the canonical producer names.
+        let out = serde_json::to_value(&eq).expect("serializes");
+        assert_eq!(out["updates_without_source_max"], json!(3));
+        assert_eq!(out["rtMemoryMaxMb"], json!(10.5));
+        assert!(out.get("rt_memory_max_mb").is_none());
+
+        // Null / non-object evidence (e.g. hosts with no equivalence block) is None.
+        assert!(MothercoreRtEquivalence::from_value(&Value::Null).is_none());
+        let zero = MothercoreRtEquivalence {
+            schema: MOTHERCORE_RT_EQUIVALENCE_SCHEMA.to_string(),
+            equivalence_all_zero: true,
+            ..Default::default()
+        };
+        assert!(zero.is_all_zero());
     }
 }

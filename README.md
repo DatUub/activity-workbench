@@ -13,7 +13,7 @@ Crates and binaries:
 | `crates/workbench-cli` | `activity-workbench-cli` | `scrub`, `scan`, `draft build/list/send/batch-send`, `status`, `hw-probe`, `pack-7z`, `run` |
 | `crates/workbench-ui` | `activity-workbench` | Dark-mode `iced` 0.14 GUI with five tabs: Assignments & Run, Scrubbed Drafts, Dirty / Failed Runs, Gates & Results, Settings & Pairing |
 
-The Gates & Results tab consumes gate-receipt schema v1 (`activity/gate-receipt`) with legacy fallback for unversioned receipts.
+The Gates & Results tab consumes gate-receipt schema v1 (`activity/gate-receipt`) with legacy fallback for unversioned receipts. The v1 definition home is `schemas/gate_receipt.schema.json` (JSON Schema 2020-12), with golden fixtures in `schemas/fixtures/`.
 
 `assets/fairbench-kit/director` is excluded from the workspace: it is a
 standalone injected-DLL build (`rustc --crate-type cdylib` via `build.ps1`),
