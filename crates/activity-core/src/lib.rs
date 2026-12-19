@@ -4,9 +4,11 @@
 //! Contains zero Discord, SQL, HTTP client, GUI, or Windows-only dependencies.
 
 pub mod archive7z;
+pub mod build_pin;
 pub mod coverage;
 pub mod gate_receipt;
 pub mod hardware;
+pub mod mod_manifest;
 pub mod port_manifest;
 pub mod scoring;
 pub mod scrub;
@@ -23,6 +25,13 @@ pub use gate_receipt::{
     decode_gate_receipt, display_status, GateEntryView, GateParityV1, GateReceipt,
     GateReceiptEntryV1, GateReceiptGatesV1, GateReceiptV1, GATE_MANUAL_REVIEW_NOTE,
     GATE_RECEIPT_SCHEMA, GATE_RECEIPT_SCHEMA_VERSION, MANUAL_REVIEW_NOTE,
+};
+pub use build_pin::{
+    is_valid_http_url, BuildPin, BuildPinError, SaveMigrationState,
+};
+pub use mod_manifest::{
+    compute_mod_manifest_fingerprint, is_valid_mod_id, is_valid_sha256_hex, load_mod_manifest_file,
+    normalize_sha256_hex, ModFrameworkRequirement, ModManifest, ModManifestError,
 };
 pub use hardware::{
     classify_hw_mismatch, detect_hardware_mismatch, expand_console_list, infer_gpu_vendor,

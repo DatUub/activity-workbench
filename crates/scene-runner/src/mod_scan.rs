@@ -1,16 +1,33 @@
-//! Read-only pre-flight scanner for `truekeys`, stray DLL/ASI mods, and
-//! leftover `virage.dll` / `BenchFlight.asi` files.
+//! Read-only pre-flight scanner for `truekeys`, `vicerpf-modloader`,
+//! `or_loader`, stray DLL/ASI mods, and leftover `virage.dll` /
+//! `BenchFlight.asi` files.
 //!
 //! Strictly read-only: never creates, edits, or deletes anything inside
 //! `game_dir`.
+//!
+//! Detection rules added for `vicerpf-modloader`, spec-inspired only:
+//! the loader file `vicerpf_mods.dll`, the `mods\rpf` and `mods\loose`
+//! directory trees under a `mods` directory, and the log file
+//! `vicerpf_mods.log`. Any hit is blocking on official runs, exactly
+//! like `truekeys`, because the loader redirects what the title reads.
+//!
+//! `or_loader.dll` is recorded as a collision-risk warning only. It
+//! shares the loose-file `mods` space, so two loaders can fight over
+//! the same file, but a lone `or_loader.dll` does not block a run. If
+//! it appears together with `truekeys`, `vicerpf`, a leftover
+//! `virage.dll`, or any stray mod, those hits block the run as before.
 
 use crate::adapter::ModScanReport;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const TRUEKEYS_LOADER_DLL: &str = "amd_fidelityfx_loader_xbox.dll";
 const TRUEKEYS_SIZE_THRESHOLD: u64 = 64 * 1024;
 const MAX_SIGNATURE_READ_BYTES: u64 = 4 * 1024 * 1024;
+const VICERPF_LOADER_DLL: &str = "vicerpf_mods.dll";
+const VICERPF_LOG: &str = "vicerpf_mods.log";
+const OR_LOADER_DLL: &str = "or_loader.dll";
+const VICERPF_TREE_SEGMENTS: [&str; 2] = ["rpf", "loose"];
 
 fn contains_ascii_bytes(haystack: &[u8], needle: &[u8]) -> bool {
     if needle.is_empty() || haystack.len() < needle.len() {
@@ -43,10 +60,47 @@ fn check_loader_dll_signature(path: &Path) -> Option<String> {
     None
 }
 
+fn is_named_mods_dir(path: &Path) -> bool {
+    path.file_name()
+        .map(|name| name.to_string_lossy().eq_ignore_ascii_case("mods"))
+        .unwrap_or(false)
+}
+
+/// Candidate `mods` roots whose `rpf` and `loose` subtrees are a
+/// `vicerpf-modloader` fingerprint: `game_dir\mods`, `exe_dir\mods`,
+/// the optional `mods_dir`, and any scanned root that is itself
+/// named `mods`.
+fn mods_roots(
+    game_dir: &Path,
+    exe_dir: &Path,
+    mods_dir: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    let mut push = |path: PathBuf| {
+        if path.is_dir() && !roots.contains(&path) {
+            roots.push(path);
+        }
+    };
+    push(game_dir.join("mods"));
+    push(exe_dir.join("mods"));
+    if let Some(md) = mods_dir {
+        push(md.join("mods"));
+        push(md.to_path_buf());
+    }
+    if is_named_mods_dir(game_dir) {
+        push(game_dir.to_path_buf());
+    }
+    if is_named_mods_dir(exe_dir) {
+        push(exe_dir.to_path_buf());
+    }
+    roots
+}
+
 /// Scan `game_dir`, `exe_dir`, and optional `mods_dir` without modifying files.
 ///
 /// Official runs (`allow_diagnostic_mods = false`) set `blocking_violation = true`
-/// when `truekeys`, stray mods, or leftover `virage.dll` are found.
+/// when `truekeys`, `vicerpf`, stray mods, or leftover `virage.dll` are
+/// found. A lone `or_loader.dll` is a warning only and never blocks.
 pub fn scan_mods_read_only(
     game_dir: &Path,
     exe_dir: &Path,
@@ -78,6 +132,31 @@ pub fn scan_mods_read_only(
                 }
             }
         }
+        // vicerpf-modloader and or_loader artifacts sitting in the game
+        // folder, next to the title executable.
+        if game_dir.join(VICERPF_LOADER_DLL).is_file() {
+            report.vicerpf_detected = true;
+            report.vicerpf_markers.push(VICERPF_LOADER_DLL.to_string());
+        }
+        if game_dir.join(VICERPF_LOG).is_file() {
+            report.vicerpf_detected = true;
+            report.vicerpf_markers.push(VICERPF_LOG.to_string());
+        }
+        if game_dir.join(OR_LOADER_DLL).is_file() {
+            report.or_loader_detected = true;
+            report.or_loader_markers.push(OR_LOADER_DLL.to_string());
+        }
+    }
+
+    // 1b. Check `mods` trees for the `rpf` and `loose` subtrees that
+    // vicerpf-modloader uses for rebuilt archives and loose files.
+    for root in mods_roots(game_dir, exe_dir, mods_dir) {
+        for segment in VICERPF_TREE_SEGMENTS {
+            if root.join(segment).is_dir() {
+                report.vicerpf_detected = true;
+                report.vicerpf_markers.push(format!("mods/{segment}"));
+            }
+        }
     }
 
     // 2. Check exe_dir and optional mods_dir for leftover virage / stray ASI/DLLs.
@@ -106,23 +185,44 @@ pub fn scan_mods_read_only(
             }
             let name = entry.file_name().to_string_lossy().to_string();
             let low = name.to_ascii_lowercase();
+            if low == VICERPF_LOADER_DLL || low == VICERPF_LOG {
+                // Recorded as a vicerpf hit, not as a stray. The
+                // blocking flag below treats it like truekeys.
+                report.vicerpf_detected = true;
+                report.vicerpf_markers.push(low);
+                continue;
+            }
+            if low == OR_LOADER_DLL {
+                // Collision-risk warning only. Kept out of stray_dlls so
+                // a lone or_loader.dll never blocks a run by itself.
+                report.or_loader_detected = true;
+                report.or_loader_markers.push(low);
+                continue;
+            }
             if low == "virage.dll" || low == "benchflight.asi" {
                 report.leftover_virage_dll = true;
                 report.stray_dlls.push(name);
                 continue;
             }
-            if is_mods_dir && (low.ends_with(".dll") || low.ends_with(".asi")) {
-                report.stray_dlls.push(name);
-            } else if !is_mods_dir && low.ends_with(".asi") {
+            if low.ends_with(".asi") || (is_mods_dir && low.ends_with(".dll")) {
                 report.stray_dlls.push(name);
             }
         }
     }
     report.stray_dlls.sort();
     report.stray_dlls.dedup();
+    report.vicerpf_markers.sort();
+    report.vicerpf_markers.dedup();
+    report.or_loader_markers.sort();
+    report.or_loader_markers.dedup();
 
-    let has_violation =
-        report.truekeys_detected || report.leftover_virage_dll || !report.stray_dlls.is_empty();
+    // or_loader_detected is deliberately absent here. A lone or_loader
+    // is a warning. Combined with any hit below, the run still blocks
+    // on that other hit, and the warning stays in the report.
+    let has_violation = report.truekeys_detected
+        || report.vicerpf_detected
+        || report.leftover_virage_dll
+        || !report.stray_dlls.is_empty();
     report.blocking_violation = has_violation && !allow_diagnostic_mods;
     report
 }

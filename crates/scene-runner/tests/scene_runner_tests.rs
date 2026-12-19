@@ -4,7 +4,7 @@ use scene_runner::{
     log_byte_offset, parse_benchflight_slice, parse_presentmon_csv, parse_virage_run_json,
     prepare_xel_profile, scan_mods_read_only, slice_benchflight_log, write_xel_stop_file,
     AttachStrategy, BootVerdict, ConsoleProfile, FocusSample, IssueSeverity, PortFamily,
-    RunContext, RunPhase, RunnerError,
+    RunContext, RunPhase, RunnerError, ViragePin, ViragePinError,
 };
 use std::path::PathBuf;
 
@@ -178,6 +178,109 @@ fn mod_scan_detects_truekeys_stray_dlls_and_leftover_virage() {
     let diag = scan_mods_read_only(&game_dir, &exe_dir, Some(&mods_dir), true);
     assert!(diag.truekeys_detected);
     assert!(!diag.blocking_violation);
+}
+
+#[test]
+fn mod_scan_detects_vicerpf_fingerprints_and_blocks_official_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let game_dir = dir.path().join("game");
+    let exe_dir = dir.path().join("exe");
+    let mods_dir = exe_dir.join("mods");
+    std::fs::create_dir_all(game_dir.join("mods").join("loose")).unwrap();
+    std::fs::create_dir_all(mods_dir.join("rpf")).unwrap();
+    std::fs::write(exe_dir.join("vicerpf_mods.dll"), b"stub").unwrap();
+    std::fs::write(game_dir.join("vicerpf_mods.log"), b"log").unwrap();
+
+    let blocked = scan_mods_read_only(&game_dir, &exe_dir, Some(&mods_dir), false);
+    assert!(blocked.vicerpf_detected);
+    assert!(blocked.vicerpf_markers.iter().any(|m| m == "vicerpf_mods.dll"));
+    assert!(blocked.vicerpf_markers.iter().any(|m| m == "vicerpf_mods.log"));
+    assert!(blocked.vicerpf_markers.iter().any(|m| m == "mods/rpf"));
+    assert!(blocked.vicerpf_markers.iter().any(|m| m == "mods/loose"));
+    assert!(blocked.blocking_violation);
+
+    let diag = scan_mods_read_only(&game_dir, &exe_dir, Some(&mods_dir), true);
+    assert!(diag.vicerpf_detected);
+    assert!(!diag.blocking_violation);
+}
+
+#[test]
+fn mod_scan_or_loader_is_warning_only_unless_combined() {
+    let dir = tempfile::tempdir().unwrap();
+    let game_dir = dir.path().join("game");
+    let exe_dir = dir.path().join("exe");
+    let mods_dir = dir.path().join("mods");
+    std::fs::create_dir_all(&game_dir).unwrap();
+    std::fs::create_dir_all(&exe_dir).unwrap();
+    std::fs::create_dir_all(&mods_dir).unwrap();
+    std::fs::write(mods_dir.join("or_loader.dll"), b"stub").unwrap();
+
+    let lone = scan_mods_read_only(&game_dir, &exe_dir, Some(&mods_dir), false);
+    assert!(lone.or_loader_detected);
+    assert!(lone.or_loader_markers.iter().any(|m| m == "or_loader.dll"));
+    assert!(!lone.blocking_violation, "lone or_loader must not block");
+    assert!(!lone.stray_dlls.iter().any(|s| s == "or_loader.dll"));
+
+    std::fs::write(mods_dir.join("trainer.asi"), b"stub").unwrap();
+    let combined = scan_mods_read_only(&game_dir, &exe_dir, Some(&mods_dir), false);
+    assert!(combined.or_loader_detected);
+    assert!(combined.blocking_violation, "stray mod blocks the combined run");
+
+    let clean = tempfile::tempdir().unwrap();
+    let empty_game = clean.path().join("game");
+    let empty_exe = clean.path().join("exe");
+    std::fs::create_dir_all(&empty_game).unwrap();
+    std::fs::create_dir_all(&empty_exe).unwrap();
+    let report = scan_mods_read_only(&empty_game, &empty_exe, None, false);
+    assert!(!report.vicerpf_detected);
+    assert!(!report.or_loader_detected);
+    assert!(!report.blocking_violation);
+}
+
+#[test]
+fn virage_pin_validates_and_refuses_cross_version_or_track() {
+    let pin = ViragePin {
+        version: "0.7.2".to_string(),
+        zip_sha256: "aa".repeat(32),
+        dll_sha256: "bb".repeat(32),
+        runner_sha256: "cc".repeat(32),
+        track_sha256: "dd".repeat(32),
+    };
+    pin.validate().unwrap();
+    pin.check_compatible_with(&pin.clone()).unwrap();
+
+    let upper = ViragePin {
+        zip_sha256: "AA".repeat(32),
+        ..pin.clone()
+    };
+    upper.check_compatible_with(&pin).unwrap();
+
+    let other_version = ViragePin {
+        version: "dev-v1".to_string(),
+        ..pin.clone()
+    };
+    assert!(matches!(
+        pin.check_compatible_with(&other_version),
+        Err(ViragePinError::VersionMismatch { .. })
+    ));
+
+    let other_track = ViragePin {
+        track_sha256: "ee".repeat(32),
+        ..pin.clone()
+    };
+    assert!(matches!(
+        pin.check_compatible_with(&other_track),
+        Err(ViragePinError::HashMismatch { field: "track_sha256", .. })
+    ));
+
+    let bad = ViragePin {
+        dll_sha256: "nope".to_string(),
+        ..pin.clone()
+    };
+    assert!(matches!(
+        bad.validate(),
+        Err(ViragePinError::InvalidSha256 { field: "dll_sha256", .. })
+    ));
 }
 
 #[test]

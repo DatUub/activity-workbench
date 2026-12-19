@@ -157,6 +157,21 @@ pub struct ModScanReport {
     pub stray_dlls: Vec<String>,
     pub leftover_virage_dll: bool,
     pub blocking_violation: bool,
+    /// A `vicerpf-modloader` fingerprint was found. Like `truekeys`, a
+    /// hit here sets `blocking_violation` on official runs because the
+    /// loader redirects archive and loose-file reads.
+    #[serde(default)]
+    pub vicerpf_detected: bool,
+    #[serde(default)]
+    pub vicerpf_markers: Vec<String>,
+    /// `or_loader.dll` was found. This is a collision-risk warning only:
+    /// a lone hit never sets `blocking_violation` by itself. When it
+    /// appears together with `truekeys`, `vicerpf`, a leftover
+    /// `virage.dll`, or stray mods, those hits block the run.
+    #[serde(default)]
+    pub or_loader_detected: bool,
+    #[serde(default)]
+    pub or_loader_markers: Vec<String>,
 }
 
 /// Privacy-safe foreground sample: strictly ZERO window titles recorded.

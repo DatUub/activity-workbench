@@ -24,5 +24,5 @@ pub use process_tree::{
 pub use virage_proc::{
     build_virage_env, clear_stale_marker, invoke_verify, log_byte_offset,
     parse_benchflight_slice, parse_virage_run_json, prepare_xel_profile, slice_benchflight_log,
-    VerifyOutput, VirageRunSummary,
+    VerifyOutput, ViragePin, ViragePinError, VirageRunSummary,
 };

@@ -1,9 +1,11 @@
 use activity_core::telemetry::{DirtyParityManifest, PcInfo};
 use parity_auditor::{
-    audit_parity, classify_missing_artifacts, extract_settings_from_run_json,
-    format_receipt_markdown, pack_dirty_parity_7z, parse_readback_line, parser_for_family,
-    write_ini_overrides, write_toml_overrides, ArtifactAbsenceCause, AuditInput,
-    ConsoleParityProfile, ParserInput,
+    audit_parity, check_declared_hashes, check_declared_mod_files, classify_missing_artifacts,
+    extract_settings_from_run_json, findings_from_scan_evidence, format_receipt_markdown,
+    mod_contamination_to_lossy_shortcuts, pack_dirty_parity_7z, parse_readback_line,
+    parser_for_family, sha256_hex, write_ini_overrides, write_toml_overrides,
+    ArtifactAbsenceCause, AuditInput, ConsoleParityProfile, ModContaminationKind,
+    ModContaminationSeverity, ModScanEvidence, ParserInput,
 };
 use serde_json::json;
 use sevenz_rust2::{ArchiveReader, Password};
@@ -196,6 +198,80 @@ fn enforcer_readback_ini_toml_lossy_shortcuts_and_absence_classification() {
     write_toml_overrides(&toml_path, &tkv).unwrap();
     let toml_out = std::fs::read_to_string(&toml_path).unwrap();
     assert!(toml_out.contains("hw_rt = true") && toml_out.contains("width = 3840"));
+}
+
+#[test]
+fn scan_evidence_becomes_blocking_findings_and_or_loader_warning() {
+    let evidence = ModScanEvidence {
+        vicerpf_detected: true,
+        vicerpf_markers: vec!["vicerpf_mods.dll".to_string(), "mods/rpf".to_string()],
+        or_loader_detected: true,
+        or_loader_markers: vec!["or_loader.dll".to_string()],
+        stray_dlls: vec!["trainer.asi".to_string()],
+        ..Default::default()
+    };
+    let findings = findings_from_scan_evidence(&evidence);
+    let vicerpf = findings
+        .iter()
+        .find(|f| f.kind == ModContaminationKind::VicerpfModloader)
+        .expect("vicerpf finding");
+    assert_eq!(vicerpf.code, "vicerpf_modloader_detected");
+    assert_eq!(vicerpf.severity, ModContaminationSeverity::Blocking);
+    assert!(vicerpf.evidence.contains("vicerpf_mods.dll"));
+
+    let or_loader = findings
+        .iter()
+        .find(|f| f.kind == ModContaminationKind::OrLoaderCollisionRisk)
+        .expect("or_loader finding");
+    assert_eq!(or_loader.code, "or_loader_collision_risk");
+    assert_eq!(or_loader.severity, ModContaminationSeverity::Warning);
+
+    assert!(findings
+        .iter()
+        .any(|f| f.kind == ModContaminationKind::StrayDll && f.evidence == "trainer.asi"));
+
+    let shortcuts = mod_contamination_to_lossy_shortcuts(&findings);
+    assert!(shortcuts.iter().any(|s| s.code == "vicerpf_modloader_detected"));
+    assert!(shortcuts.iter().any(|s| s.code == "or_loader_collision_risk"));
+
+    let clean = findings_from_scan_evidence(&ModScanEvidence::default());
+    assert!(clean.is_empty());
+}
+
+#[test]
+fn declared_mod_hash_mismatch_and_missing_file_are_findings() {
+    use activity_core::mod_manifest::parse_mod_manifest_bytes;
+
+    let entry_bytes = b"tweaks-entry-bytes";
+    let good_sha = sha256_hex(entry_bytes);
+    let manifest_json = format!(
+        r##"{{
+        "id": "tweaks",
+        "version": "1.0",
+        "framework": {{"name": "scripthook-vi"}},
+        "entry": "tweaks.asi",
+        "sha256": "{good_sha}"
+    }}"##
+    );
+    let manifest = parse_mod_manifest_bytes(manifest_json.as_bytes()).unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("tweaks.asi"), entry_bytes).unwrap();
+    assert!(check_declared_mod_files(std::slice::from_ref(&manifest), dir.path()).is_empty());
+
+    std::fs::write(dir.path().join("tweaks.asi"), b"tampered-bytes").unwrap();
+    let findings = check_declared_mod_files(std::slice::from_ref(&manifest), dir.path());
+    assert_eq!(findings.len(), 1);
+    assert_eq!(findings[0].kind, ModContaminationKind::DeclaredHashMismatch);
+    assert_eq!(findings[0].code, "declared_mod_hash_mismatch");
+    assert_eq!(findings[0].severity, ModContaminationSeverity::Blocking);
+    assert_eq!(findings[0].mod_id.as_deref(), Some("tweaks"));
+    assert!(findings[0].evidence.contains(&good_sha));
+
+    let missing = check_declared_hashes(&[manifest], &BTreeMap::new());
+    assert_eq!(missing.len(), 1);
+    assert_eq!(missing[0].kind, ModContaminationKind::DeclaredFileMissing);
+    assert_eq!(missing[0].code, "declared_mod_missing");
 }
 
 #[test]

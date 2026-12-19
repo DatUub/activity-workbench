@@ -6,6 +6,7 @@ use crate::adapter::{
     clean_inherited_env, BenchFlightSliceSummary, BootVerdict, LaunchPlan, RunContext, RunPhase,
     RunnerError,
 };
+use activity_core::mod_manifest::{is_valid_sha256_hex, normalize_sha256_hex};
 use activity_core::port_manifest::PortSettings;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -279,6 +280,118 @@ pub struct VerifyOutput {
     pub exit_code: Option<i32>,
     pub stdout: String,
     pub stderr: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ViragePinError {
+    MissingVersion,
+    InvalidVersion(String),
+    InvalidSha256 { field: &'static str, value: String },
+    VersionMismatch { expected: String, actual: String },
+    HashMismatch {
+        field: &'static str,
+        expected: String,
+        actual: String,
+    },
+}
+
+impl std::fmt::Display for ViragePinError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::MissingVersion => write!(f, "VIrage pin missing version"),
+            Self::InvalidVersion(v) => write!(f, "VIrage pin invalid version: {v:?}"),
+            Self::InvalidSha256 { field, value } => {
+                write!(f, "VIrage pin {field} must be 64 hex chars: {value:?}")
+            }
+            Self::VersionMismatch { expected, actual } => {
+                write!(f, "VIrage pin version mismatch: expected {expected}, actual {actual}")
+            }
+            Self::HashMismatch {
+                field,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "VIrage pin {field} mismatch: expected {expected}, actual {actual}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ViragePinError {}
+
+/// Hash pin for one pinned external `VIrage` release: the tool version
+/// plus the SHA-256 of the release zip, `virage.dll`, the runner exe,
+/// and the track file. Library type only. No upstream hash is baked in,
+/// and no existing launch helper changes behavior because of this type.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViragePin {
+    pub version: String,
+    pub zip_sha256: String,
+    pub dll_sha256: String,
+    pub runner_sha256: String,
+    pub track_sha256: String,
+}
+
+impl ViragePin {
+    const HASH_FIELDS: [&'static str; 4] = ["zip_sha256", "dll_sha256", "runner_sha256", "track_sha256"];
+
+    fn hash_field(&self, field: &str) -> &str {
+        match field {
+            "zip_sha256" => &self.zip_sha256,
+            "dll_sha256" => &self.dll_sha256,
+            "runner_sha256" => &self.runner_sha256,
+            _ => &self.track_sha256,
+        }
+    }
+
+    /// Validate the version text and the four sha256 hex shapes.
+    pub fn validate(&self) -> Result<(), ViragePinError> {
+        if self.version.trim().is_empty() {
+            return Err(ViragePinError::MissingVersion);
+        }
+        if self.version.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return Err(ViragePinError::InvalidVersion(self.version.clone()));
+        }
+        for field in Self::HASH_FIELDS {
+            let value = self.hash_field(field);
+            if !is_valid_sha256_hex(value) {
+                return Err(ViragePinError::InvalidSha256 {
+                    field,
+                    value: value.to_string(),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Refuse a comparison across pins. Errors when the versions
+    /// differ, or when any pinned hash differs, including the track
+    /// hash. Hash compares are case-insensitive on the hex shape.
+    pub fn check_compatible_with(&self, other: &ViragePin) -> Result<(), ViragePinError> {
+        self.validate()?;
+        other.validate()?;
+        if self.version.trim() != other.version.trim() {
+            return Err(ViragePinError::VersionMismatch {
+                expected: self.version.trim().to_string(),
+                actual: other.version.trim().to_string(),
+            });
+        }
+        for field in Self::HASH_FIELDS {
+            let expected = normalize_sha256_hex(self.hash_field(field))
+                .expect("validate above guarantees the hex shape");
+            let actual = normalize_sha256_hex(other.hash_field(field))
+                .expect("validate above guarantees the hex shape");
+            if expected != actual {
+                return Err(ViragePinError::HashMismatch {
+                    field,
+                    expected,
+                    actual,
+                });
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Invoke external `BenchFlightRunner.exe verify <target>`.
