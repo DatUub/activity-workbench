@@ -1,7 +1,8 @@
 //! activity-workbench GUI (pure-Rust, iced 0.14 Elm/MVU shell).
 //!
-//! Four tabs: Assignments & Run, Scrubbed Drafts, Dirty / Failed Runs,
-//! Settings & Pairing (with the pre-link Transparency Modal).
+//! Five tabs: Assignments & Run, Scrubbed Drafts, Dirty / Failed Runs,
+//! Gates & Results, Settings & Pairing (with the pre-link Transparency
+//! Modal).
 //! All network, disk-heavy, probe, and subprocess work runs through
 //! `iced::Task` + `spawn_blocking`, never on the update/view path.
 //! Zero sockets open until `connect_activity` and
@@ -24,6 +25,8 @@ use workbench_core::client::{ActivityClient, AssignmentsResponse, HealthResponse
 use workbench_core::drafts::{
     batch_send_pending, build_draft, send_draft, BuildOptions, Draft, DraftQueue, DraftStatus,
 };
+use workbench_core::gate_receipt::{display_status, GateEntryView, GATE_MANUAL_REVIEW_NOTE};
+use workbench_core::runs::{list_gate_runs, load_gate_run, GateRunListing, LoadedGateRun};
 use workbench_core::settings::Settings;
 use workbench_core::telemetry::HwProbeSnapshot;
 
@@ -32,6 +35,7 @@ enum Tab {
     AssignmentsRun,
     Drafts,
     Dirty,
+    Gates,
     Settings,
 }
 
@@ -102,6 +106,8 @@ enum Message {
     // Result messages from background tasks.
     DraftsLoaded(Vec<Draft>),
     DirtyRunsLoaded(Vec<DirtyRun>),
+    GateRunsLoaded(Vec<GateRunListing>),
+    GateRunLoaded(Result<LoadedGateRun, String>),
     HwProbeReady(Result<HwProbeSnapshot, String>),
     HealthChecked(Result<HealthResponse, String>),
     AssignmentsLoaded(Result<AssignmentsResponse, String>),
@@ -119,6 +125,8 @@ enum Message {
     RefreshAssignments,
     RefreshDrafts,
     RefreshDirtyRuns,
+    RefreshGateRuns,
+    SelectGateRun(String),
     TestHealth,
     RunHwProbe,
     SubmitPair,
@@ -218,6 +226,48 @@ fn status_color(s: &DraftStatus) -> Color {
         DraftStatus::QuarantinedPii => Color::from_rgb8(210, 70, 60),
         DraftStatus::HardwareMismatch => Color::from_rgb8(210, 110, 40),
         DraftStatus::DeadExpired => Color::from_rgb8(120, 120, 130),
+    }
+}
+
+/// Badge colour for a gate/overall display status (already uppercased
+/// by the receipt layer or uppercased here for overall values).
+fn gate_status_color(status: &str) -> Color {
+    match status.trim().to_ascii_uppercase().as_str() {
+        "PASS" => Color::from_rgb8(35, 95, 55),
+        "FAIL" | "REJECT" => Color::from_rgb8(165, 35, 30),
+        "MANUAL" => Color::from_rgb8(170, 100, 25),
+        "HOLD" => Color::from_rgb8(120, 95, 25),
+        _ => Color::from_rgb8(90, 90, 100),
+    }
+}
+
+fn gate_run_overall_label(listing: &GateRunListing) -> String {
+    listing.overall.clone().unwrap_or_else(|| "-".to_string())
+}
+
+fn console_values_held_line(held: Option<bool>) -> String {
+    match held {
+        Some(true) => "consoleValuesHeld: true".to_string(),
+        Some(false) => "consoleValuesHeld: false".to_string(),
+        None => "consoleValuesHeld: unknown".to_string(),
+    }
+}
+
+fn gate_parity_line(
+    receipt_parity: Option<&(String, String)>,
+    fair_parity_status: Option<&str>,
+) -> String {
+    match receipt_parity {
+        Some((status, detail)) if !detail.trim().is_empty() => {
+            format!("parity: {status} - {}", detail.trim())
+        }
+        Some((status, _)) => format!("parity: {status}"),
+        None => match fair_parity_status {
+            Some(status) if !status.trim().is_empty() => {
+                format!("parity: {} (from fair.json; receipt parity not recorded)", status.trim())
+            }
+            _ => "parity: not recorded (legacy receipt)".to_string(),
+        },
     }
 }
 
@@ -530,6 +580,12 @@ struct AppState {
     queue: DraftQueue,
     drafts: Vec<Draft>,
     dirty_runs: Vec<DirtyRun>,
+    gate_runs: Vec<GateRunListing>,
+    selected_gate_run: Option<String>,
+    gate_run: Option<LoadedGateRun>,
+    gate_runs_loading: bool,
+    gate_run_loading: bool,
+    gate_runs_loaded: bool,
     selected_draft: Option<String>,
     selected_file: Option<String>,
     active_ops: BTreeSet<String>,
@@ -575,6 +631,12 @@ impl AppState {
             queue,
             drafts: Vec::new(),
             dirty_runs: Vec::new(),
+            gate_runs: Vec::new(),
+            selected_gate_run: None,
+            gate_run: None,
+            gate_runs_loading: false,
+            gate_run_loading: false,
+            gate_runs_loaded: false,
             selected_draft: None,
             selected_file: None,
             active_ops: BTreeSet::new(),
@@ -700,6 +762,54 @@ impl AppState {
             }
         }
         detect_kit()
+    }
+
+    /// Kit `logs/` directory holding per-run `gate_receipt.json` folders.
+    fn gate_logs_dir(&self) -> Option<PathBuf> {
+        self.effective_kit_path().map(|k| k.join("logs"))
+    }
+
+    fn refresh_gate_runs_task(&mut self) -> Task<Message> {
+        if self.gate_runs_loading {
+            return Task::none();
+        }
+        self.gate_runs_loading = true;
+        self.active_ops.insert("list-gates".to_string());
+        let logs_dir = self.gate_logs_dir();
+        Task::perform(
+            blocking(move || {
+                Ok::<Vec<GateRunListing>, String>(match &logs_dir {
+                    Some(dir) => list_gate_runs(dir),
+                    None => Vec::new(),
+                })
+            }),
+            |r: Result<Vec<GateRunListing>, String>| {
+                Message::GateRunsLoaded(r.unwrap_or_default())
+            },
+        )
+    }
+
+    fn load_gate_run_task(&mut self, name: String) -> Task<Message> {
+        if self.gate_run_loading {
+            return Task::none();
+        }
+        let dir = match self.gate_runs.iter().find(|r| r.name == name) {
+            Some(r) => r.dir.clone(),
+            None => {
+                self.log(
+                    ToastKind::Warning,
+                    "gate run no longer listed; refresh the Gates tab",
+                );
+                return Task::none();
+            }
+        };
+        self.selected_gate_run = Some(name);
+        self.gate_run_loading = true;
+        self.active_ops.insert("load-gate".to_string());
+        Task::perform(
+            blocking(move || load_gate_run(&dir)),
+            Message::GateRunLoaded,
+        )
     }
 
     fn open_transparency(&mut self) {
@@ -1167,7 +1277,11 @@ impl AppState {
             }
             Message::TabSelected(tab) => {
                 self.active_tab = tab;
-                Task::none()
+                if tab == Tab::Gates && !self.gate_runs_loaded && !self.gate_runs_loading {
+                    self.refresh_gate_runs_task()
+                } else {
+                    Task::none()
+                }
             }
             Message::DraftsLoaded(list) => {
                 self.active_ops.remove("list-drafts");
@@ -1184,6 +1298,45 @@ impl AppState {
                 self.active_ops.remove("list-dirty");
                 self.dirty_runs = list;
                 Task::none()
+            }
+            Message::GateRunsLoaded(list) => {
+                self.active_ops.remove("list-gates");
+                self.gate_runs_loading = false;
+                self.gate_runs_loaded = true;
+                let selected_still_listed = self
+                    .selected_gate_run
+                    .as_ref()
+                    .map(|name| list.iter().any(|r| &r.name == name))
+                    .unwrap_or(false);
+                self.gate_runs = list;
+                if selected_still_listed {
+                    Task::none()
+                } else {
+                    self.selected_gate_run = None;
+                    self.gate_run = None;
+                    match self.gate_runs.first() {
+                        Some(first) => {
+                            let name = first.name.clone();
+                            self.load_gate_run_task(name)
+                        }
+                        None => Task::none(),
+                    }
+                }
+            }
+            Message::GateRunLoaded(result) => {
+                self.active_ops.remove("load-gate");
+                self.gate_run_loading = false;
+                match result {
+                    Ok(loaded) => {
+                        self.gate_run = Some(loaded);
+                        Task::none()
+                    }
+                    Err(e) => {
+                        self.gate_run = None;
+                        self.log(ToastKind::Error, format!("gate run load failed: {e}"));
+                        Task::none()
+                    }
+                }
             }
             Message::HwProbeReady(result) => {
                 self.active_ops.remove("hw-probe");
@@ -1363,6 +1516,8 @@ impl AppState {
             Message::RefreshAssignments => self.assignments_task(),
             Message::RefreshDrafts => self.refresh_drafts_task(),
             Message::RefreshDirtyRuns => self.refresh_dirty_task(),
+            Message::RefreshGateRuns => self.refresh_gate_runs_task(),
+            Message::SelectGateRun(name) => self.load_gate_run_task(name),
             Message::TestHealth => self.health_task(),
             Message::RunHwProbe => self.hw_probe_task(),
             Message::SubmitPair => self.pair_task(),
@@ -1579,6 +1734,7 @@ impl AppState {
             (Tab::AssignmentsRun, "Assignments & Run"),
             (Tab::Drafts, "Scrubbed Drafts"),
             (Tab::Dirty, "Dirty / Failed Runs"),
+            (Tab::Gates, "Gates & Results"),
             (Tab::Settings, "Settings & Pairing"),
         ] {
             let selected = self.active_tab == tab;
@@ -1637,6 +1793,7 @@ impl AppState {
             Tab::AssignmentsRun => self.assignments_view(),
             Tab::Drafts => self.drafts_view(),
             Tab::Dirty => self.dirty_view(),
+            Tab::Gates => self.gates_view(),
             Tab::Settings => self.settings_view(),
         });
         main = main.push(hrule());
@@ -2174,6 +2331,144 @@ impl AppState {
         col.into()
     }
 
+    fn gates_view(&self) -> Element<'_, Message> {
+        let logs_display = match self.gate_logs_dir() {
+            Some(p) => p.display().to_string(),
+            None => "assets/fairbench-kit/logs (kit not detected; set a kit path override in Settings)"
+                .to_string(),
+        };
+        let mut col = column![
+            text("Gates & Results").size(24),
+            hrule(),
+            row![
+                button("Refresh").on_press_maybe(if self.gate_runs_loading {
+                    None
+                } else {
+                    Some(Message::RefreshGateRuns)
+                }),
+                text(format!("logs dir: {logs_display}")).size(12),
+            ]
+            .spacing(8),
+        ]
+        .spacing(10)
+        .width(Length::Fill);
+
+        if self.gate_runs_loading && self.gate_runs.is_empty() {
+            col = col.push(text("Loading gate runs..."));
+        } else if self.gate_runs.is_empty() {
+            col = col.push(text(format!(
+                "No gate runs found under {logs_display}. Run FairBench first \
+                 (see Assignments & Run) so a gate_receipt.json is written, or \
+                 check the kit path override in Settings."
+            )));
+        } else {
+            // Left: run list (name + overall badge).
+            let mut left = column![text("Runs").size(16)].spacing(6).width(Length::Fixed(320.0));
+            for listing in &self.gate_runs {
+                let is_selected = self.selected_gate_run.as_deref() == Some(listing.name.as_str());
+                let overall_label = gate_run_overall_label(listing);
+                left = left.push(
+                    row![
+                        button(text(listing.name.as_str()).width(Length::Fill))
+                            .width(Length::Fill)
+                            .on_press(Message::SelectGateRun(listing.name.clone()))
+                            .style(move |theme: &Theme, status| {
+                                if is_selected {
+                                    iced::widget::button::primary(theme, status)
+                                } else {
+                                    iced::widget::button::secondary(theme, status)
+                                }
+                            }),
+                        badge(&overall_label, gate_status_color(&overall_label)),
+                    ]
+                    .spacing(8)
+                    .width(Length::Fill),
+                );
+            }
+
+            // Right: selected run detail.
+            let mut right = column![].spacing(8).width(Length::Fill);
+            match &self.gate_run {
+                Some(loaded) => {
+                    let receipt = &loaded.receipt;
+                    let overall_label = receipt.overall().unwrap_or_else(|| "-".to_string());
+                    let run_status_label = receipt
+                        .run_status()
+                        .or_else(|| loaded.run_summary_overall.clone())
+                        .unwrap_or_else(|| "-".to_string());
+                    let mut heading = row![
+                        badge(&overall_label, gate_status_color(&overall_label)),
+                        text(format!("runStatus: {run_status_label}")),
+                    ]
+                    .spacing(8);
+                    if receipt.is_legacy() {
+                        heading = heading.push(badge(
+                            "legacy receipt",
+                            Color::from_rgb8(90, 90, 100),
+                        ));
+                    }
+                    right = right.push(heading);
+                    let parity = receipt.parity();
+                    right = right
+                        .push(text(gate_parity_line(parity.as_ref(), loaded.parity_status.as_deref())));
+                    right = right.push(text(console_values_held_line(loaded.console_values_held)));
+                    if let Some(summary) = &loaded.run_summary_overall {
+                        right = right.push(
+                            text(format!("run_summary overall: {summary}")).size(12),
+                        );
+                    }
+                    let entries: Vec<GateEntryView> = receipt.gate_entries();
+                    let any_manual = entries.iter().any(|e| e.effective_manual_review);
+                    for entry in &entries {
+                        let disp = display_status(entry);
+                        let mut head_row = row![
+                            badge(&disp, gate_status_color(&disp)),
+                            text(entry.caption.clone()).size(15).width(Length::Fill),
+                        ]
+                        .spacing(8)
+                        .width(Length::Fill);
+                        if disp == "MANUAL" {
+                            head_row = head_row
+                                .push(text(format!("raw: {}", entry.status)).size(12));
+                        }
+                        let detail = if entry.detail.trim().is_empty() {
+                            "-".to_string()
+                        } else {
+                            entry.detail.clone()
+                        };
+                        let entry_col = column![
+                            head_row,
+                            text(detail)
+                                .width(Length::Fill)
+                                .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
+                        ]
+                        .spacing(4)
+                        .width(Length::Fill);
+                        right = right.push(card(entry_col));
+                    }
+                    if any_manual {
+                        right = right.push(
+                            text(GATE_MANUAL_REVIEW_NOTE)
+                                .size(12)
+                                .color(Color::from_rgb8(230, 180, 80)),
+                        );
+                    }
+                }
+                None => {
+                    if self.gate_run_loading {
+                        right = right.push(text("Loading gate run..."));
+                    } else {
+                        right = right.push(text("Select a run on the left."));
+                    }
+                }
+            }
+
+            let content = row![left, right].spacing(12).width(Length::Fill);
+            col = col.push(scrollable(content).height(Length::Fill).width(Length::Fill));
+        }
+        col.into()
+    }
+
     fn settings_view(&self) -> Element<'_, Message> {
         let mut col = column![].spacing(10).width(Length::Fill);
         let mut heading = row![text("Settings & Pairing").size(24)].spacing(10);
@@ -2473,7 +2768,7 @@ fn status_row_color(color: Color, label: &str) -> Element<'_, Message> {
         .into()
 }
 
-fn badge<'a>(label: &str, bg: Color) -> Element<'a, Message> {
+fn badge(label: &str, bg: Color) -> Element<'static, Message> {
     container(text(label.to_string()).color(Color::WHITE).size(12))
         .padding(4)
         .style(move |_| container::Style {
@@ -2502,6 +2797,73 @@ fn hrule() -> Element<'static, Message> {
             ..Default::default()
         })
         .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn listing(overall: Option<&str>) -> GateRunListing {
+        GateRunListing {
+            dir: PathBuf::from("logs/fairbench_x"),
+            name: "fairbench_x".to_string(),
+            overall: overall.map(|s| s.to_string()),
+            run_status: Some("COMPLETED".to_string()),
+            modified_unix: 1,
+        }
+    }
+
+    #[test]
+    fn console_values_held_line_formats_all_states() {
+        assert_eq!(console_values_held_line(Some(true)), "consoleValuesHeld: true");
+        assert_eq!(console_values_held_line(Some(false)), "consoleValuesHeld: false");
+        assert_eq!(console_values_held_line(None), "consoleValuesHeld: unknown");
+    }
+
+    #[test]
+    fn gate_parity_line_covers_receipt_fair_and_absent() {
+        let parity = ("PASS".to_string(), "all counters held".to_string());
+        assert_eq!(
+            gate_parity_line(Some(&parity), None),
+            "parity: PASS - all counters held"
+        );
+        let bare = ("HOLD".to_string(), String::new());
+        assert_eq!(gate_parity_line(Some(&bare), Some("PASS")), "parity: HOLD");
+        assert_eq!(
+            gate_parity_line(None, Some("PASS")),
+            "parity: PASS (from fair.json; receipt parity not recorded)"
+        );
+        assert_eq!(
+            gate_parity_line(None, None),
+            "parity: not recorded (legacy receipt)"
+        );
+    }
+
+    #[test]
+    fn gate_run_overall_label_and_status_colors() {
+        assert_eq!(gate_run_overall_label(&listing(Some("PASS"))), "PASS");
+        assert_eq!(gate_run_overall_label(&listing(None)), "-");
+        assert_ne!(gate_status_color("PASS"), gate_status_color("FAIL"));
+        assert_ne!(gate_status_color("MANUAL"), gate_status_color("HOLD"));
+        assert_eq!(gate_status_color("REJECT"), gate_status_color("FAIL"));
+        assert_eq!(gate_status_color("-"), gate_status_color("other"));
+    }
+
+    #[test]
+    fn gate_entry_line_inputs_display_manual() {
+        let entry = GateEntryView {
+            key: "G2".to_string(),
+            caption: "G2 RT Geometry".to_string(),
+            status: "HOLD".to_string(),
+            detail: "rt counters missing".to_string(),
+            manual_review_required: None,
+            effective_manual_review: true,
+            extra: Default::default(),
+        };
+        assert_eq!(display_status(&entry), "MANUAL");
+        assert_eq!(entry.status, "HOLD");
+        assert_eq!(gate_status_color(&display_status(&entry)), gate_status_color("MANUAL"));
+    }
 }
 
 fn main() -> iced::Result {

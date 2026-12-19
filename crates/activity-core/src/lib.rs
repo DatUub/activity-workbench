@@ -5,6 +5,7 @@
 
 pub mod archive7z;
 pub mod coverage;
+pub mod gate_receipt;
 pub mod hardware;
 pub mod port_manifest;
 pub mod scoring;
@@ -17,6 +18,11 @@ pub use coverage::{
     format_coverage_line, gate_penalty, open_consoles_for_setup, setup_needed_for_console,
     ActiveClaimRecord, BonusSlotProgress, BuildCoverageSpec, BuildCoverageSummary, ConsoleProgress,
     CountingTestRecord, TesterProfileSummary,
+};
+pub use gate_receipt::{
+    decode_gate_receipt, display_status, GateEntryView, GateParityV1, GateReceipt,
+    GateReceiptEntryV1, GateReceiptGatesV1, GateReceiptV1, GATE_MANUAL_REVIEW_NOTE,
+    GATE_RECEIPT_SCHEMA, GATE_RECEIPT_SCHEMA_VERSION, MANUAL_REVIEW_NOTE,
 };
 pub use hardware::{
     classify_hw_mismatch, detect_hardware_mismatch, expand_console_list, infer_gpu_vendor,
