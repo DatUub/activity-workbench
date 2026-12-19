@@ -421,48 +421,97 @@ fn collect_dir(dir: &Path, base: &Path, opts: &ScrubOptions, out: &mut Vec<Expan
     Ok(())
 }
 
+fn non_empty_str(v: &Value, keys: &[&str]) -> Option<String> {
+    for k in keys {
+        if let Some(s) = v.get(*k).and_then(|x| x.as_str()) {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Hardware info for a draft. `pc-info.json` (official kit layout) wins,
+/// but a FairBench result ZIP has no `pc-info.json`: it carries only
+/// `manifest.json` with `gpuName` / `gpuDriver` / `osBuild`. Those fields
+/// fill any still-empty slot (gpu = gpuName, driver = gpuDriver stored in
+/// the flattened `extra.driver` key the tester bot's FairBench converter
+/// emits, os = osBuild), plus the `systemSpecification` object some
+/// manifests embed. Nothing is invented: a field the source does not
+/// carry (cpu, ram, vram) stays empty/zero.
 fn extract_pc_info(files: &[ExpandedFile]) -> PcInfo {
+    let file_base = |name: &str| name.rsplit('/').next().unwrap_or(name).to_lowercase();
+    let mut pc = PcInfo::default();
     for f in files {
-        let base = f.name.rsplit('/').next().unwrap_or(&f.name).to_lowercase();
-        if base == "pc-info.json" {
+        if file_base(&f.name) == "pc-info.json" {
             if let Some(text) = &f.text {
                 if let Ok(v) = serde_json::from_str::<Value>(text) {
-                    return PcInfo::from_value(&v);
+                    pc = PcInfo::from_value(&v);
+                    break;
                 }
             }
         }
     }
-    // Fallback: manifest.json / results_screen.json hardware fields.
-    let mut pc = PcInfo::default();
+    // Fallback / fill-missing: manifest.json / results_screen.json fields.
     for f in files {
-        let base = f.name.rsplit('/').next().unwrap_or(&f.name).to_lowercase();
+        let base = file_base(&f.name);
         if base == "manifest.json" || base == "results_screen.json" {
             if let Some(text) = &f.text {
                 if let Ok(v) = serde_json::from_str::<Value>(text) {
-                    if let Some(gpu) = v.get("gpuName").or_else(|| v.get("gpu")).and_then(|x| x.as_str()) {
-                        pc.gpu = gpu.to_string();
+                    if pc.gpu.is_empty() {
+                        if let Some(gpu) = non_empty_str(&v, &["gpuName", "gpu"]) {
+                            pc.gpu = gpu;
+                        }
                     }
-                    if let Some(cpu) = v.get("cpu").and_then(|x| x.as_str()) {
-                        pc.cpu = cpu.to_string();
+                    if pc.cpu.is_empty() {
+                        if let Some(cpu) = non_empty_str(&v, &["cpu"]) {
+                            pc.cpu = cpu;
+                        }
                     }
-                    if let Some(os) = v.get("os").or_else(|| v.get("osBuild")).and_then(|x| x.as_str()) {
-                        pc.os = os.to_string();
+                    if pc.os.is_empty() {
+                        if let Some(os) = non_empty_str(&v, &["os", "osBuild"]) {
+                            pc.os = os;
+                        }
+                    }
+                    if !pc.extra.contains_key("driver") {
+                        if let Some(driver) =
+                            non_empty_str(&v, &["gpuDriver", "driver", "driverVersion", "driver_version"])
+                        {
+                            pc.extra.insert("driver".to_string(), Value::String(driver));
+                        }
                     }
                     if let Some(spec) = v.get("systemSpecification") {
-                        if let Some(gpu) = spec.get("GPU Model").and_then(|x| x.as_str()) {
-                            pc.gpu = gpu.to_string();
+                        if pc.gpu.is_empty() {
+                            if let Some(gpu) = non_empty_str(spec, &["GPU Model"]) {
+                                pc.gpu = gpu;
+                            }
                         }
-                        if let Some(cpu) = spec.get("CPU Model").and_then(|x| x.as_str()) {
-                            pc.cpu = cpu.to_string();
+                        if pc.cpu.is_empty() {
+                            if let Some(cpu) = non_empty_str(spec, &["CPU Model"]) {
+                                pc.cpu = cpu;
+                            }
                         }
-                        if let Some(os) = spec.get("OS Name").and_then(|x| x.as_str()) {
-                            pc.os = os.to_string();
+                        if pc.os.is_empty() {
+                            if let Some(os) = non_empty_str(spec, &["OS Version", "OS Name"]) {
+                                pc.os = os;
+                            }
                         }
-                        if let Some(vram) = spec.get("GPU Memory (MB)").and_then(|x| x.as_u64()) {
-                            pc.vram_mb = vram;
+                        if !pc.extra.contains_key("driver") {
+                            if let Some(driver) = non_empty_str(spec, &["GPU Driver Version"]) {
+                                pc.extra.insert("driver".to_string(), Value::String(driver));
+                            }
                         }
-                        if let Some(ram) = spec.get("System Memory (MB)").and_then(|x| x.as_u64()) {
-                            pc.ram_mb = ram;
+                        if pc.vram_mb == 0 {
+                            if let Some(vram) = spec.get("GPU Memory (MB)").and_then(|x| x.as_u64()) {
+                                pc.vram_mb = vram;
+                            }
+                        }
+                        if pc.ram_mb == 0 {
+                            if let Some(ram) = spec.get("System Memory (MB)").and_then(|x| x.as_u64()) {
+                                pc.ram_mb = ram;
+                            }
                         }
                     }
                 }

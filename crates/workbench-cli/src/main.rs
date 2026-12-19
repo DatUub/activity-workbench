@@ -7,6 +7,7 @@
 //!   draft list [--out <dir>]
 //!   draft send <draft-id> [--out <dir>]
 //!   draft batch-send [--out <dir>]
+//!   draft send-zip <zip> --code <AV-...> [--console <S|X>] [--crashed]
 //!   status
 //!   hw-probe
 //!   pack-7z <input-dir> -o <out.7z>
@@ -16,7 +17,7 @@ use clap::{Parser, Subcommand};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use workbench_core::client::ActivityClient;
+use workbench_core::client::{ActivityClient, ClientError, MAX_DRAFT_ZIP_BYTES};
 use workbench_core::drafts::{batch_send_pending, build_draft, send_draft, BuildOptions, DraftQueue};
 use serde_json::Value;
 use workbench_core::scrub::{
@@ -110,6 +111,29 @@ enum DraftAction {
     BatchSend {
         #[arg(long = "out")]
         out: Option<PathBuf>,
+    },
+    /// Upload a raw result ZIP (e.g. a FairBench `FAIRBENCH_ZIP` file) as
+    /// multipart to `POST /api/v1/drafts/zip`. FairBench ZIPs carry no run
+    /// code inside, so `--code` is required; `--console` and `--crashed`
+    /// are optional fields (omitted when unset so the bot can derive them
+    /// from the ZIP). Requires `connect_activity` and a pairing token in
+    /// settings, exactly like `draft send`.
+    ///
+    /// Known tester-bot dependency (Lane H): FairBench ZIPs since kit
+    /// commit `360f1d1` carry a top-level `build-info.json`, which the
+    /// bot currently treats as official-kit layout, so a raw FairBench
+    /// ZIP may be rejected (`400 missing_run_code` / `missing_pc_info`)
+    /// until the proposed manifest-first bot fix lands. The GUI
+    /// auto-send path is unaffected: it uses JSON `POST /luna/drafts`
+    /// via `build_draft` + `send_draft`.
+    SendZip {
+        zip: PathBuf,
+        #[arg(long = "code")]
+        code: String,
+        #[arg(long = "console")]
+        console: Option<String>,
+        #[arg(long = "crashed")]
+        crashed: bool,
     },
 }
 
@@ -399,6 +423,61 @@ fn run_fairbench_command(
     Ok(status.code().unwrap_or(1))
 }
 
+/// `draft send-zip <zip> --code <AV-...> [--console <S|X>] [--crashed]`:
+/// upload the raw ZIP as multipart (`zip` file part with the original
+/// filename, `run_code` text, optional `console` / `crashed`) to the
+/// configured `POST /api/v1/drafts/zip` via
+/// [`ActivityClient::send_draft_zip`]. Prints the HTTP status code and
+/// response body. The upload is opt-in gated in the client (no socket
+/// when `connect_activity` is off), like `draft send`.
+fn send_zip_command(
+    zip: &Path,
+    code: &str,
+    console: Option<&str>,
+    crashed: bool,
+) -> Result<i32, Box<dyn std::error::Error>> {
+    let console_norm: Option<String> = match console {
+        Some(c) => Some(
+            workbench_core::claims::normalize_draft_console(c)
+                .ok_or_else(|| format!("invalid --console {c:?}: expected S or X"))?,
+        ),
+        None => None,
+    };
+    if code.trim().is_empty() {
+        return Err("--code must be a non-empty AV-... run code".into());
+    }
+    if !zip.is_file() {
+        return Err(format!("zip input not found: {}", zip.display()).into());
+    }
+    let meta = std::fs::metadata(zip)?;
+    if meta.len() as usize > MAX_DRAFT_ZIP_BYTES {
+        return Err(format!(
+            "zip exceeds maximum size ({MAX_DRAFT_ZIP_BYTES} bytes): {}",
+            zip.display()
+        )
+        .into());
+    }
+    let bytes = std::fs::read(zip)?;
+    let file_name = zip
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "draft.zip".to_string());
+    let client = ActivityClient::new(Settings::load());
+    match client.send_draft_zip(&bytes, &file_name, code, console_norm.as_deref(), crashed) {
+        Ok(resp) => {
+            println!("HTTP {}", resp.status);
+            println!("{}", resp.body);
+            Ok(0)
+        }
+        Err(ClientError::Status { status, body }) => {
+            println!("HTTP {status}");
+            println!("{body}");
+            Ok(1)
+        }
+        Err(e) => Err(Box::new(e)),
+    }
+}
+
 fn run() -> Result<i32, Box<dyn std::error::Error>> {
     let cli = Cli::parse();
     match cli.command {
@@ -554,6 +633,9 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
                         Ok(1)
                     }
                 }
+            }
+            DraftAction::SendZip { zip, code, console, crashed } => {
+                send_zip_command(&zip, &code, console.as_deref(), crashed)
             }
             DraftAction::BatchSend { out } => {
                 let queue = DraftQueue::new(queue_dir(out));

@@ -27,6 +27,10 @@ fn optin_disabled_never_opens_socket() {
     assert_eq!(client.unlink().unwrap_err(), ClientError::OptInDisabled);
     assert_eq!(client.assignments().unwrap_err(), ClientError::OptInDisabled);
     assert_eq!(client.send_draft(&json!({"run_code": "AV-1"})).unwrap_err(), ClientError::OptInDisabled);
+    assert_eq!(
+        client.send_draft_zip(b"PK\x03\x04zip", "run.zip", "AV-1", Some("S"), false).unwrap_err(),
+        ClientError::OptInDisabled
+    );
     assert_no_connection(&listener);
 }
 
@@ -179,6 +183,119 @@ fn retry_500_then_200_only_when_auto_send_on() {
     assert_eq!(client2.send_draft(&draft_payload()).unwrap_err().status(), Some(500));
     assert_eq!(server2.request_count(), 1);
     server2.finish();
+}
+
+#[test]
+fn send_zip_multipart_ok_includes_file_run_code_and_console() {
+    let server = MockServer::start(vec![(200, r#"{"accepted":true,"draft_id":7}"#.to_string())]);
+    let client = ActivityClient::new(settings_for(&server.base_url));
+    let resp = client
+        .send_draft_zip(b"PK\x03\x04fakezipbytes", "fairbench_run.zip", "AV-ZIP9", Some("S"), false)
+        .unwrap();
+    assert_eq!(resp.status, 200);
+    assert!(resp.body.contains("\"accepted\":true"), "body={}", resp.body);
+    let req = server.captured()[0].clone();
+    assert!(req.contains("POST /api/v1/drafts/zip"), "req={req}");
+    assert!(req.contains("Bearer tok-123"), "req={req}");
+    assert!(req.contains("multipart/form-data; boundary="), "req={req}");
+    assert!(
+        req.contains("name=\"zip\"; filename=\"fairbench_run.zip\""),
+        "req={req}"
+    );
+    assert!(req.contains("Content-Type: application/zip"), "req={req}");
+    assert!(req.contains("fakezipbytes"), "zip bytes on the wire: req={req}");
+    assert!(req.contains("name=\"run_code\""), "req={req}");
+    assert!(req.contains("AV-ZIP9"), "req={req}");
+    assert!(req.contains("name=\"console\""), "req={req}");
+    // crashed omitted when false so the bot can derive it from the ZIP.
+    assert!(!req.contains("name=\"crashed\""), "req={req}");
+    server.finish();
+}
+
+#[test]
+fn send_zip_crashed_true_and_console_omitted_when_unset() {
+    let server = MockServer::start(vec![(200, r#"{"accepted":true,"crashed":true}"#.to_string())]);
+    let client = ActivityClient::new(settings_for(&server.base_url));
+    let resp = client
+        .send_draft_zip(b"PK\x03\x04fakezipbytes", "run.zip", "AV-ZIP10", None, true)
+        .unwrap();
+    assert_eq!(resp.status, 200);
+    let req = server.captured()[0].clone();
+    assert!(req.contains("name=\"crashed\""), "req={req}");
+    assert!(req.contains("\r\n\r\ntrue\r\n"), "req={req}");
+    assert!(!req.contains("name=\"console\""), "req={req}");
+    server.finish();
+}
+
+/// KNOWN-BUG contract test (Lane H, 2026-12-19): FairBench result ZIPs
+/// since kit commit `360f1d1` carry a top-level `build-info.json`. The
+/// tester bot's `drafts_zip` detection treats any top-level
+/// `build-info.json` as official-kit layout, so a raw FairBench ZIP is
+/// diverted off the FairBench path and fails `400 missing_pc_info` (or
+/// `missing_run_code`) even though the multipart `run_code` is supplied
+/// here. This mock simulates that CURRENT bot response; the client must
+/// surface it as a status error (not swallow it as success) so CLI/GUI
+/// callers see the rejection. When the proposed manifest-first bot fix
+/// lands, update this test to expect the FairBench `200` and drop the
+/// known-bug label. The GUI auto-send path does not depend on this: it
+/// uses JSON `POST /luna/drafts` via `build_draft` + `send_draft`.
+#[test]
+fn send_zip_build_info_fairbench_zip_current_bot_400_known_bug() {
+    let server = MockServer::start(vec![(400, r#"{"error":"missing_pc_info"}"#.to_string())]);
+    let client = ActivityClient::new(settings_for(&server.base_url));
+    let err = client
+        .send_draft_zip(
+            b"PK\x03\x04build-info-fairbench-zip-bytes",
+            "fairbench_strike-force_abc_series-s.zip",
+            "AV-ZIPBUG1",
+            Some("S"),
+            false,
+        )
+        .unwrap_err();
+    assert_eq!(err.status(), Some(400), "err={err}");
+    assert!(err.body().unwrap_or("").contains("missing_pc_info"), "err={err}");
+    let req = server.captured()[0].clone();
+    assert!(req.contains("AV-ZIPBUG1"), "explicit multipart run_code was sent: req={req}");
+    server.finish();
+}
+
+#[test]
+fn send_zip_422_quarantine_is_ok_status_with_body() {
+    let server = MockServer::start(vec![(
+        422,
+        r#"{"quarantined":true,"draft_id":9,"pii_counts":{"emails":1}}"#.to_string(),
+    )]);
+    let client = ActivityClient::new(settings_for(&server.base_url));
+    let resp = client
+        .send_draft_zip(b"PK\x03\x04fakezipbytes", "run.zip", "AV-ZIP11", Some("X"), false)
+        .unwrap();
+    assert_eq!(resp.status, 422);
+    assert!(resp.body.contains("quarantined"), "body={}", resp.body);
+    server.finish();
+}
+
+#[test]
+fn send_zip_missing_token_never_opens_socket() {
+    let (listener, base) = bound_listener_no_accept();
+    let mut s = settings_for(&base);
+    s.token = None;
+    let client = ActivityClient::new(s);
+    assert_eq!(
+        client.send_draft_zip(b"PK\x03\x04zip", "run.zip", "AV-1", None, false).unwrap_err(),
+        ClientError::MissingToken
+    );
+    assert_no_connection(&listener);
+}
+
+#[test]
+fn send_zip_empty_run_code_fails_before_socket() {
+    let (listener, base) = bound_listener_no_accept();
+    let client = ActivityClient::new(settings_for(&base));
+    let err = client
+        .send_draft_zip(b"PK\x03\x04zip", "run.zip", "  ", None, false)
+        .unwrap_err();
+    assert!(err.to_string().contains("run_code"), "err={err}");
+    assert_no_connection(&listener);
 }
 
 #[test]

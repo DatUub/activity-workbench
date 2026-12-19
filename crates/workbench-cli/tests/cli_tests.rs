@@ -216,6 +216,135 @@ fn cli_run_dry_run_prints_plan_and_launches_nothing() {
     assert!(cmd.iter().any(|c| c.contains("game.exe")), "command={cmd:?}");
 }
 
+/// One-shot loopback mock for `draft send-zip` CLI tests: accepts a
+/// single HTTP request, captures it as lossy text, replies 200 JSON.
+/// This simulates the intended `/api/v1/drafts/zip` contract for
+/// client-shape assertions only; the real tester bot currently diverts
+/// build-info-carrying FairBench ZIPs to its official-kit path (400,
+/// Lane H known bug). The current-bot 400 contract is covered as a
+/// known-bug test in workbench-core `client_mock_tests.rs`.
+fn mock_one_shot() -> (String, std::thread::JoinHandle<String>) {
+    use std::io::{Read as _, Write as _};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let handle = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(10)));
+        let mut buf: Vec<u8> = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let mut content_length: usize = 0;
+        loop {
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    buf.extend_from_slice(&chunk[..n]);
+                    let text = String::from_utf8_lossy(&buf).to_lowercase();
+                    if content_length == 0 {
+                        for line in text.lines() {
+                            if let Some(v) = line.strip_prefix("content-length:") {
+                                content_length = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let body_start = pos + 4;
+                        if buf.len() >= body_start + content_length {
+                            break;
+                        }
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        let captured = String::from_utf8_lossy(&buf).into_owned();
+        let body = r#"{"accepted":true,"draft_id":11}"#;
+        let resp = format!(
+            "HTTP/1.1 200 Mock\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = stream.write_all(resp.as_bytes());
+        captured
+    });
+    (base, handle)
+}
+
+#[test]
+fn cli_draft_send_zip_uploads_multipart_to_mock() {
+    let tmp = tempfile::tempdir().unwrap();
+    let zip_path = tmp.path().join("fairbench_strike-force_abc_series-x.zip");
+    {
+        let mut cursor = Cursor::new(Vec::new());
+        {
+            let mut w = zip::ZipWriter::new(&mut cursor);
+            let opts: zip::write::FileOptions<'_, ()> =
+                zip::write::FileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+            w.start_file("manifest.json", opts).unwrap();
+            w.write_all(br#"{"gpuName":"RTX 4070","gpuDriver":"32.0.15.6094","osBuild":"Windows 11 build 22631"}"#).unwrap();
+            w.finish().unwrap();
+        }
+        std::fs::write(&zip_path, cursor.into_inner()).unwrap();
+    }
+    let (base, handle) = mock_one_shot();
+    let settings_path = tmp.path().join("settings.json");
+    std::fs::write(
+        &settings_path,
+        format!(
+            r#"{{"connect_activity":true,"transparency_accepted":true,"token":"tok-cli","api_base_url":"{base}","device_label":"cli-test"}}"#
+        ),
+    )
+    .unwrap();
+    let stdout = run_ok(
+        cli()
+            .arg("draft")
+            .arg("send-zip")
+            .arg(&zip_path)
+            .arg("--code")
+            .arg("AV-CLIZIP9")
+            .arg("--console")
+            .arg("X")
+            .env("ACTIVITY_WORKBENCH_SETTINGS", &settings_path),
+    );
+    assert!(stdout.contains("HTTP 200"), "stdout={stdout}");
+    assert!(stdout.contains("\"accepted\":true"), "stdout={stdout}");
+    let req = handle.join().expect("mock thread");
+    assert!(req.contains("POST /api/v1/drafts/zip"), "req={req}");
+    assert!(req.contains("Bearer tok-cli"), "req={req}");
+    assert!(req.contains("multipart/form-data; boundary="), "req={req}");
+    assert!(
+        req.contains("name=\"zip\"; filename=\"fairbench_strike-force_abc_series-x.zip\""),
+        "req={req}"
+    );
+    assert!(req.contains("name=\"run_code\""), "req={req}");
+    assert!(req.contains("AV-CLIZIP9"), "req={req}");
+    assert!(req.contains("name=\"console\""), "req={req}");
+    assert!(!req.contains("name=\"crashed\""), "crashed omitted when unset: req={req}");
+}
+
+#[test]
+fn cli_draft_send_zip_optin_off_makes_no_call() {
+    let tmp = tempfile::tempdir().unwrap();
+    let zip_path = tmp.path().join("run.zip");
+    std::fs::write(&zip_path, b"PK\x03\x04dummy").unwrap();
+    let settings_path = tmp.path().join("settings.json");
+    std::fs::write(&settings_path, "{}").unwrap();
+    let out = cli()
+        .arg("draft")
+        .arg("send-zip")
+        .arg(&zip_path)
+        .arg("--code")
+        .arg("AV-CLIZIP9")
+        .env("ACTIVITY_WORKBENCH_SETTINGS", &settings_path)
+        .output()
+        .expect("run cli");
+    assert!(!out.status.success(), "opt-in off must fail");
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(combined.contains("connect_activity is off"), "out={combined}");
+}
+
 #[test]
 fn cli_status_defaults_off_without_network() {
     let tmp = tempfile::tempdir().unwrap();

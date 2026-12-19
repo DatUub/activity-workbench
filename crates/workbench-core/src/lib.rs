@@ -16,7 +16,7 @@ pub use claims::{
     expand_assignment, expand_assignments, normalize_draft_console, scan_file_malware,
     verify_sha256, RunSpec,
 };
-pub use client::{ActivityClient, Assignment, ClientError};
+pub use client::{build_draft_zip_multipart_body, ActivityClient, Assignment, ClientError, DraftZipResponse};
 pub use drafts::{build_draft, Draft, DraftQueue, DraftStatus};
 pub use scrub::{
     pack_solid_7z_from_entries, scan_7z_bytes, scan_payload_for_pii, scrub_7z_bytes, scrub_pc_info,

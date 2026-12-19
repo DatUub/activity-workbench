@@ -118,7 +118,8 @@ enum Message {
     BatchSent(String),
     DraftDeleted(String, Result<bool, String>),
     DirtySendResult(Result<String, String>),
-    FairBenchFinished(bool, String),
+    FairBenchFinished(bool, String, Option<String>),
+    FairBenchAutoSendResult(Result<(String, ToastKind), String>),
     RunAbortResult(Result<String, String>),
     ExternalLinkResult(Result<String, String>),
     // User actions.
@@ -317,6 +318,63 @@ fn parse_run_code(name: &str) -> Option<(String, Option<String>)> {
         }
     };
     Some((code, console))
+}
+
+/// Parse a `FAIRBENCH_ZIP=<path>` marker from one runner stdout line.
+/// The runner prints this only for a delivered (scrubbed) result ZIP,
+/// including crashed-run result ZIPs. Trailing joined-tail separators
+/// (`" | "`) and surrounding quotes are stripped; paths with spaces are
+/// kept whole.
+fn parse_fairbench_zip_line(line: &str) -> Option<String> {
+    let pos = line.find("FAIRBENCH_ZIP=")?;
+    let rest = &line[pos + "FAIRBENCH_ZIP=".len()..];
+    let rest = rest.split(" | ").next().unwrap_or(rest).trim();
+    let rest = rest.trim_matches(|c| c == '"' || c == '\'').trim();
+    if rest.is_empty() {
+        None
+    } else {
+        Some(rest.to_string())
+    }
+}
+
+/// Last `FAIRBENCH_ZIP=` value among `lines`, if any (the final delivery
+/// line is authoritative when a runner prints more than one).
+fn scan_fairbench_zip<'a>(lines: impl Iterator<Item = &'a str>) -> Option<String> {
+    lines.filter_map(parse_fairbench_zip_line).last()
+}
+
+/// Console letter for a FairBench launch profile (`series-s`/`series-x`).
+fn console_from_fairbench_profile(profile: &str) -> Option<String> {
+    match profile.trim().to_ascii_lowercase().as_str() {
+        "series-s" | "s" => Some("S".to_string()),
+        "series-x" | "x" => Some("X".to_string()),
+        _ => None,
+    }
+}
+
+/// Pick the assignment to prefill after a FairBench run. A code already
+/// in the builder is never overwritten blindly: when `current_run_code`
+/// is non-empty (typed manually, or loaded via **Use**), only the
+/// assignment carrying that exact code counts as active, and an unknown
+/// typed code yields no prefill. With an empty code field, an assignment
+/// for the run's console wins, then the first loaded assignment.
+fn assignment_for_fairbench_run(
+    assignments: &[RunSpec],
+    console: &str,
+    current_run_code: &str,
+) -> Option<RunSpec> {
+    let current = current_run_code.trim();
+    if !current.is_empty() {
+        return assignments
+            .iter()
+            .find(|a| a.run_code.eq_ignore_ascii_case(current))
+            .cloned();
+    }
+    assignments
+        .iter()
+        .find(|a| a.console == console)
+        .cloned()
+        .or_else(|| assignments.first().cloned())
 }
 
 /// List dirty-parity bundles plus failed-run folders from local sources.
@@ -960,7 +1018,7 @@ impl AppState {
         let log_buffer = self.fairbench_log_buffer.clone();
         let pid_slot = self.fairbench_pid.clone();
         Task::perform(
-            blocking(move || -> Result<(bool, String), String> {
+            blocking(move || -> Result<(bool, String, Option<String>), String> {
                 let spawned = Command::new("powershell")
                     .arg("-ExecutionPolicy")
                     .arg("Bypass")
@@ -975,7 +1033,9 @@ impl AppState {
                     .spawn();
                 let mut child = match spawned {
                     Ok(c) => c,
-                    Err(e) => return Ok((false, format!("FairBench launch failed: {e}"))),
+                    Err(e) => {
+                        return Ok((false, format!("FairBench launch failed: {e}"), None))
+                    }
                 };
                 if let Ok(mut slot) = pid_slot.lock() {
                     *slot = Some(child.id());
@@ -989,10 +1049,14 @@ impl AppState {
                     });
                 }
                 let mut tail: Vec<String> = Vec::new();
+                let mut fairbench_zip: Option<String> = None;
                 if let Some(stdout) = child.stdout.take() {
                     for line in BufReader::new(stdout).lines() {
                         match line {
                             Ok(l) => {
+                                if let Some(zip) = parse_fairbench_zip_line(&l) {
+                                    fairbench_zip = Some(zip);
+                                }
                                 if !l.trim().is_empty() {
                                     tail.push(l.clone());
                                     if tail.len() > 40 {
@@ -1013,13 +1077,14 @@ impl AppState {
                             status.code(),
                             tail.join(" | ")
                         ),
+                        fairbench_zip,
                     )),
-                    Err(e) => Ok((false, format!("FairBench wait failed: {e}"))),
+                    Err(e) => Ok((false, format!("FairBench wait failed: {e}"), fairbench_zip)),
                 }
             }),
-            |r: Result<(bool, String), String>| match r {
-                Ok((ok, text)) => Message::FairBenchFinished(ok, text),
-                Err(e) => Message::FairBenchFinished(false, e),
+            |r: Result<(bool, String, Option<String>), String>| match r {
+                Ok((ok, text, zip)) => Message::FairBenchFinished(ok, text, zip),
+                Err(e) => Message::FairBenchFinished(false, e, None),
             },
         )
     }
@@ -1093,6 +1158,76 @@ impl AppState {
                 .map_err(|e| e.to_string())
             }),
             Message::DraftBuilt,
+        )
+    }
+
+    /// Auto-send path after a finished FairBench run: build a scrubbed
+    /// draft from the delivered ZIP (fields were just filled by the
+    /// `FairBenchFinished` handler), then send it when `attempt_send` is
+    /// true (the handler already passed `network_allowed`). Sending uses
+    /// the JSON `POST /luna/drafts` route (`build_draft` + `send_draft`),
+    /// deliberately NOT the raw multipart `/api/v1/drafts/zip` route:
+    /// FairBench ZIPs carrying `build-info.json` are currently diverted
+    /// to the bot's official-kit path there (Lane H known bug). When the
+    /// network guard refused, the draft is still built and left
+    /// `pending` in the queue. `build_draft` persists the draft before
+    /// any send attempt, and `send_draft` keeps it `pending` (with
+    /// `last_error`) on failure, so a failure never loses the draft or
+    /// the ZIP path filled into the builder.
+    fn auto_build_send_task(&mut self, attempt_send: bool, skip_reason: String) -> Task<Message> {
+        self.active_ops.insert("fairbench-auto-send".to_string());
+        let queue_dir = self.queue.dir.clone();
+        let input = PathBuf::from(self.input_path.clone());
+        let code = self.run_code.clone();
+        let console = self.console_choice.clone();
+        let crashed = self.crashed;
+        let expires_at = self.build_expires_at;
+        let include = self.settings.send_screenshots;
+        let client = self.client();
+        Task::perform(
+            blocking(move || -> Result<(String, ToastKind), String> {
+                let queue = DraftQueue::new(queue_dir);
+                let input_display = input.display().to_string();
+                let mut draft = build_draft(
+                    &queue,
+                    &input,
+                    &code,
+                    &console,
+                    &BuildOptions {
+                        include_screenshots: include,
+                        crashed,
+                        expires_at,
+                    },
+                )
+                .map_err(|e| {
+                    format!(
+                        "auto draft build failed for {input_display}: {e} \
+                         (zip path kept in the draft builder)"
+                    )
+                })?;
+                if !attempt_send {
+                    return Ok((
+                        format!(
+                            "built pending draft {} from FairBench zip; \
+                             auto-send skipped ({skip_reason}); no network call made",
+                            draft.id
+                        ),
+                        ToastKind::Warning,
+                    ));
+                }
+                match send_draft(&queue, &client, &mut draft) {
+                    Ok(st) => Ok((
+                        format!("auto-sent FairBench draft {} status={}", draft.id, st.as_str()),
+                        ToastKind::Success,
+                    )),
+                    Err(e) => Err(format!(
+                        "draft {} built and left pending after auto-send failure: {e} (status={})",
+                        draft.id,
+                        draft.status.as_str()
+                    )),
+                }
+            }),
+            Message::FairBenchAutoSendResult,
         )
     }
 
@@ -1478,8 +1613,22 @@ impl AppState {
                     }
                 }
             }
-            Message::FairBenchFinished(ok, text) => {
+            Message::FairBenchFinished(ok, text, zip_hint) => {
                 self.active_ops.remove("fairbench");
+                // Console for the finished run comes from its launch
+                // profile (series-s/series-x); fall back to the runner
+                // console selector if no active run was recorded.
+                let profile_console = self
+                    .active_run
+                    .as_ref()
+                    .and_then(|r| console_from_fairbench_profile(&r.profile))
+                    .or_else(|| {
+                        Some(if self.fairbench_console == "X" {
+                            "X".to_string()
+                        } else {
+                            "S".to_string()
+                        })
+                    });
                 self.active_run = None;
                 if let Ok(mut slot) = self.fairbench_pid.lock() {
                     *slot = None;
@@ -1490,8 +1639,67 @@ impl AppState {
                 } else {
                     ToastKind::Error
                 };
-                self.log(kind, text);
-                Task::none()
+                self.log(kind, text.clone());
+                // Prefer the ZIP parsed by the launch task; fall back to
+                // scanning the drained log buffer, then the tail text.
+                let zip = zip_hint
+                    .filter(|z| !z.trim().is_empty())
+                    .or_else(|| scan_fairbench_zip(self.log_lines.iter().map(|s| s.as_str())))
+                    .or_else(|| scan_fairbench_zip(text.split(" | ")));
+                match zip {
+                    Some(zip_path) => {
+                        self.input_path = zip_path.clone();
+                        if let Some(c) = &profile_console {
+                            self.console_choice = c.clone();
+                        }
+                        // Prefill the run code (and expiry) from the
+                        // loaded/active assignment when one matches; the
+                        // profile console above stays authoritative.
+                        let console_for_pick = self.console_choice.clone();
+                        if let Some(spec) =
+                            assignment_for_fairbench_run(&self.assignments, &console_for_pick, &self.run_code)
+                        {
+                            self.run_code = spec.run_code.clone();
+                            self.build_expires_at = Some(spec.expires_at);
+                        }
+                        self.log(
+                            ToastKind::Info,
+                            format!("FairBench result zip loaded into draft builder: {zip_path}"),
+                        );
+                        if !self.settings.auto_send_runs {
+                            self.log(
+                                ToastKind::Info,
+                                "auto-send is OFF: zip, run code and console filled only; \
+                                 build the draft manually when ready",
+                            );
+                            Task::none()
+                        } else if self.run_code.trim().is_empty() {
+                            self.log(
+                                ToastKind::Warning,
+                                "auto-send is ON but no run code is loaded; zip filled only, \
+                                 enter a run code and build manually",
+                            );
+                            Task::none()
+                        } else {
+                            let allowed = self.network_allowed("auto-send FairBench draft");
+                            let skip_reason = if self.settings.connect_activity {
+                                "transparency screen not accepted".to_string()
+                            } else {
+                                "Connect is OFF in Settings".to_string()
+                            };
+                            self.auto_build_send_task(allowed, skip_reason)
+                        }
+                    }
+                    None => Task::none(),
+                }
+            }
+            Message::FairBenchAutoSendResult(result) => {
+                self.active_ops.remove("fairbench-auto-send");
+                match result {
+                    Ok((text, kind)) => self.log(kind, text),
+                    Err(e) => self.log(ToastKind::Error, e),
+                }
+                self.refresh_drafts_task()
             }
             Message::RunAbortResult(result) => match result {
                 Ok(text) => {
@@ -2497,7 +2705,7 @@ impl AppState {
         );
         col = col.push(
             toggler(self.settings.auto_send_runs)
-                .label("Auto-send runs (and retry network/5xx failures)")
+                .label("Auto-send runs (build+send FairBench result on finish when a run code is loaded; retry network/5xx failures)")
                 .on_toggle(|v| Message::ToggleSetting(SettingToggle::AutoSend, v)),
         );
         col = col.push(
@@ -2847,6 +3055,78 @@ mod tests {
         assert_ne!(gate_status_color("MANUAL"), gate_status_color("HOLD"));
         assert_eq!(gate_status_color("REJECT"), gate_status_color("FAIL"));
         assert_eq!(gate_status_color("-"), gate_status_color("other"));
+    }
+
+    fn spec(code: &str, console: &str) -> RunSpec {
+        RunSpec {
+            claim_id: 1,
+            build_id: 2,
+            owner: "owner".to_string(),
+            repo: "repo".to_string(),
+            repo_url: String::new(),
+            console: console.to_string(),
+            run_code: code.to_string(),
+            snapshot_tag: "v1".to_string(),
+            snapshot_commit: "abc".to_string(),
+            expires_at: 4102444800,
+        }
+    }
+
+    #[test]
+    fn parse_fairbench_zip_line_extracts_path_with_spaces() {
+        assert_eq!(
+            parse_fairbench_zip_line(r"FAIRBENCH_ZIP=C:\Users\A\One Drive\fairbench_run.zip").as_deref(),
+            Some(r"C:\Users\A\One Drive\fairbench_run.zip")
+        );
+        assert_eq!(
+            parse_fairbench_zip_line(r#"12:00:01 FAIRBENCH_ZIP="C:\runs\a.zip""#).as_deref(),
+            Some(r"C:\runs\a.zip")
+        );
+        assert_eq!(parse_fairbench_zip_line("no marker here"), None);
+        assert_eq!(parse_fairbench_zip_line("FAIRBENCH_ZIP=  "), None);
+        assert_eq!(parse_fairbench_zip_line("FAIRBENCH_SCRUB_FAILED=run1"), None);
+    }
+
+    #[test]
+    fn scan_fairbench_zip_takes_last_marker() {
+        let lines = vec![
+            "noise".to_string(),
+            r"FAIRBENCH_ZIP=C:\runs\first.zip".to_string(),
+            r"FAIRBENCH_ZIP=C:\runs\final.zip".to_string(),
+        ];
+        assert_eq!(
+            scan_fairbench_zip(lines.iter().map(|s| s.as_str())).as_deref(),
+            Some(r"C:\runs\final.zip")
+        );
+        // Joined tail text is scanned segment-wise too.
+        let tail = r"FairBench finished (exit Some(0)): a | FAIRBENCH_ZIP=C:\runs\tail.zip | done";
+        assert_eq!(
+            scan_fairbench_zip(tail.split(" | ")).as_deref(),
+            Some(r"C:\runs\tail.zip")
+        );
+    }
+
+    #[test]
+    fn console_from_profile_maps_series_profiles() {
+        assert_eq!(console_from_fairbench_profile("series-s").as_deref(), Some("S"));
+        assert_eq!(console_from_fairbench_profile("series-x").as_deref(), Some("X"));
+        assert_eq!(console_from_fairbench_profile("Series-X").as_deref(), Some("X"));
+        assert_eq!(console_from_fairbench_profile("both"), None);
+    }
+
+    #[test]
+    fn assignment_for_run_prefers_loaded_then_console_match() {
+        let both = vec![spec("AV-SSSS", "S"), spec("AV-XXXX", "X")];
+        // Already-loaded code (clicked Use) wins over the profile match.
+        let picked = assignment_for_fairbench_run(&both, "X", "AV-SSSS").unwrap();
+        assert_eq!(picked.run_code, "AV-SSSS");
+        // No typed code: console match wins.
+        let picked = assignment_for_fairbench_run(&both, "X", "").unwrap();
+        assert_eq!(picked.run_code, "AV-XXXX");
+        // Manually typed unknown code is preserved (no prefill).
+        assert!(assignment_for_fairbench_run(&both, "X", "AV-MANUAL1").is_none());
+        // Nothing loaded.
+        assert!(assignment_for_fairbench_run(&[], "S", "").is_none());
     }
 
     #[test]

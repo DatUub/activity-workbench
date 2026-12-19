@@ -14,6 +14,12 @@ use std::time::Duration;
 /// Upper bound for HTTP response bodies read into memory.
 pub const MAX_RESPONSE_BODY_BYTES: u64 = 4 * 1024 * 1024;
 
+/// Upper bound for a raw draft ZIP uploaded via
+/// [`ActivityClient::send_draft_zip`]. Mirrors the tester bot's 32 MiB
+/// archive cap on `POST /api/v1/drafts/zip` so oversize payloads fail
+/// locally (pre-socket) instead of being rejected after the upload.
+pub const MAX_DRAFT_ZIP_BYTES: usize = 32 * 1024 * 1024;
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum ClientError {
     OptInDisabled,
@@ -122,6 +128,107 @@ pub struct DraftSendResponse {
     pub status: u16,
     pub outcome: DraftSendOutcome,
     pub raw: Value,
+}
+
+/// Raw HTTP result of a multipart ZIP draft upload
+/// ([`ActivityClient::send_draft_zip`]). The tester bot returns the same
+/// JSON bodies as the JSON draft path (200 accepted / 202 late / 422
+/// quarantined or hardware mismatch); the body is preserved verbatim so
+/// callers can print or parse it without losing fields.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DraftZipResponse {
+    pub status: u16,
+    pub body: String,
+}
+
+fn sanitize_zip_file_name(file_name: &str) -> String {
+    // Keep only the final path segment and strip characters that would
+    // break the Content-Disposition header.
+    let base = file_name.rsplit(['/', '\\']).next().unwrap_or(file_name);
+    let cleaned: String = base
+        .chars()
+        .map(|c| if matches!(c, '"' | '\r' | '\n') { '_' } else { c })
+        .collect();
+    let cleaned = cleaned.trim();
+    if cleaned.is_empty() {
+        "draft.zip".to_string()
+    } else {
+        cleaned.to_string()
+    }
+}
+
+fn normalize_zip_console(console: Option<&str>) -> Option<String> {
+    let raw = console?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    match raw.to_ascii_uppercase().as_str() {
+        "S" => Some("S".to_string()),
+        "X" => Some("X".to_string()),
+        _ => Some(raw.to_string()),
+    }
+}
+
+/// Build a `multipart/form-data` body for `POST /api/v1/drafts/zip` by
+/// hand (no multipart dependency): file part `zip` with the original
+/// filename, text part `run_code`, and the optional `console` / `crashed`
+/// text parts. Optional parts are omitted entirely when unset: in
+/// particular `crashed=false` must NOT be sent, because the tester bot
+/// derives the crashed flag from the FairBench ZIP contents when the
+/// field is absent and an explicit `false` would override that.
+pub fn build_draft_zip_multipart_body(
+    zip_bytes: &[u8],
+    file_name: &str,
+    run_code: &str,
+    console: Option<&str>,
+    crashed: bool,
+    boundary: &str,
+) -> Vec<u8> {
+    let mut body: Vec<u8> = Vec::new();
+    let push_text_part = |body: &mut Vec<u8>, name: &str, value: &str| {
+        body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+        body.extend_from_slice(
+            format!("Content-Disposition: form-data; name=\"{name}\"\r\n\r\n").as_bytes(),
+        );
+        body.extend_from_slice(value.as_bytes());
+        body.extend_from_slice(b"\r\n");
+    };
+    body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+    body.extend_from_slice(
+        format!(
+            "Content-Disposition: form-data; name=\"zip\"; filename=\"{}\"\r\n",
+            sanitize_zip_file_name(file_name)
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(b"Content-Type: application/zip\r\n\r\n");
+    body.extend_from_slice(zip_bytes);
+    body.extend_from_slice(b"\r\n");
+    push_text_part(&mut body, "run_code", run_code.trim());
+    if let Some(console) = normalize_zip_console(console) {
+        push_text_part(&mut body, "console", &console);
+    }
+    if crashed {
+        push_text_part(&mut body, "crashed", "true");
+    }
+    body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+    body
+}
+
+fn draft_zip_boundary() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!(
+        "----activity-workbench-{:x}-{:x}-{:x}",
+        std::process::id(),
+        nanos,
+        seq
+    )
 }
 
 pub struct ActivityClient {
@@ -252,6 +359,18 @@ impl ActivityClient {
         })
     }
 
+    fn call_with_bytes(&self, req: ureq::Request, bytes: &[u8]) -> Result<(u16, String), ClientError> {
+        match req.send_bytes(bytes) {
+            Ok(resp) => {
+                let status = resp.status();
+                let body = Self::read_body_limited(resp)?;
+                Ok((status, body))
+            }
+            Err(ureq::Error::Status(status, resp)) => Err(ClientError::Status { status, body: Self::read_error_body(resp) }),
+            Err(e) => Err(ClientError::Network(e.to_string())),
+        }
+    }
+
     fn call_with_json(&self, req: ureq::Request, payload: &Value) -> Result<(u16, String), ClientError> {
         match req.send_json(payload.clone()) {
             Ok(resp) => {
@@ -317,6 +436,87 @@ impl ActivityClient {
         }
     }
 
+    /// POST /api/v1/drafts/zip (multipart): upload a raw result ZIP
+    /// (official kit or FairBench kit) with a `zip` file part, a
+    /// `run_code` text field, and optional `console` / `crashed` text
+    /// fields (omitted when unset; see
+    /// [`build_draft_zip_multipart_body`]). Official kit ZIPs carry their
+    /// run code in `run-info.json`, but FairBench ZIPs need the explicit
+    /// `run_code` field, so an empty run code fails pre-socket here.
+    ///
+    /// Pre-socket guards match the other client methods: opt-in first,
+    /// then token, then local payload validation. Retries follow
+    /// `auto_send_runs` via `with_retry` (network/5xx only). HTTP 200,
+    /// 202 and 422 (quarantine / hardware mismatch, which the bot records
+    /// as a counts-only draft) return `Ok` with status + body preserved;
+    /// other non-2xx statuses surface as `ClientError::Status`.
+    ///
+    /// Known tester-bot dependency (Lane H, 2026-12-19): since kit commit
+    /// `360f1d1` every FairBench result ZIP carries a top-level
+    /// `build-info.json`, and the bot's `drafts_zip` layout detection
+    /// treats any top-level `run-info.json` OR `build-info.json` as the
+    /// official kit layout. A raw build-info-carrying FairBench ZIP is
+    /// therefore diverted to the official path and currently fails there
+    /// (`400 missing_run_code` / `missing_pc_info`) even with an explicit
+    /// multipart `run_code`, until the proposed bot fix (manifest-first
+    /// detection when `run-info.json` is absent) lands. This method is
+    /// correct against the intended contract once that fix lands today
+    /// the JSON `POST /luna/drafts` path (`send_draft` after
+    /// `build_draft`, used by the GUI auto-send) is the unaffected
+    /// delivery route for FairBench ZIPs. See the known-bug mock test in
+    /// `client_mock_tests.rs`.
+    pub fn send_draft_zip(
+        &self,
+        zip_bytes: &[u8],
+        file_name: &str,
+        run_code: &str,
+        console: Option<&str>,
+        crashed: bool,
+    ) -> Result<DraftZipResponse, ClientError> {
+        self.guard_optin()?;
+        let token = self.require_token()?;
+        if zip_bytes.is_empty() {
+            return Err(ClientError::Json("zip payload is empty".to_string()));
+        }
+        if zip_bytes.len() > MAX_DRAFT_ZIP_BYTES {
+            return Err(ClientError::Json(format!(
+                "zip payload exceeds maximum size ({MAX_DRAFT_ZIP_BYTES} bytes)"
+            )));
+        }
+        if run_code.trim().is_empty() {
+            return Err(ClientError::Json(
+                "run_code is required for a ZIP draft upload".to_string(),
+            ));
+        }
+        let boundary = draft_zip_boundary();
+        let body = build_draft_zip_multipart_body(
+            zip_bytes,
+            file_name,
+            run_code,
+            console,
+            crashed,
+            &boundary,
+        );
+        let result = self.with_retry(|| {
+            let req = self
+                .agent
+                .post(&self.url("/api/v1/drafts/zip"))
+                .set("Authorization", &format!("Bearer {token}"))
+                .set(
+                    "Content-Type",
+                    &format!("multipart/form-data; boundary={boundary}"),
+                );
+            self.call_with_bytes(req, &body)
+        });
+        match result {
+            Ok((status, body)) => Ok(DraftZipResponse { status, body }),
+            Err(ClientError::Status { status: st, body }) if st == 422 => {
+                Ok(DraftZipResponse { status: st, body })
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     /// Map a draft-send response body to an outcome. Non-JSON (or
     /// non-object) bodies are decode errors, never `Accepted`: a garbage
     /// `200` is a JSON error and a garbage/other `422` stays an HTTP status
@@ -354,5 +554,71 @@ impl ActivityClient {
             DraftSendOutcome::Accepted
         };
         Ok(DraftSendResponse { status, outcome, raw })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn multipart_body_frames_file_and_text_parts() {
+        let body = build_draft_zip_multipart_body(
+            b"PK\x03\x04zipbytes",
+            "fairbench_run.zip",
+            " AV-42 ",
+            Some("x"),
+            false,
+            "TESTBOUNDARY",
+        );
+        let text = String::from_utf8_lossy(&body).into_owned();
+        assert!(text.starts_with("--TESTBOUNDARY\r\n"), "body={text:?}");
+        assert!(text.ends_with("--TESTBOUNDARY--\r\n"), "body={text:?}");
+        assert!(
+            text.contains("name=\"zip\"; filename=\"fairbench_run.zip\""),
+            "body={text:?}"
+        );
+        assert!(text.contains("Content-Type: application/zip"), "body={text:?}");
+        assert!(text.contains("name=\"run_code\"\r\n\r\nAV-42\r\n"), "body={text:?}");
+        assert!(text.contains("name=\"console\"\r\n\r\nX\r\n"), "body={text:?}");
+        // crashed=false is omitted so the bot can derive it from the ZIP.
+        assert!(!text.contains("name=\"crashed\""), "body={text:?}");
+    }
+
+    #[test]
+    fn multipart_body_includes_crashed_only_when_true() {
+        let body = build_draft_zip_multipart_body(
+            b"PK\x03\x04zipbytes",
+            "run.zip",
+            "AV-42",
+            None,
+            true,
+            "TESTBOUNDARY",
+        );
+        let text = String::from_utf8_lossy(&body).into_owned();
+        assert!(text.contains("name=\"crashed\"\r\n\r\ntrue\r\n"), "body={text:?}");
+        assert!(!text.contains("name=\"console\""), "body={text:?}");
+    }
+
+    #[test]
+    fn multipart_body_sanitizes_filename() {
+        let body = build_draft_zip_multipart_body(
+            b"PK\x03\x04zipbytes",
+            "..\\evil\"name\r\n.zip",
+            "AV-42",
+            None,
+            false,
+            "TESTBOUNDARY",
+        );
+        let text = String::from_utf8_lossy(&body).into_owned();
+        assert!(
+            text.contains("filename=\"evil_name__.zip\""),
+            "body={text:?}"
+        );
+        assert_eq!(sanitize_zip_file_name("  "), "draft.zip");
+        assert_eq!(
+            sanitize_zip_file_name("C:\\runs\\fairbench_x.zip"),
+            "fairbench_x.zip"
+        );
     }
 }

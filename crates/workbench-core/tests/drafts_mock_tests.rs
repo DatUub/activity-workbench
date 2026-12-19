@@ -109,6 +109,97 @@ fn build_draft_from_zip_input() {
     assert_eq!(draft.pc_info.gpu, "RX 7900 XTX");
 }
 
+const FAIRBENCH_MANIFEST: &str = r#"{"gpuName":"NVIDIA GeForce RTX 4070","gpuDriver":"32.0.15.6094","osBuild":"Windows 11 build 22631","profile":"series-s","buildName":"strike-force","commitId":"abc123"}"#;
+
+#[test]
+fn build_fairbench_manifest_dir_populates_pc_info_without_inventing() {
+    // FairBench result layout: manifest.json only, no pc-info.json.
+    let tmp = tempfile::tempdir().unwrap();
+    let run = tmp.path().join("fairbench-run");
+    std::fs::create_dir_all(&run).unwrap();
+    std::fs::write(run.join("manifest.json"), FAIRBENCH_MANIFEST).unwrap();
+    std::fs::write(run.join("fair.json"), br#"{"profile":"series-s"}"#).unwrap();
+    std::fs::write(run.join("run.log"), "fps=60 draws=10").unwrap();
+    let queue = DraftQueue::new(tmp.path().join("queue"));
+    let draft = build_in(&queue, &run, "AV-FBDIR1", "S", false, None);
+    assert_eq!(draft.status, DraftStatus::Pending, "pii_counts={:?}", draft.pii_counts);
+    assert_eq!(draft.pc_info.gpu, "NVIDIA GeForce RTX 4070");
+    assert_eq!(draft.pc_info.os, "Windows 11 build 22631");
+    assert_eq!(
+        draft.pc_info.extra.get("driver").and_then(|v| v.as_str()),
+        Some("32.0.15.6094")
+    );
+    // Nothing invented: the manifest carries no cpu/ram/vram facts.
+    assert!(draft.pc_info.cpu.is_empty(), "cpu={:?}", draft.pc_info.cpu);
+    assert_eq!(draft.pc_info.ram_mb, 0);
+    assert_eq!(draft.pc_info.vram_mb, 0);
+    // DraftRequest JSON matches the bot process_draft contract.
+    let req = draft.to_request().to_value();
+    assert_eq!(req["run_code"], "AV-FBDIR1");
+    assert_eq!(req["console"], "S");
+    assert_eq!(req["crashed"], false);
+    assert!(req["pc_info"].is_object(), "pc_info={}", req["pc_info"]);
+    assert_eq!(req["pc_info"]["gpu"], "NVIDIA GeForce RTX 4070");
+    assert_eq!(req["pc_info"]["driver"], "32.0.15.6094");
+    assert_eq!(req["pc_info"]["os"], "Windows 11 build 22631");
+    assert!(req["payload"].is_object() && !req["payload"].as_object().unwrap().is_empty());
+    let files = req["payload"]["files"].as_object().expect("payload.files object");
+    assert!(!files.is_empty(), "payload.files must be non-empty: {req}");
+    assert!(files.contains_key("run.log"), "files={files:?}");
+}
+
+#[test]
+fn build_fairbench_manifest_zip_populates_pc_info() {
+    let tmp = tempfile::tempdir().unwrap();
+    let zip_path = tmp.path().join("fairbench_strike-force_abc_series-s.zip");
+    {
+        let mut cursor = Cursor::new(Vec::new());
+        {
+            let mut w = zip::ZipWriter::new(&mut cursor);
+            let opts: zip::write::FileOptions<'_, ()> =
+                zip::write::FileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+            w.start_file("manifest.json", opts).unwrap();
+            w.write_all(FAIRBENCH_MANIFEST.as_bytes()).unwrap();
+            w.start_file("fair.json", opts).unwrap();
+            w.write_all(br#"{"profile":"series-s"}"#).unwrap();
+            w.start_file("logs/run.log", opts).unwrap();
+            w.write_all(b"fps=119 draws=100").unwrap();
+            w.finish().unwrap();
+        }
+        std::fs::write(&zip_path, cursor.into_inner()).unwrap();
+    }
+    let queue = DraftQueue::new(tmp.path().join("queue"));
+    let draft = build_in(&queue, &zip_path, "AV-FBZIP1", "S", false, None);
+    assert_eq!(draft.pc_info.gpu, "NVIDIA GeForce RTX 4070");
+    assert_eq!(draft.pc_info.os, "Windows 11 build 22631");
+    assert_eq!(
+        draft.pc_info.extra.get("driver").and_then(|v| v.as_str()),
+        Some("32.0.15.6094")
+    );
+    let req = draft.to_request().to_value();
+    assert_eq!(req["pc_info"]["driver"], "32.0.15.6094");
+    assert!(!req["payload"]["files"].as_object().unwrap().is_empty());
+}
+
+#[test]
+fn pc_info_file_wins_but_manifest_driver_fills_missing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let run = tmp.path().join("run");
+    std::fs::create_dir_all(&run).unwrap();
+    std::fs::write(run.join("pc-info.json"), br#"{"gpu":"RTX 4070","os":"Windows 11"}"#).unwrap();
+    std::fs::write(run.join("manifest.json"), FAIRBENCH_MANIFEST).unwrap();
+    std::fs::write(run.join("run.log"), "fps=60").unwrap();
+    let queue = DraftQueue::new(tmp.path().join("queue"));
+    let draft = build_in(&queue, &run, "AV-FILL1", "X", false, None);
+    assert_eq!(draft.pc_info.gpu, "RTX 4070", "pc-info.json gpu wins");
+    assert_eq!(draft.pc_info.os, "Windows 11", "pc-info.json os wins");
+    assert_eq!(
+        draft.pc_info.extra.get("driver").and_then(|v| v.as_str()),
+        Some("32.0.15.6094"),
+        "manifest gpuDriver fills the missing driver slot"
+    );
+}
+
 #[test]
 fn expired_draft_becomes_dead_expired_and_send_is_blocked_locally() {
     let tmp = tempfile::tempdir().unwrap();
