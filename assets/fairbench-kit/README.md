@@ -243,6 +243,53 @@ name such as `vodka-ss-2` or `vodka-sx-055` resolves back to the base build mani
 re-run ZIP includes it just like a first-run ZIP. The same file is copied into the manual audit
 bundle for non-delivered cancelled runs.
 
+### Official result zip and run codes
+
+Pass `-RunCode` with the team issued claim code to also produce the official result zip. The
+code must match `AV-XXXX-XXXX` after uppercasing. A malformed or placeholder code fails the run
+before any pass starts. An empty code warns and continues with FairBench delivery only. The
+FairBench zip is unchanged either way and still carries `build-info.json`. Bot Lane K counts it
+manifest-first when `run-info.json` is absent. The runner never generates a code.
+
+When a valid code is supplied the runner writes `run-info.json` and `pc-info.json` into the run
+directory at start, before any pass runs, so crashed and cancelled audit runs carry them too.
+`scripts\pc_info.ps1` collects the pc fields with CIM: cpu, cores, threads, gpus with driver,
+nvidiaSmi, ramGb, ramSpeedMhz, windows, laptop, presentMon and kitDate. Unknown values stay
+null and no username, hostname, serial, IP or MAC keys are emitted.
+
+In the delivery leg, after the FairBench zip is scrubbed and mirrored, `scripts\pack_official.ps1`
+builds `<build>-ss.zip` or `<build>-sx.zip` in `zips\` and `out\`. The suffix comes from
+`-Profile`, never from the build name. Rerun suffixes and `-series-s` or `-series-x` suffixes
+are stripped from the build name first, then the name is lowercased and sanitized. The official
+zip is produced only when run-info, pc-info and build-info are all available. Otherwise it is
+skipped with a warning and no partial zip is written. The `.ready` marker records
+`officialZipName`, `officialZipPath`, `officialOutZipPath`, `officialSha256`, `officialSizeBytes`
+and `officialError`, and stdout gains `FAIRBENCH_OFFICIAL_ZIP` on success. With no run code the
+marker records `officialError` as `no_run_code`.
+
+Official zip contents: `build-info.json` where the sibling manifest wins per field and missing
+fields such as `source` are filled from git when `-RepoPath` is a repo, `run-info.json`,
+`pc-info.json`, `site.json`, `fair.json`, pass summaries `prologue.json`, `openworld.json` and
+`run.json` plus `openworld-rtoff.json` and warm summaries when those passes exist,
+`OUT-OF-MEMORY.json` when present, runner logs including `queue-run.log`, and screenshots or
+sheets found in the run directory converted from PNG to JPEG. Raw PresentMon CSVs and `data_`
+staging dirs are excluded. Probe status and metrics files ship only under `probes\` so a failed
+probe cannot poison top level crash derivation. `site.json` frame time and memory come from the
+openworld pass when one exists and otherwise from `pass3_city` metrics. `site.json` also carries
+`protocol` as `official` or `fairbench-legacy`, average RAM computed from the hw telemetry CSV,
+and a memory timeline downsampled to every fifth sample. In the legacy protocol the rayTracing
+off fields are null. Numbers from the legacy protocol and the official protocol are not directly
+comparable. `fair.json` gains the `console` and `fps` aliases and a tolerant `imageDetail`
+reader for `*.shots.json` files.
+
+Scrub and size: each official candidate zip is scrubbed in place with `--include-screenshots`
+before its size is measured, and no unscrubbed official zip is mirrored anywhere. Images are
+re-encoded at shrinking steps with sheet images at twice the step width until the zip fits
+20 MB. Past 20 MB but at or under the 32 MB bot limit it ships with `officialError` set to
+`over_20mb`. Past the bot limit nothing ships. Scrub failure ships nothing and never rolls back
+the FairBench delivery. Synthetic coverage lives in `tests\test_official_pack.ps1` and needs no
+game launch.
+
 ## Deterministic Pass 3 (`pass3_city`) Input (fairbench only)
 
 `pass3_city` uses a fixed, repeatable keyboard and mouse injection schedule instead of any manual
