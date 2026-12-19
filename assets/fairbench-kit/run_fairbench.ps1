@@ -46,15 +46,23 @@ param(
     [string]$DirectorDll = '',
     [string]$TimelineDir = '',
     [switch]$NoDirector,
-    [switch]$NoScrub
+    [switch]$NoScrub,
+    [ValidateRange(1, 3600)][int]$ShotEverySec = 10,
+    [switch]$NoScreenshots,
+    [switch]$IncludeScreenshotsInZip
 )
 
-# Gap 4 run code: validated before anything else runs (a typo must fail fast,
-# not after a 15-minute bench). Empty is allowed and means FairBench-only
-# delivery; the official zip is simply not produced. Local start time is
-# captured here, once, for run-info.json (never converted back from UTC).
+# Gap 4 + Gap 3 run code (one merged -RunCode parameter): an explicit
+# -RunCode wins; when empty, $env:BENCH_RUN_CODE is the fallback so a
+# launcher that already sets it works unchanged. The effective code is
+# normalized and validated before anything else runs (a typo must fail
+# fast, not after a 15-minute bench), then published back to
+# BENCH_RUN_CODE for child processes. Empty effective code is allowed
+# and means FairBench-only delivery; the official zip is not produced.
+# Local start time is captured here, once, for run-info.json (never
+# converted back from UTC).
 $runStartedLocal = Get-Date
-$RunCode = if ($RunCode) { "$RunCode".Trim().ToUpperInvariant() } else { '' }
+$RunCode = if ($RunCode) { "$RunCode".Trim().ToUpperInvariant() } elseif ($env:BENCH_RUN_CODE) { "$env:BENCH_RUN_CODE".Trim().ToUpperInvariant() } else { '' }
 if ($RunCode) {
     if ($RunCode -in @('AV-XXXX-XXXX', 'AV-7K3Q-9M2P') -or $RunCode -notmatch '^AV-[A-Z0-9]{4}-[A-Z0-9]{4}$') {
         throw "Malformed -RunCode '$RunCode': expected AV-XXXX-XXXX shape (two groups of four letters/digits). No code was generated; supply the team-issued claim code or run without one."
@@ -66,6 +74,15 @@ if ($RunCode) {
 
 $ErrorActionPreference = 'Continue'
 $KitRoot = $PSScriptRoot
+# Gap 3 screenshot state. EffectiveRunCode mirrors the resolved $RunCode
+# (parameter, else BENCH_RUN_CODE fallback, resolved and validated above) so
+# delivery zip only when this run both captured them and opted in with
+# -IncludeScreenshotsInZip. The scrub default stays off, so delivered zips strip
+# image entries unless the operator asked for pixels to be kept.
+$script:EffectiveRunCode = [string]$RunCode
+$script:IncludeScreenshotsEffective = [bool]($IncludeScreenshotsInZip -and -not $NoScreenshots)
+$script:ActiveOverlayProc = $null
+$script:OverlayPid = 0
 $Inv = [Globalization.CultureInfo]::InvariantCulture
 # Explicit import: with stdout redirected (piped or file launch), Windows
 # PowerShell 5.1 does not autoload the Utility functions this runner relies
@@ -223,6 +240,22 @@ public static class FairBenchWin {
 '@
 }
 
+# Gap 3 screenshot interop, kept in its own type so the FairBenchWin block above is
+# untouched. GetWindowRect sizes the capture to the window. PrintWindow is the
+# fallback for presentation paths where a screen copy comes out black (kit 4 JAXE
+# case: the game looked correct live while CopyFromScreen returned all black).
+if (-not ('FairBenchShotWin' -as [type])) {
+    Add-Type @'
+using System;
+using System.Runtime.InteropServices;
+public static class FairBenchShotWin {
+    [StructLayout(LayoutKind.Sequential)] public struct RECT { public int L, T, R, B; }
+    [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
+    [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr h, IntPtr hdc, uint flags);
+}
+'@
+}
+
 if (-not ('FairBenchNvApi' -as [type])) {
     Add-Type @'
 using System;
@@ -353,6 +386,15 @@ public static class FairBenchDirectorInjector {
     }
 }
 '@
+}
+
+# Gap 3 fair helpers (Test-FairBlack and friends live in fair\fair.ps1). Guarded so a
+# standalone kit copy without that file still runs; capture then skips the verdict.
+$fairHelpersPath = Join-Path $KitRoot 'fair\fair.ps1'
+if (Test-Path -LiteralPath $fairHelpersPath) {
+    try { . $fairHelpersPath } catch { Write-Host "  WARNING: fair\fair.ps1 failed to load: $($_.Exception.Message)" -ForegroundColor Yellow }
+} else {
+    Write-Host "  fair\fair.ps1 not found; black-picture verdict disabled"
 }
 
 # ==============================================================================
@@ -634,11 +676,20 @@ function Invoke-WorkbenchScrub([string]$PathToScrub) {
         Write-Warning "FAILED CLOSED: activity-workbench-cli not found (target/release, target/debug, PATH, or kit folder); refusing to deliver UNSCRUBBED artifact: $PathToScrub. Build it with: cargo build --release --workspace"
         return $false
     }
+    # Screenshots ride through scrub only on an explicit opt-in. The scrub CLI
+    # default strips image entries, which is the privacy posture this kit keeps
+    # unless the operator passed -IncludeScreenshotsInZip (and did not pass
+    # -NoScreenshots, so pixels were actually captured).
+    $includeShotsArg = @()
+    if ($script:IncludeScreenshotsEffective) {
+        $includeShotsArg = @('--include-screenshots')
+        Write-Host "  Workbench scrub: including screenshots (--include-screenshots; -IncludeScreenshotsInZip set and screenshots captured)"
+    }
     try {
         if ((Get-Item -LiteralPath $PathToScrub).PSIsContainer) {
             $scrubbedPath = "$PathToScrub-scrubbed.zip"
             Remove-Item -LiteralPath $scrubbedPath -Force -ErrorAction SilentlyContinue
-            $null = & $cli scrub $PathToScrub -o $scrubbedPath
+            $null = & $cli scrub $PathToScrub -o $scrubbedPath @includeShotsArg
             $scrubExit = $LASTEXITCODE
             if ($scrubExit -eq 0 -and (Test-Path -LiteralPath $scrubbedPath)) {
                 Write-Host "  Workbench scrub complete: $scrubbedPath" -ForegroundColor Green
@@ -652,7 +703,7 @@ function Invoke-WorkbenchScrub([string]$PathToScrub) {
             $zipStem = [IO.Path]::GetFileNameWithoutExtension($PathToScrub)
             $scrubbedPath = Join-Path $zipDir "$zipStem-scrubbed.zip"
             Remove-Item -LiteralPath $scrubbedPath -Force -ErrorAction SilentlyContinue
-            $null = & $cli scrub $PathToScrub -o $scrubbedPath
+            $null = & $cli scrub $PathToScrub -o $scrubbedPath @includeShotsArg
             $scrubExit = $LASTEXITCODE
             if ($scrubExit -eq 0 -and (Test-Path -LiteralPath $scrubbedPath)) {
                 Move-Item -LiteralPath $scrubbedPath -Destination $PathToScrub -Force
@@ -1006,6 +1057,183 @@ function Get-WindowTitleMetrics($procObj) {
     return @($fps, $draws, $title)
 }
 
+function Get-ShotMeanSample {
+    param($Bitmap)
+    # Kit 4 Get-ShotMean verbatim: mean of (R+G+B)/3 over the central 10 to 90 percent
+    # box sampled every 37 pixels. Used only for the CopyFromScreen black fallback
+    # decision in Take-FairBenchShot. Returns 0 when there are no samples.
+    $s = 0.0; $n = 0
+    for ($y = [int]($Bitmap.Height * 0.1); $y -lt $Bitmap.Height * 0.9; $y += 37) {
+        for ($x = [int]($Bitmap.Width * 0.1); $x -lt $Bitmap.Width * 0.9; $x += 37) {
+            $c = $Bitmap.GetPixel($x, $y); $s += ($c.R + $c.G + $c.B) / 3.0; $n++
+        }
+    }
+    if ($n) { return ($s / $n) } else { return 0.0 }
+}
+
+function Take-FairBenchShot {
+    param($ProcObj, [string]$ShotsDir, [string]$Name)
+    # Focus-gated screen copy of the game window rectangle. Never throws and never
+    # steals focus: kit 4 Alt-taps inside its shot path, which would fire while this
+    # runner holds W or Shift down and would desync held-key tracking. Capture only
+    # proceeds when the game window is already the foreground window (or a foreground
+    # window of the same pid) under the existing focus lease. A black screen copy
+    # (mean below 20) falls back to PrintWindow and is adopted only when the window
+    # copy is not black. Overlay pixels appear in screen copies only, never in a
+    # PrintWindow fallback shot.
+    try {
+        Add-Type -AssemblyName System.Drawing
+    } catch { }
+    $bmp = $null; $g = $null; $bmp2 = $null; $g2 = $null; $dc = [IntPtr]::Zero
+    try {
+        if (-not $ProcObj -or -not $ShotsDir -or -not $Name) { return $false }
+        try { $ProcObj.Refresh() } catch { }
+        $h = [IntPtr]::Zero
+        try { $h = $ProcObj.MainWindowHandle } catch { return $false }
+        if ($h -eq [IntPtr]::Zero) { return $false }
+        if ([FairBenchWin]::IsIconic($h)) { return $false }
+        $fg = [FairBenchWin]::GetForegroundWindow()
+        $isForeground = ($fg -eq $h)
+        if (-not $isForeground -and $fg -ne [IntPtr]::Zero) {
+            $fgPid = [uint32]0
+            [void][FairBenchWin]::GetWindowThreadProcessId($fg, [ref]$fgPid)
+            $isForeground = ($fgPid -eq [uint32]$ProcObj.Id)
+        }
+        if (-not $isForeground) { return $false }
+        $r = New-Object FairBenchShotWin+RECT
+        if (-not [FairBenchShotWin]::GetWindowRect($h, [ref]$r)) { return $false }
+        $w = $r.R - $r.L; $t = $r.B - $r.T
+        if ($w -le 0 -or $t -le 0 -or $w -gt 8192 -or $t -gt 8192) { return $false }
+        New-Item -ItemType Directory -Force -Path $ShotsDir | Out-Null
+        $bmp = New-Object Drawing.Bitmap $w, $t
+        $g = [Drawing.Graphics]::FromImage($bmp)
+        $g.CopyFromScreen($r.L, $r.T, 0, 0, $bmp.Size)
+        if ((Get-ShotMeanSample $bmp) -lt 20) {
+            $bmp2 = New-Object Drawing.Bitmap $w, $t
+            $g2 = [Drawing.Graphics]::FromImage($bmp2)
+            $dc = $g2.GetHdc()
+            $paintOk = $false
+            try { $paintOk = [FairBenchShotWin]::PrintWindow($h, $dc, 2) } catch { $paintOk = $false }
+            finally {
+                if ($dc -ne [IntPtr]::Zero -and $g2) { $g2.ReleaseHdc($dc); $dc = [IntPtr]::Zero }
+            }
+            if ($paintOk -and (Get-ShotMeanSample $bmp2) -ge 20) {
+                $bmp.Dispose(); if ($g) { $g.Dispose() }
+                $bmp = $bmp2; $bmp2 = $null; $g = $null
+                Write-Host "  screenshot $Name taken from the window (the screen copy was black)"
+            } else {
+                if ($bmp2) { $bmp2.Dispose() }
+                $bmp2 = $null
+                if ($g2) { $g2.Dispose() }
+                $g2 = $null
+            }
+        }
+        $bmp.Save((Join-Path $ShotsDir "$Name.png"), [Drawing.Imaging.ImageFormat]::Png)
+        return $true
+    } catch {
+        Write-Host "  screenshot $Name skipped: $($_.Exception.Message)"
+        return $false
+    } finally {
+        if ($g) { $g.Dispose() }
+        if ($g2) { $g2.Dispose() }
+        if ($bmp) { $bmp.Dispose() }
+        if ($bmp2) { $bmp2.Dispose() }
+        [GC]::Collect()
+    }
+}
+
+function Update-ShotSchedule {
+    param(
+        [double]$InWorldSec,
+        [double]$NextDueSec,
+        [int]$IntervalSec,
+        [int]$ShotCount,
+        [int]$Cap = 60
+    )
+    # Pure due-time schedule step, kept testable like Get-BlackPassRetryReason. When a
+    # shot is due the count advances (attempt index, even if capture then skips) and
+    # the next due time steps by the interval. Deliberate deviation from kit 4: if the
+    # schedule falls more than one full interval behind (a loop stall), resync to
+    # now plus one interval instead of burst-firing catch-up shots on later ticks.
+    if ($IntervalSec -lt 1) { $IntervalSec = 1 }
+    if ($ShotCount -ge $Cap -or $InWorldSec -lt $NextDueSec) {
+        return [pscustomobject]@{ Due = $false; NextDueSec = [double]$NextDueSec; ShotCount = [int]$ShotCount }
+    }
+    $nextDue = [double]$NextDueSec + [double]$IntervalSec
+    if ($nextDue -le $InWorldSec - [double]$IntervalSec) { $nextDue = $InWorldSec + [double]$IntervalSec }
+    return [pscustomobject]@{ Due = $true; NextDueSec = [double]$nextDue; ShotCount = [int]($ShotCount + 1) }
+}
+
+function Resolve-ShotIntervalSec {
+    param(
+        $Descriptor,
+        [string]$PassName,
+        [int]$DefaultSec = 10,
+        [bool]$IsProbe = $false
+    )
+    # Interval resolution designed to survive the Gap 2 official schedule landing
+    # later: a shotEverySec field on the pass descriptor wins when present, otherwise
+    # the tag derivation applies (warm passes 60, ray-tracing-off passes 30, probes
+    # 120, everything else the -ShotEverySec parameter, default 10).
+    $fromDescriptor = $null
+    if ($Descriptor -is [System.Collections.IDictionary]) {
+        if ($Descriptor.Contains('shotEverySec')) { $fromDescriptor = $Descriptor['shotEverySec'] }
+        elseif ($Descriptor.Contains('ShotEverySec')) { $fromDescriptor = $Descriptor['ShotEverySec'] }
+    } elseif ($null -ne $Descriptor) {
+        $prop = $Descriptor.PSObject.Properties['shotEverySec']
+        if (-not $prop) { $prop = $Descriptor.PSObject.Properties['ShotEverySec'] }
+        if ($prop) { $fromDescriptor = $prop.Value }
+    }
+    if ($null -ne $fromDescriptor -and [double]$fromDescriptor -ge 1) { return [int]$fromDescriptor }
+    if ($IsProbe) { return 120 }
+    if ($PassName -match '-warm$') { return 60 }
+    if ($PassName -match '-rtoff$') { return 30 }
+    if ($PassName -match '-probe\d*$') { return 120 }
+    return [int]$DefaultSec
+}
+
+function Stop-FairBenchOverlay {
+    # Idempotent stop of the stored overlay process only. The overlay also closes
+    # itself within 500 ms of its game pid exiting, which covers hard-kill paths.
+    try {
+        if ($script:ActiveOverlayProc) {
+            try {
+                if (-not $script:ActiveOverlayProc.HasExited) {
+                    Stop-Process -Id $script:ActiveOverlayProc.Id -Force -ErrorAction SilentlyContinue
+                }
+            } catch { }
+        }
+    } catch { }
+    $script:ActiveOverlayProc = $null
+    $script:OverlayPid = 0
+}
+
+function Start-FairBenchOverlay {
+    param([int]$GamePid, [string]$Code)
+    # Lazy start once the window-owning process is known, matching kit 4 behaviour
+    # through scripts\code_overlay.ps1. Returns the process or $null. Never throws
+    # into the measured pass.
+    try {
+        if (-not $Code -or $GamePid -le 0) { return $null }
+        $overlayScript = Join-Path $KitRoot 'scripts\code_overlay.ps1'
+        if (-not (Test-Path -LiteralPath $overlayScript)) {
+            Write-Host "  run-code overlay skipped: scripts\code_overlay.ps1 not found"
+            return $null
+        }
+        Stop-FairBenchOverlay
+        $proc = Start-Process powershell -ArgumentList @(
+            '-NoProfile', '-ExecutionPolicy', 'Bypass', '-Hidden', '-File', "`"$overlayScript`"",
+            '-Code', "`"$Code`"", '-GamePid', "$GamePid"
+        ) -PassThru
+        $script:ActiveOverlayProc = $proc
+        $script:OverlayPid = $GamePid
+        return $proc
+    } catch {
+        Write-Host "  run-code overlay start skipped: $($_.Exception.Message)"
+        return $null
+    }
+}
+
 function Resolve-GameWindowProc([int]$rootPid) {
     $gp = Get-Process -Id $rootPid -ErrorAction SilentlyContinue
     if ($gp -and $gp.MainWindowHandle -ne [IntPtr]::Zero) { return $gp }
@@ -1058,10 +1286,12 @@ function Get-BlackPassRetryReason {
         [int]$CompileRetries
     )
     # 19 Dec shader-compile retry, adapted to this kit. Kit 4's bench fails a
-    # pass whose picture is black; FairBench takes no game screenshots, so it
-    # uses the in-world window itself: a completed pass that reached the
-    # world with an in-world average under 5 fps is still waiting on its
-    # first shaders (seconds a frame) and runs again with the cache kept.
+    # pass whose picture is black. FairBench now also captures screenshots and
+    # records a report-only black verdict (Gap 3), but this fps proxy stays as
+    # the separate compile-stall signal and its logic is unchanged: a completed
+    # pass that reached the world with an in-world average under 5 fps is still
+    # waiting on its first shaders (seconds a frame) and runs again with the
+    # cache kept.
     # The budget is kit 4's: one shared counter for the whole run, at most 3
     # retries in total, and a retried pass blames no switch. Crashed, hung or
     # aborted passes never enter this path.
@@ -1221,7 +1451,8 @@ function Invoke-PassAttempt {
         [string]$hwCsvPath,
         [string]$metricsPath,
         [string]$activeStopFile,
-        [System.Collections.IDictionary]$AppliedEnvVarsTarget = $null
+        [System.Collections.IDictionary]$AppliedEnvVarsTarget = $null,
+        [string]$ShotTag = ''
     )
     $attemptFailureKind = ''
     $attemptStopReason = ''
@@ -1242,6 +1473,9 @@ function Invoke-PassAttempt {
         $oomText = $null; try { $oomText = $AttemptResult['oom'] } catch { }
         $lf = $null; try { $lf = $AttemptResult['logCutFindings'] } catch { }
         $rw = $false; try { $rw = [bool]$AttemptResult['reachedWorld'] } catch { }
+        $blk = $false; try { $blk = [bool]$AttemptResult['blackPicture'] } catch { }
+        $shotCount = 0; try { $shotCount = [int]$AttemptResult['shotsCaptured'] } catch { }
+        $darkCount = 0; try { $darkCount = [int]$AttemptResult['darkShots'] } catch { }
         return [pscustomobject]@{
             Status               = $st
             Aborted              = [bool]$Aborted
@@ -1258,6 +1492,9 @@ function Invoke-PassAttempt {
             OomText              = $oomText
             LogCutFindings       = @($lf)
             CacheCleanReport     = $script:CacheCleanReport
+            BlackPicture         = [bool]$blk
+            ShotsCaptured        = [int]$shotCount
+            DarkShots            = [int]$darkCount
         }
     }
     $passStartUtc = [DateTime]::UtcNow
@@ -1273,8 +1510,36 @@ function Invoke-PassAttempt {
     $AttemptResult.compileRetryReason = $CompileRetryReason
     $AttemptResult.attempts = $AttemptNumber
     $AttemptResult.logCutFindings = @()
+    $AttemptResult.blackPicture = $false
+    $AttemptResult.shotsCaptured = 0
+    $AttemptResult.darkShots = 0
+    $AttemptResult.imageDetail = $null
+    $AttemptResult.blackDetail = $null
+    $AttemptResult.screenshotSkips = 0
     foreach ($staleKey in @('parityWarned', 'parityMismatch', 'parityUnverified', 'directorMode', 'directorReason', 'oom')) {
         try { $AttemptResult.Remove($staleKey) } catch { }
+    }
+    # Gap 3 screenshot directory for this attempt. Probe shots live under
+    # shots_<pass>-probe<N> so statistics and fair.json keys stay unambiguous.
+    # A compile retry or probe rerun starts from a clean directory, matching kit 4.
+    $shotTag = if ($ShotTag) { [string]$ShotTag } elseif ($IsProbe -and $AttemptNumber -gt 0) { "$passName-probe$AttemptNumber" } else { $passName }
+    $shotsDir = Join-Path $runDir "shots_$shotTag"
+    $captureShots = $true
+    if ($NoScreenshots) {
+        $captureShots = $false
+    } else {
+        try {
+            $driveName = ([IO.Path]::GetPathRoot($runDir)).TrimEnd(':', '\', '/')
+            $freeBytes = (Get-PSDrive -Name $driveName -ErrorAction SilentlyContinue).Free
+            if ($null -ne $freeBytes -and [long]$freeBytes -lt 2GB) {
+                $captureShots = $false
+                Write-Host "  screenshot capture disabled for $passName (free space on $driveName under 2 GB)"
+            }
+        } catch { }
+        if ($captureShots) {
+            if (Test-Path -LiteralPath $shotsDir) { Remove-Item -LiteralPath $shotsDir -Recurse -Force -ErrorAction SilentlyContinue }
+            New-Item -ItemType Directory -Force -Path $shotsDir | Out-Null
+        }
     }
     Remove-Item -LiteralPath (Join-Path $runDir 'memguard_oom.txt') -Force -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath (Join-Path $runDir 'memguard.pid') -Force -ErrorAction SilentlyContinue
@@ -1558,6 +1823,15 @@ function Invoke-PassAttempt {
     $cityPanState = 0
     $nextFocusRetryUtc = [DateTime]::UtcNow
     $nextMemGuardCheckUtc = [DateTime]::UtcNow.AddSeconds(5)
+    # Gap 3 screenshot schedule state. The interval reads an optional shotEverySec
+    # field from the pass descriptor when Gap 2 provides one, else the derivation in
+    # Resolve-ShotIntervalSec (warm 60, rtoff 30, probe 120, else -ShotEverySec).
+    $shotEverySec = Resolve-ShotIntervalSec -Descriptor $sm -PassName $shotTag -DefaultSec $ShotEverySec -IsProbe $IsProbe
+    $nextShotInWorldSec = 5.0
+    $shotN = 0
+    $turnN = 0
+    $shotSkips = 0
+    $shotSkipLogged = $false
 
     while ($true) {
         Start-Sleep -Milliseconds 500
@@ -1634,6 +1908,17 @@ function Invoke-PassAttempt {
         }
 
         $winProc = Resolve-GameWindowProc $rootPid
+        # Gap 3 run-code overlay: start lazily at the first tick where the window
+        # owner is known, and follow the window if the owner pid changes. The
+        # overlay never takes input, so it cannot disturb held keys.
+        if ($captureShots -and $script:EffectiveRunCode -and $winProc -and $winProc.Id -gt 0) {
+            try {
+                $winHandleNow = $winProc.MainWindowHandle
+                if ($winHandleNow -ne [IntPtr]::Zero -and (-not $script:ActiveOverlayProc -or $script:OverlayPid -ne $winProc.Id)) {
+                    [void](Start-FairBenchOverlay -GamePid $winProc.Id -Code $script:EffectiveRunCode)
+                }
+            } catch { }
+        }
         $fps, $draws, $title = Get-WindowTitleMetrics $winProc
         $logFps = $script:ActiveLogPump.LatestFps
         $logDraws = $script:ActiveLogPump.LatestDraws
@@ -1798,6 +2083,16 @@ function Invoke-PassAttempt {
                                 if ($inWorldSec -ge $nextMoveNudge) {
                                     Send-KeyTap 0x53 1500
                                     $nextMoveNudge = $inWorldSec + 15
+                                # Gap 3 turn shot after the camera-swing tap (legacy twin of the
+                                # official 'prologue' branch below). Keyed by inputMode, not passIdx.
+                                if ($captureShots) {
+                                    $turnN++
+                                    $turnShotName = ('turn{0:D2}' -f $turnN)
+                                    if (-not (Take-FairBenchShot $winProc $shotsDir $turnShotName)) {
+                                        $shotSkips++
+                                        if (-not $shotSkipLogged) { $shotSkipLogged = $true; Write-Host "  screenshot skipped: window not foreground" }
+                                    }
+                                }
                                 }
                             } else {
                                 $cyc = $inWorldSec % 30
@@ -1814,6 +2109,17 @@ function Invoke-PassAttempt {
                                 if ($inWorldSec -ge $nextMoveNudge) {
                                     Send-KeyTap 0x53 3000
                                     $nextMoveNudge = $inWorldSec + 15
+                                # Gap 3 turn shot after the camera-swing tap. Official prologue
+                                # passes (warm-up and measured) carry inputMode 'prologue', so
+                                # this replaces the old passIdx==0 gate. Focus-gated capture.
+                                if ($captureShots) {
+                                    $turnN++
+                                    $turnShotName = ('turn{0:D2}' -f $turnN)
+                                    if (-not (Take-FairBenchShot $winProc $shotsDir $turnShotName)) {
+                                        $shotSkips++
+                                        if (-not $shotSkipLogged) { $shotSkipLogged = $true; Write-Host "  screenshot skipped: window not foreground" }
+                                    }
+                                }
                                 }
                             } else {
                                 $cyc = $inWorldSec % 30
@@ -1840,6 +2146,22 @@ function Invoke-PassAttempt {
                     if ($sm.inputMode -eq 'city') { Send-KeyUp 0x57; Send-KeyUp 0x10 }
                     elseif ($wDown) { Send-KeyUp 0x57; $wDown = $false }
                 }
+                }
+            }
+            # Gap 3 timed screenshots, outside the input block above so Director-mode
+            # and -NoInput passes also produce shots. The schedule keys off in-world
+            # time only. Capture never steals focus and advances the attempt counter
+            # even when the shot skips, so a missing sNN.png marks a failed attempt.
+            if ($captureShots) {
+                $shotSched = Update-ShotSchedule -InWorldSec $inWorldSec -NextDueSec $nextShotInWorldSec -IntervalSec $shotEverySec -ShotCount $shotN -Cap 60
+                if ($shotSched.Due) {
+                    $nextShotInWorldSec = [double]$shotSched.NextDueSec
+                    $shotN = [int]$shotSched.ShotCount
+                    $timedShotName = ('s{0:D2}' -f $shotN)
+                    if (-not (Take-FairBenchShot $winProc $shotsDir $timedShotName)) {
+                        $shotSkips++
+                        if (-not $shotSkipLogged) { $shotSkipLogged = $true; Write-Host "  screenshot skipped: window not foreground" }
+                    }
                 }
             }
         }
@@ -1896,6 +2218,7 @@ function Invoke-PassAttempt {
     # Release all injected keys/buttons immediately when leaving the monitor loop
     try { [void](Release-AllHeldInput) } catch { }
     $wDown = $false
+    try { Stop-FairBenchOverlay } catch { }
 
     # Clean per-pass stop of game, PresentMon, telemetry sampler, and log pump
     try { if ($activeStopFile) { New-Item -ItemType File -Force -Path $activeStopFile | Out-Null } } catch { }
@@ -1968,6 +2291,42 @@ function Invoke-PassAttempt {
             Write-AtomicJson $AttemptResult $passStatusPath 4
         }
     }
+
+    # Gap 3 black-picture verdict. Computed here, after metrics and parity, and
+    # recorded on the attempt result with its detail stats. REPORT-ONLY: this block
+    # must not set $passAborted and must not feed the crash-switch search. The
+    # caller evaluates the shader-compile retry first (a black-and-compiling pass
+    # retries with the cache kept), and Gap 1 owns any future gate that treats a
+    # black picture like a crash after that retry has had its chance.
+    $AttemptResult.screenshotSkips = [int]$shotSkips
+    if ($captureShots -and $shotsDir -and (Test-Path -LiteralPath $shotsDir)) {
+        try {
+            $AttemptResult.shotsCaptured = [int]@(Get-ChildItem -LiteralPath $shotsDir -Filter *.png -ErrorAction SilentlyContinue).Count
+            if ($passCompletedMeasurement -and -not $passAborted -and ($worldReachedAt -or $AttemptResult.reachedWorld)) {
+                if (Get-Command Test-FairBlack -ErrorAction SilentlyContinue) {
+                    $blackStats = $null
+                    if (Get-Command Get-FairBlackStats -ErrorAction SilentlyContinue) { $blackStats = Get-FairBlackStats $shotsDir }
+                    $AttemptResult.blackPicture = [bool](Test-FairBlack $shotsDir)
+                    if ($blackStats) {
+                        $AttemptResult.darkShots = [int]$blackStats.dark
+                        $AttemptResult.blackDetail = [ordered]@{
+                            shots   = [int]$blackStats.shots
+                            dark    = [int]$blackStats.dark
+                            skipped = [int]$blackStats.skipped
+                            means   = @($blackStats.means)
+                        }
+                    }
+                    if ($AttemptResult.blackPicture) {
+                        Write-Host "  BLACK_PICTURE: ${passName} most screenshots are black (report-only until crash-switch search covers black pictures)" -ForegroundColor Yellow
+                    }
+                } else {
+                    Write-Host "  black verdict skipped for ${passName}: Test-FairBlack unavailable (fair\fair.ps1 missing)"
+                }
+            }
+        } catch {
+            Write-Host "  black verdict skipped for ${passName}: $($_.Exception.Message)"
+        }
+    }
     return (& $makeOutcome $passAborted $attemptSetupFailed)
 }
 
@@ -2020,6 +2379,96 @@ function Copy-BuildInfoToStage([string]$StageDir, [string]$BuildInfoPath, $Build
         return $true
     }
     return $false
+}
+
+function Build-FairBenchResultZip {
+    param(
+        [string]$RunDir,
+        [string]$StageDir,
+        [string]$ZipPath,
+        [int]$LimitMB = 20,
+        [string]$BuildInfoPath = '',
+        $BuildInfoHint = $null
+    )
+    # Stages a run directory and zips it with the kit 4 JPEG shrink loop: steps
+    # (1600,80), (1280,75), (1024,70), (800,60), (640,50), (480,40), rebuilding the
+    # stage tree and re-zipping at each step until the zip fits the limit. Screenshots
+    # under shots_* directories and contact sheets (sheet_*) at the root are converted
+    # to JPEG (sheets at double width); every other file is copied byte-identical,
+    # including results_screen.png, which the manifest references by PNG name. A
+    # corrupt PNG is logged and skipped, never fatal. Returns the final zip length
+    # and records the staged entry count in $script:FairBenchZipEntryCount.
+    # The surrounding atomic delivery, scrub fail-closed step and .ready write stay
+    # with the caller exactly as before.
+    Add-Type -AssemblyName System.Drawing
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $runRoot = [IO.Path]::GetFullPath($RunDir)
+    $stageRoot = [IO.Path]::GetFullPath($StageDir)
+    $files = New-Object System.Collections.Generic.List[object]
+    foreach ($f in Get-ChildItem -LiteralPath $runRoot -File -ErrorAction SilentlyContinue) {
+        if ($f.Extension -in '.dmp', '.mdmp', '.etl', '.evtx') { continue }
+        $files.Add($f)
+    }
+    $logsSource = Join-Path $runRoot 'logs'
+    if (Test-Path -LiteralPath $logsSource) {
+        foreach ($f in Get-ChildItem -LiteralPath $logsSource -File -ErrorAction SilentlyContinue) { $files.Add($f) }
+    }
+    foreach ($d in @(Get-ChildItem -LiteralPath $runRoot -Directory -Filter 'shots_*' -ErrorAction SilentlyContinue)) {
+        foreach ($f in Get-ChildItem -LiteralPath $d.FullName -Recurse -File -ErrorAction SilentlyContinue) { $files.Add($f) }
+    }
+    $jpegCodec = [Drawing.Imaging.ImageCodecInfo]::GetImageEncoders() | Where-Object MimeType -eq 'image/jpeg' | Select-Object -First 1
+    $steps = @(@(1600, 80), @(1280, 75), @(1024, 70), @(800, 60), @(640, 50), @(480, 40))
+    $size = 0L
+    $entryCount = 0
+    $stepIndex = 0
+    foreach ($step in $steps) {
+        $stepIndex++
+        $maxW = [int]$step[0]
+        $quality = [long]$step[1]
+        if (Test-Path -LiteralPath $stageRoot) { Remove-Item -LiteralPath $stageRoot -Recurse -Force -ErrorAction SilentlyContinue }
+        New-Item -ItemType Directory -Force -Path $stageRoot | Out-Null
+        $encParams = New-Object Drawing.Imaging.EncoderParameters 1
+        $encParams.Param[0] = New-Object Drawing.Imaging.EncoderParameter ([Drawing.Imaging.Encoder]::Quality, $quality)
+        foreach ($f in $files) {
+            $rel = $f.FullName.Substring($runRoot.Length).TrimStart('\', '/')
+            $dst = Join-Path $stageRoot $rel
+            $dstDir = Split-Path -Parent $dst
+            if ($dstDir) { New-Item -ItemType Directory -Force -Path $dstDir | Out-Null }
+            $isShotImage = ($f.Extension -ieq '.png') -and (($rel.StartsWith('shots_') -and $rel.Contains('\')) -or $f.Name -like 'sheet_*')
+            if ($isShotImage) {
+                $img = $null; $bmp = $null
+                try {
+                    $img = [Drawing.Image]::FromFile($f.FullName)
+                    $lim = if ($f.Name -like 'sheet_*') { $maxW * 2 } else { $maxW }
+                    $w = [int][math]::Min($img.Width, $lim)
+                    if ($w -lt 1) { $w = 1 }
+                    $h = [int][math]::Max(1, [math]::Round($img.Height * $w / [double]$img.Width))
+                    $bmp = New-Object Drawing.Bitmap $img, $w, $h
+                    $bmp.Save([IO.Path]::ChangeExtension($dst, '.jpg'), $jpegCodec, $encParams)
+                } catch {
+                    Write-Host "  pack: $rel skipped ($($_.Exception.Message))"
+                } finally {
+                    if ($bmp) { $bmp.Dispose() }
+                    if ($img) { $img.Dispose() }
+                }
+            } else {
+                Copy-Item -LiteralPath $f.FullName -Destination $dst -Force
+            }
+        }
+        $encParams.Dispose()
+        [void](Copy-BuildInfoToStage $stageRoot $BuildInfoPath $BuildInfoHint)
+        $entryCount = @(Get-ChildItem -LiteralPath $stageRoot -Recurse -File -ErrorAction SilentlyContinue).Count
+        $script:FairBenchZipEntryCount = [int]$entryCount
+        if (Test-Path -LiteralPath $ZipPath) { Remove-Item -LiteralPath $ZipPath -Force -ErrorAction SilentlyContinue }
+        [IO.Compression.ZipFile]::CreateFromDirectory($stageRoot, $ZipPath, [IO.Compression.CompressionLevel]::Optimal, $false)
+        $size = (Get-Item -LiteralPath $ZipPath).Length
+        Write-Host "  pack step $stepIndex/$($steps.Count) (maxW $maxW quality $quality): $ZipPath $([math]::Round($size / 1MB, 2)) MB, $entryCount entries"
+        if ($size -le [long]$LimitMB * 1MB) { break }
+    }
+    if ($size -gt [long]$LimitMB * 1MB) {
+        Write-Host "  pack: zip is OVER $LimitMB MB at the smallest step and is kept as built" -ForegroundColor Yellow
+    }
+    return [long]$size
 }
 
 # Memory watchdog state (scripts\memguard.ps1, thresholds in fair\memory.json).
@@ -2782,6 +3231,12 @@ foreach ($sm in $saveMap) {
         culprit       = $null
         logCutFindings = @()
         started       = $null
+        blackPicture  = $false
+        shotsCaptured = 0
+        darkShots     = 0
+        imageDetail   = $null
+        blackDetail   = $null
+        screenshotSkips = 0
     }
 }
 
@@ -2897,6 +3352,9 @@ try {
             $passResults[$passName].attempts = $passAttempt
             $passResults[$passName].probeCount = $passProbeCount
             $passResults[$passName].culprit = $passCulprit
+            $passResults[$passName].blackPicture = [bool]$attemptOutcome.BlackPicture
+            $passResults[$passName].shotsCaptured = [int]$attemptOutcome.ShotsCaptured
+            $passResults[$passName].darkShots = [int]$attemptOutcome.DarkShots
             try { Write-AtomicJson $passResults[$passName] $passStatusPath 4 } catch { }
 
             # 1. Out of memory is the result: never a retry, never a probe.
@@ -2940,14 +3398,20 @@ try {
                     try { Write-AtomicJson $passResults[$passName] $passStatusPath 4 } catch { }
                     continue
                 }
+                # GAP1 HOOK (report-only today): a future black-picture failure gate
+                # belongs here, after the compile retry above has had its chance.
+                # Entry conditions for treating a pass like a crash would be crashed,
+                # never reached the world, or black picture. Do not add that wiring
+                # in Gap 3: $attemptOutcome.BlackPicture is recorded only.
                 break
             }
 
             # Aborted below here. Only a crash, a hang or a pass that never
             # reached the world triggers the crash-switch search. Setup
-            # failures returned above. This kit takes no screenshots yet, so
-            # there is no black-picture trigger (that arrives with Gap 3);
-            # a completed slow pass is handled by the compile retry above.
+            # failures returned above. Screenshots now exist (Gap 3) and the
+            # black-picture verdict is report-only in the pass result and in
+            # fair.json; it does not enter this search yet. A completed slow
+            # pass is handled by the compile retry above.
             if ($attemptOutcome.Status -notin @('CRASHED', 'HUNG_TIMEOUT')) {
                 $overallStatus = 'CANCELLED'
                 if (-not $failureKind) { $failureKind = $attemptOutcome.FailureKind }
@@ -2976,7 +3440,7 @@ try {
                 $script:ProbeSeqForPass++
                 $seq = $script:ProbeSeqForPass
                 $probeResult = [ordered]@{}
-                $probeOutcome = Invoke-PassAttempt -AttemptResult $probeResult -passIdx $passIdx -passName $passName -sm $sm -DurationSec $ProbeDurationSec -RestoreSwitches $RestoreList -UseSettingsIni ([bool]$script:UseSettingsIniNow) -IsProbe $true -ColdWipeEligible $false -AttemptNumber 0 -CompileRetryCount 0 -CompileRetryReason '' -StageDataDir (Join-Path $runDir "data_pass${passIdx}_probe${seq}") -passStatusPath (Join-Path $runDir "pass${passIdx}_probe${seq}_status.json") -passLogPath (Join-Path $runLogsDir "runtime_pass${passIdx}_probe${seq}.log") -pmCsvPath (Join-Path $runDir "presentmon_pass${passIdx}_probe${seq}.csv") -pmErrPath (Join-Path $runLogsDir "presentmon_pass${passIdx}_probe${seq}.err.log") -hwCsvPath (Join-Path $runDir "hw_telemetry_pass${passIdx}_probe${seq}.csv") -metricsPath (Join-Path $runDir "metrics_pass${passIdx}_probe${seq}.json") -activeStopFile (Join-Path $runDir "telemetry_stop_pass${passIdx}_probe${seq}.flag") -AppliedEnvVarsTarget ([ordered]@{})
+                $probeOutcome = Invoke-PassAttempt -AttemptResult $probeResult -passIdx $passIdx -passName $passName -sm $sm -DurationSec $ProbeDurationSec -RestoreSwitches $RestoreList -UseSettingsIni ([bool]$script:UseSettingsIniNow) -IsProbe $true -ColdWipeEligible $false -AttemptNumber 0 -CompileRetryCount 0 -CompileRetryReason '' -StageDataDir (Join-Path $runDir "data_pass${passIdx}_probe${seq}") -passStatusPath (Join-Path $runDir "pass${passIdx}_probe${seq}_status.json") -passLogPath (Join-Path $runLogsDir "runtime_pass${passIdx}_probe${seq}.log") -pmCsvPath (Join-Path $runDir "presentmon_pass${passIdx}_probe${seq}.csv") -pmErrPath (Join-Path $runLogsDir "presentmon_pass${passIdx}_probe${seq}.err.log") -hwCsvPath (Join-Path $runDir "hw_telemetry_pass${passIdx}_probe${seq}.csv") -metricsPath (Join-Path $runDir "metrics_pass${passIdx}_probe${seq}.json") -activeStopFile (Join-Path $runDir "telemetry_stop_pass${passIdx}_probe${seq}.flag") -AppliedEnvVarsTarget ([ordered]@{}) -ShotTag "$passName-probe$seq"
                 return [pscustomobject]@{
                     Passed      = [bool]($probeOutcome.CompletedMeasurement -and -not $probeOutcome.Aborted -and $probeOutcome.Status -eq 'COMPLETED')
                     OutOfMemory = [bool]$probeOutcome.OutOfMemory
@@ -3096,6 +3560,7 @@ try {
     if (-not $stoppedAtPass -and $currentPassName) { $stoppedAtPass = $currentPassName }
     if (-not $stopReason) { $stopReason = $errMsg }
     try {
+        try { Stop-FairBenchOverlay } catch { }
         try { [void](Release-AllHeldInput) } catch { }
         if ($activeLogPump) { $activeLogPump.KillTree(); $activeLogPump = $null }
         Get-Process -Name $exeStem -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
@@ -3108,6 +3573,7 @@ finally {
 
     # 0. Always release every injected key/mouse button inside finally (even after an unexpected error)
     $inputReleaseUtc = ([DateTime]::UtcNow.ToString('o'))
+    try { Stop-FairBenchOverlay } catch { }
     try { $inputFinalReleaseReport = Release-AllHeldInput } catch { $inputFinalReleaseReport = @() }
     if ($null -eq $inputFinalReleaseReport) { $inputFinalReleaseReport = @() }
     try { if ($script:DirectorMode -eq 'director') { [void](Send-DirectorCommand @{ cmd = 'replay_stop' }) } } catch { }
@@ -3163,6 +3629,50 @@ finally {
         }
     }
 
+    # 1a. Gap 3 screenshot statistics and contact sheets. Warn-only throughout: a
+    # statistics failure must never block delivery. Runs even for cancelled runs,
+    # because black evidence is most valuable exactly there. With -NoScreenshots
+    # there are no shot directories, no statistics files and no sheets, and
+    # imageDetail below stays an empty object.
+    $imageDetailMap = [ordered]@{}
+    if (-not $NoScreenshots) {
+        try {
+            $shotStatsScript = Join-Path $KitRoot 'fair\shot_stats.ps1'
+            if (Test-Path -LiteralPath $shotStatsScript) {
+                try { & $shotStatsScript -Run $runDir } catch { Write-Host "WARNING: shot_stats.ps1 failed: $($_.Exception.Message)" -ForegroundColor Yellow }
+            } else {
+                Write-Host "  screenshot statistics skipped: fair\shot_stats.ps1 not found"
+            }
+        } catch { Write-Host "WARNING: screenshot statistics step failed: $($_.Exception.Message)" -ForegroundColor Yellow }
+        try {
+            $sheetScript = Join-Path $KitRoot 'scripts\sheet.ps1'
+            if (Test-Path -LiteralPath $sheetScript) {
+                foreach ($shotDirEntry in @(Get-ChildItem -LiteralPath $runDir -Directory -Filter 'shots_*' -ErrorAction SilentlyContinue | Sort-Object Name)) {
+                    $sheetTag = $shotDirEntry.Name.Substring(6)
+                    # Measured-pass fallback until Gap 2 descriptors carry isMeasured:
+                    # sheet everything except warm-up, ray-tracing-off and probe tags.
+                    if ($sheetTag -match '-warm$' -or $sheetTag -match '-rtoff$' -or $sheetTag -match '-probe\d*$') { continue }
+                    $sheetPngs = @(Get-ChildItem -LiteralPath $shotDirEntry.FullName -Filter *.png -ErrorAction SilentlyContinue)
+                    if ($sheetPngs.Count -ge 1) {
+                        try { & $sheetScript -Dir $shotDirEntry.FullName -Out (Join-Path $runDir "sheet_$sheetTag.png") } catch { Write-Host "WARNING: contact sheet for $sheetTag failed: $($_.Exception.Message)" -ForegroundColor Yellow }
+                    }
+                }
+            } else {
+                Write-Host "  contact sheets skipped: scripts\sheet.ps1 not found"
+            }
+        } catch { Write-Host "WARNING: contact sheet step failed: $($_.Exception.Message)" -ForegroundColor Yellow }
+    }
+    try {
+        foreach ($shotsJsonFile in @(Get-ChildItem -LiteralPath $runDir -Filter '*.shots.json' -ErrorAction SilentlyContinue)) {
+            try {
+                $shotsJson = Get-Content -LiteralPath $shotsJsonFile.FullName -Raw | ConvertFrom-Json
+                $detailKey = $shotsJsonFile.Name -replace '\.shots\.json$', ''
+                $imageDetailMap[$detailKey] = $shotsJson.median_detail
+                if ($passResults.Contains($detailKey)) { $passResults[$detailKey].imageDetail = $shotsJson.median_detail }
+            } catch { }
+        }
+    } catch { }
+
     # 1b. Final console parity (consoleValuesHeld) + fair.json + final run status gate
     if ($Protocol -eq 'official') {
         # The global console parity verdict comes from the per-pass logs of
@@ -3188,6 +3698,20 @@ finally {
     $shaderReplacementDetected = [bool]$parityFinal.shaderReplacementDetected
     $findingsList = New-Object System.Collections.Generic.List[object]
     foreach ($f in @($parityFinal.findings)) { $findingsList.Add($f) }
+    # Gap 3 black-picture findings, report-only. This repeats the inline test on
+    # purpose, as kit 4 does: the finally pass is authoritative for the delivered
+    # record, including crashed-final runs where the inline path may not have run.
+    if (-not $NoScreenshots -and (Get-Command Test-FairBlack -ErrorAction SilentlyContinue)) {
+        try {
+            foreach ($blackDir in @(Get-ChildItem -LiteralPath $runDir -Directory -Filter 'shots_*' -ErrorAction SilentlyContinue | Sort-Object Name)) {
+                try {
+                    if (Test-FairBlack $blackDir.FullName) {
+                        $findingsList.Add([ordered]@{ pass = ($blackDir.Name -replace '^shots_', ''); kind = 'black picture'; detail = 'most screenshots are black' })
+                    }
+                } catch { }
+            }
+        } catch { }
+    }
 
     $fairObj = New-Object System.Collections.Specialized.OrderedDictionary
     $fairObj['protocol'] = $Protocol
@@ -3228,6 +3752,8 @@ finally {
     $fairObj['compileRetries'] = [int]$script:CompileRetries
     $fairObj['restored'] = @($script:Restores.ToArray())
     $fairObj['ranOnOwnSettings'] = [bool]$script:RanOnOwnSettings
+    $fairObj['imageDetail'] = $imageDetailMap
+    $fairObj['screenshotsIncludedInZip'] = [bool]$script:IncludeScreenshotsEffective
     $fairObj['staleEtwCleanup'] = [ordered]@{
         scope           = 'FairBench_Pass<N> ETW sessions and this run directory only'
         stoppedSessions = @(if ($script:StaleEtwStopped) { @($script:StaleEtwStopped | Select-Object -Unique) })
@@ -3569,6 +4095,8 @@ finally {
     $manifest['compileRetries'] = [int]$script:CompileRetries
     $manifest['restored'] = @($script:Restores.ToArray())
     $manifest['ranOnOwnSettings'] = [bool]$script:RanOnOwnSettings
+    if ($script:EffectiveRunCode -and -not $NoScreenshots) { $manifest['runCode'] = [string]$script:EffectiveRunCode }
+    $manifest['screenshotsIncludedInZip'] = [bool]$script:IncludeScreenshotsEffective
     Write-AtomicJson $manifest (Join-Path $runDir 'manifest.json') 6
     try { Write-ResultsScreenArtifacts } catch { Write-Host "WARNING: results_screen generation failed: $($_.Exception.Message)" -ForegroundColor Yellow }
 
@@ -3581,28 +4109,20 @@ finally {
         New-Item -ItemType Directory -Force -Path $outDir, $zipsDir, $tempLatestDir | Out-Null
         Add-Type -AssemblyName System.IO.Compression.FileSystem
         $stageZipDir = Join-Path $env:TEMP "fairbench_stage_$runId"
-        if (Test-Path -LiteralPath $stageZipDir) { Remove-Item -LiteralPath $stageZipDir -Recurse -Force -ErrorAction SilentlyContinue }
-        New-Item -ItemType Directory -Force -Path (Join-Path $stageZipDir 'logs') | Out-Null
-
-        # Copy result artifacts excluding staging data_pass* directories and huge dumps
-        foreach ($f in Get-ChildItem -LiteralPath $runDir -File) {
-            if ($f.Extension -in '.dmp', '.mdmp', '.etl', '.evtx') { continue }
-            Copy-Item -LiteralPath $f.FullName -Destination (Join-Path $stageZipDir $f.Name) -Force
-        }
-        foreach ($lf in Get-ChildItem -LiteralPath $runLogsDir -File -ErrorAction SilentlyContinue) {
-            Copy-Item -LiteralPath $lf.FullName -Destination (Join-Path $stageZipDir "logs\$($lf.Name)") -Force
-        }
-        # The source build-info manifest rides in every result zip, including
-        # re-runs under a name such as vodka-ss-2 (resolved to the base build).
-        [void](Copy-BuildInfoToStage $stageZipDir $buildInfoPath $buildInfoHint)
-
         $tmpZip = Join-Path $outDir "$runId.zip.tmp"
         $finalOutZip = Join-Path $outDir $zipFileName
         $finalStudioZip = Join-Path $zipsDir $zipFileName
         $finalTempZip = Join-Path $tempLatestDir $zipFileName
 
+        # Stage result artifacts excluding staging data_pass* directories and huge
+        # dumps, then zip with the Gap 3 JPEG shrink loop. Screenshots and contact
+        # sheets enter as JPEG at the step size that fits 20 MB; everything else is
+        # byte-identical. The build-info copy rides through the helper as before.
+        # Scrub below still decides whether image entries survive delivery: without
+        # -IncludeScreenshotsInZip the scrub CLI strips them (recorded in fair.json
+        # as screenshotsIncludedInZip).
         Remove-Item -LiteralPath $tmpZip -Force -ErrorAction SilentlyContinue
-        [IO.Compression.ZipFile]::CreateFromDirectory($stageZipDir, $tmpZip, [IO.Compression.CompressionLevel]::Optimal, $false)
+        [void](Build-FairBenchResultZip -RunDir $runDir -StageDir $stageZipDir -ZipPath $tmpZip -LimitMB 20 -BuildInfoPath $buildInfoPath -BuildInfoHint $buildInfoHint)
         Move-Item -LiteralPath $tmpZip -Destination $finalOutZip -Force
         Remove-Item -LiteralPath $stageZipDir -Recurse -Force -ErrorAction SilentlyContinue
         # Scrub on-device before mirroring. Scrubbing is ON by default and
@@ -3696,6 +4216,7 @@ finally {
                 failureKind   = $failureKind
                 crashedResult = [bool]$isCrashResult
                 outOfMemoryResult = [bool]$isOomResult
+                screenshotsIncludedInZip = [bool]$script:IncludeScreenshotsEffective
                 readyUtc      = ([DateTime]::UtcNow.ToString('o'))
                 officialZipName = $officialResult.officialZipName
                 officialZipPath = $officialResult.officialZipPath
@@ -3728,6 +4249,11 @@ finally {
         }
         foreach ($lf in Get-ChildItem -LiteralPath $runLogsDir -File -ErrorAction SilentlyContinue) {
             Copy-Item -LiteralPath $lf.FullName -Destination (Join-Path $failedRunDir "logs\$($lf.Name)") -Force
+        }
+        # Gap 3: failed-run audit copies keep the original PNG screenshots at full
+        # fidelity. This folder is developer evidence and is never mirrored.
+        foreach ($shotDirCopy in @(Get-ChildItem -LiteralPath $runDir -Directory -Filter 'shots_*' -ErrorAction SilentlyContinue)) {
+            Copy-Item -LiteralPath $shotDirCopy.FullName -Destination (Join-Path $failedRunDir $shotDirCopy.Name) -Recurse -Force
         }
         [void](Copy-BuildInfoToStage $failedRunDir $buildInfoPath $buildInfoHint)
         $cancelObj = [ordered]@{

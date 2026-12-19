@@ -391,3 +391,60 @@ repo root (when present) and prints `SCHEMA_OK` or yellow `SCHEMA_WARN` lines.
 Warnings never change the receipt, gate statuses, overall result, or exit code;
 legacy unversioned receipts (no `schema`/`schemaVersion` fields) warn once and
 continue. When the schema file is absent the check is skipped silently.
+
+## Screenshots, Picture Detail, Black Check, Contact Sheets and Overlay
+
+Each pass now captures window screenshots while in the world. Capture is focus gated.
+A shot is taken only when the game window is already the foreground window under the
+existing focus lease, so capture never steals focus and never taps keys while movement
+keys are held. The first shot of a pass is due at 5 seconds in the world. Later shots
+follow the pass interval. A descriptor field named shotEverySec wins when present.
+Otherwise warm-up passes use 60 seconds, ray-tracing-off passes use 30 seconds, probe
+passes use 120 seconds, and every other pass uses -ShotEverySec with a default of 10.
+Pass 0 also takes a turn shot after each camera swing tap while under 45 seconds in
+the world. Shot numbers are attempt indices, so a missing file such as s04.png shows
+that the attempt was skipped. A pass takes at most 60 timed shots.
+
+The picture comes from a screen copy of the window rectangle. When that copy averages
+under 20 in brightness, capture falls back to PrintWindow and keeps the window copy
+only when it is not black. This covers presentation paths where a screen copy returns
+black while the game looks correct on screen. Files land in shots_<tag> folders in the
+run directory. Probe attempts use shots_<pass>-probe<N> folders. Capture turns itself
+off for a pass when free space on the run drive is under 2 GB.
+
+Two switches control the feature. -NoScreenshots disables capture entirely. No shot
+folders are made, no statistics files are written, imageDetail stays an empty object
+in fair.json, and the black verdict stays false. -IncludeScreenshotsInZip is separate.
+It controls only whether screenshot pixels survive scrubbing into the delivered zip.
+The run-code overlay needs -RunCode or the BENCH_RUN_CODE environment variable. When a
+code is present, a small topmost box shows the code with the local wall-clock time in
+the lower-left corner of the game window, and screen-copy shots carry it. PrintWindow
+fallback shots do not carry the overlay.
+
+After the run, fair\shot_stats.ps1 writes one <tag>.shots.json file per shot folder.
+Detail is the mean Laplacian edge strength of the grey 1280-wide picture, reported for
+the whole frame and for a 4 by 4 region grid. fair.json then carries an imageDetail map
+from tag to median detail. The median is the upper median used by kit 4. Measured
+passes also get a contact sheet named sheet_<tag>.png at the run root. Warm-up,
+ray-tracing-off and probe tags are excluded from sheets by tag fallback until pass
+descriptors carry a measured flag.
+
+The black-picture verdict is report-only in this lane. A pass counts as black when a
+strict majority of its readable shots average under 20 in the central sampled box.
+The verdict is recorded in the pass result as blackPicture with darkShots,
+shotsCaptured and blackDetail stats, and fair.json gains a finding with kind
+"black picture". A black verdict does not fail a completed pass, does not abort the
+run, and does not enter the crash-switch search. The existing low-fps compile retry
+keeps its own logic and still runs before any future black gate. Set
+BENCH_BLACK_CHECK_OFF to 1 for a build whose window screenshots cannot see. Shots
+are still kept in that case and checked by eye.
+
+Delivery keeps the scrub posture by default. The zip builder stages screenshots and
+sheets as JPEG under a 20 MB shrink loop, with results_screen.png left as PNG. The
+workbench scrub then strips image entries unless -IncludeScreenshotsInZip was passed.
+Only then does the runner add --include-screenshots to the scrub CLI call, and the
+choice is recorded as screenshotsIncludedInZip in fair.json, in the manifest, and in
+the .ready file. Local run folders keep the original PNGs either way. Cancelled runs
+copy shot folders into failed_runs at full fidelity for local audit. Known limit:
+capture geometry depends on DPI awareness in the runner process, so a scaled display
+can offset shots. Fullscreen native resolution avoids most of that risk.
