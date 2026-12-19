@@ -13,6 +13,7 @@ use activity_core::mod_manifest::normalize_sha256_hex;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
 /// Envelope engine label for VIrage runs.
 pub const VIRAGE072_ENGINE: &str = "virage";
@@ -20,6 +21,81 @@ pub const VIRAGE072_ENGINE: &str = "virage";
 pub const VIRAGE072_SOURCE: &str = "virage-v0.7.2-dxgi";
 /// The only VIrage version this module builds commands for.
 pub const VIRAGE072_PINNED_VERSION: &str = "0.7.2";
+
+// ---------------------------------------------------------------------
+// Verified VIrage v0.7.2 release pin
+// ---------------------------------------------------------------------
+//
+// Provenance: the official GitHub release assets for v0.7.2.
+// `SHA256SUMS` lists the win-x64 zip as the hash below, and the hash
+// computed from the downloaded zip matches it exactly. Hashes of the
+// extracted files were computed from that verified zip and cross-check
+// against the `files` map inside the zip's own `manifest.json`
+// (schema 1, version "0.7.2", commit in
+// `VIRAGE_0_7_2_RELEASE_COMMIT`). No binary is committed anywhere.
+//
+// Actual v0.7.2 layout (there is no `BenchFlightRunner.exe` in this
+// release): the runner is `virage.exe` at the archive root, the DLL is
+// `tools/virage.dll`, and tracks live under `tracks/`.
+
+/// Release zip file name for the v0.7.2 win-x64 archive.
+pub const VIRAGE_0_7_2_ZIP_NAME: &str = "virage-v0.7.2-win-x64.zip";
+/// SHA-256 of `virage-v0.7.2-win-x64.zip`; matches release `SHA256SUMS`.
+pub const VIRAGE_0_7_2_ZIP_SHA256: &str =
+    "f460b2c2f6192d60245040e6ea99ec708b5ce478471a0e466d0d54da227108f5";
+/// Upstream commit recorded in the zip's `manifest.json`.
+pub const VIRAGE_0_7_2_RELEASE_COMMIT: &str = "18d6a998f0f63286424ff59c19e451301256f6d9";
+/// Runner executable file name in the v0.7.2 zip (archive root).
+pub const VIRAGE_0_7_2_RUNNER_EXE_NAME: &str = "virage.exe";
+/// SHA-256 of `virage.exe`, the v0.7.2 runner executable.
+pub const VIRAGE_0_7_2_RUNNER_SHA256: &str =
+    "e43b817e472319c45cad5e2d86b2a44a985df947de4d06e665f466ed364ce777";
+/// DLL path inside the v0.7.2 zip.
+pub const VIRAGE_0_7_2_DLL_REL_PATH: &str = "tools/virage.dll";
+/// SHA-256 of `tools/virage.dll`.
+pub const VIRAGE_0_7_2_DLL_SHA256: &str =
+    "d056ef20bbcfb06b089aa4f17c70968a00d643c44bde067cbc28a6250576cca5";
+/// SHA-256 of the `tracks/virage-reference.toml` file bytes. This is a
+/// plain file hash only; it is NOT the upstream `track_sha256`. Kept
+/// for audit so the two values are never confused.
+pub const VIRAGE_0_7_2_TRACK_FILE_SHA256: &str =
+    "761a4558d5ede26d2350a495c1cbba614b4ce0d22380d17fbfced51f51547a4e";
+/// Upstream `track_sha256` for track `virage-reference` in v0.7.2.
+///
+/// In v0.7.2 `virage-reference.toml` is a composite track with
+/// `[[include]]` entries, so upstream hashes the tree, not the file:
+/// SHA-256 over the top file's raw bytes followed by
+/// `"\n<part>:<part_sha256>"` for every included pass, in order
+/// (upstream `virage/track_config.py` `read_composite`, mirrored in
+/// `crates/model/src/track.rs`). That computation over the six
+/// included zone files reproduces this value exactly, and it is also
+/// the `tracks["virage-reference"]` entry in the zip's
+/// `manifest.json`, which upstream builds from
+/// `read_track(path)[0].track_sha256`. For a plain track this value
+/// would equal the file hash; for this composite track it does not.
+pub const VIRAGE_0_7_2_TRACK_SHA256: &str =
+    "2bac4a4037b3751c0e63d00b4e2539532c882459bea67dd40f024c6a37cb428c";
+
+/// Build the verified `ViragePin` for VIrage v0.7.2 from the release
+/// hashes above. This is the owned pin to hand to the v0.7.2 command
+/// builder and converter.
+pub fn virage_0_7_2_pin() -> ViragePin {
+    ViragePin {
+        version: VIRAGE072_PINNED_VERSION.to_string(),
+        zip_sha256: VIRAGE_0_7_2_ZIP_SHA256.to_string(),
+        dll_sha256: VIRAGE_0_7_2_DLL_SHA256.to_string(),
+        runner_sha256: VIRAGE_0_7_2_RUNNER_SHA256.to_string(),
+        track_sha256: VIRAGE_0_7_2_TRACK_SHA256.to_string(),
+    }
+}
+
+/// Shared verified pin for VIrage v0.7.2, dereferencing to `ViragePin`.
+///
+/// `ViragePin` holds owned `String` fields, which stable Rust cannot
+/// construct in a `const`, so the shared instance is a `LazyLock`
+/// static rather than a literal `const ViragePin`. Clone it (or call
+/// `virage_0_7_2_pin()`) to own a pin for a command spec.
+pub static VIRAGE_0_7_2_PIN: LazyLock<ViragePin> = LazyLock::new(virage_0_7_2_pin);
 
 fn normalized_version(version: &str) -> String {
     let trimmed = version.trim();
