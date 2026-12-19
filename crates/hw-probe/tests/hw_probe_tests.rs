@@ -99,19 +99,38 @@ fn live_probe_returns_real_gpu_64bit_vram_and_privacy_clean_pc_info() {
         snap.os_version,
         snap.probe_source
     );
-    assert!(!snap.gpu_name.is_empty(), "GPU name should be non-empty");
-    assert!(snap.vram_mb > 0, "VRAM should be > 0 MiB");
     assert!(snap.ram_mb > 0, "RAM should be > 0 MiB");
     assert!(snap.physical_cores > 0, "physical cores should be > 0");
 
     #[cfg(windows)]
     {
+        assert!(!snap.gpu_name.is_empty(), "GPU name should be non-empty");
+        assert!(snap.vram_mb > 0, "VRAM should be > 0 MiB");
         assert_eq!(snap.probe_source, "windows_dxgi");
         assert!(
             snap.vram_mb > 4096,
             "DXGI 64-bit VRAM should exceed WMI's 4 GiB cap on >4 GiB GPUs, got {} MiB",
             snap.vram_mb
         );
+    }
+
+    // Headless servers (for example the bot host) have no GPU: the probe
+    // must still return clean CPU/RAM/OS data with the right source, and an
+    // empty adapter list is valid there. When a DRM card is present, its
+    // name must be populated.
+    #[cfg(target_os = "linux")]
+    {
+        assert_eq!(snap.probe_source, "linux_sysfs");
+        if !snap.all_gpus.is_empty() {
+            assert!(!snap.gpu_name.is_empty(), "GPU name should be non-empty when adapters exist");
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        assert_eq!(snap.probe_source, "macos_system_profiler");
+        if !snap.all_gpus.is_empty() {
+            assert!(!snap.gpu_name.is_empty(), "GPU name should be non-empty when adapters exist");
+        }
     }
 
     let pc = snap.to_pc_info();
