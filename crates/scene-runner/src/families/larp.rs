@@ -1,0 +1,60 @@
+use super::{
+    base_env, ensure_runtime_exe, exe_dir_of, game_dir_of, maybe_rdna4_issue, standard_execute_args,
+};
+use crate::adapter::{
+    AttachStrategy, FamilyAdapter, LaunchPlan, ModScanReport, PortFamily, RunContext, RunnerError,
+};
+use crate::mod_scan::scan_mods_read_only;
+
+pub struct LarpAdapter(pub PortFamily);
+
+impl FamilyAdapter for LarpAdapter {
+    fn family(&self) -> PortFamily {
+        self.0
+    }
+
+    fn default_env_prefixes(&self) -> &'static [&'static str] {
+        match self.0 {
+            PortFamily::Tequila => &["LARP_", "TEQUILA_"],
+            PortFamily::Vibox => &["LARP_", "VIBOX_"],
+            _ => &["LARP_", "MOTHERCORE_", "CLANCY_"],
+        }
+    }
+
+    fn build_launch_plan(&self, ctx: &RunContext) -> Result<LaunchPlan, RunnerError> {
+        ensure_runtime_exe(ctx)?;
+        let exe_dir = exe_dir_of(ctx);
+        let mut env = base_env(ctx);
+        env.push((
+            "LARP_DATA_DIR".to_string(),
+            ctx.run_dir.to_string_lossy().into_owned(),
+        ));
+        let mut issues = Vec::new();
+        if let Some(i) = maybe_rdna4_issue(ctx) {
+            issues.push(i);
+        }
+        Ok(LaunchPlan {
+            family: self.0,
+            exe_path: ctx.exe_path.clone(),
+            cwd: exe_dir,
+            args: standard_execute_args(ctx),
+            env,
+            attach: AttachStrategy::EarlyCreateRemoteThread,
+            phase: ctx.phase,
+            pre_map_timeout_secs: 60,
+            startup_timeout_secs: 420,
+            cache_profile_dir: ctx.cache_profile_dir.clone(),
+            enable_present_stall_watch: false,
+            preflight_issues: issues,
+        })
+    }
+
+    fn scan_mods(&self, ctx: &RunContext) -> ModScanReport {
+        scan_mods_read_only(
+            &game_dir_of(ctx),
+            &exe_dir_of(ctx),
+            ctx.mods_dir.as_deref(),
+            ctx.allow_diagnostic_mods,
+        )
+    }
+}

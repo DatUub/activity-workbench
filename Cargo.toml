@@ -3,6 +3,8 @@ resolver = "2"
 members = [
   "crates/activity-core",
   "crates/hw-probe",
+  "crates/scene-runner",
+  "crates/parity-auditor",
   "crates/workbench-core",
   "crates/workbench-cli",
   "crates/workbench-ui",

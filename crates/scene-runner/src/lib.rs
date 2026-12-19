@@ -1,0 +1,28 @@
+//! scene-runner (Module 1, MIT): cross-family scene and camera runner wrapping
+//! external GPL-3.0 `VIrage` (`dev-v1`) across the process boundary.
+
+pub mod adapter;
+pub mod families;
+pub mod mod_scan;
+pub mod presentmon;
+pub mod process_tree;
+pub mod virage_proc;
+
+pub use adapter::{
+    clean_inherited_env, detect_family, is_gui_launcher_exe, AttachStrategy,
+    BenchFlightSliceSummary, BootVerdict, ConsoleProfile, FamilyAdapter, FocusSample,
+    IssueSeverity, LaunchPlan, ModScanReport, PortFamily, PreFlightIssue, RunContext, RunOutcome,
+    RunPhase, RunnerError, ShutdownReport,
+};
+pub use families::adapter_for_family;
+pub use mod_scan::scan_mods_read_only;
+pub use presentmon::{build_presentmon_args, parse_presentmon_csv, MetricSummary, PresentMonCapture};
+pub use process_tree::{
+    check_stray_processes, child_pids_of, compute_effective_fg_ratio, filter_stray_names,
+    sample_foreground, write_xel_stop_file,
+};
+pub use virage_proc::{
+    build_virage_env, clear_stale_marker, invoke_verify, log_byte_offset,
+    parse_benchflight_slice, parse_virage_run_json, prepare_xel_profile, slice_benchflight_log,
+    VerifyOutput, VirageRunSummary,
+};
