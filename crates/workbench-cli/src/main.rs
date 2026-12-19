@@ -8,6 +8,9 @@
 //!   draft send <draft-id> [--out <dir>]
 //!   draft batch-send [--out <dir>]
 //!   status
+//!   hw-probe
+//!   pack-7z <input-dir> -o <out.7z>
+//!   run --exe <path> [--kit <path>] [--console <S|X>] [--profile <series-s|series-x>] [--dry-run]
 
 use clap::{Parser, Subcommand};
 use std::collections::BTreeMap;
@@ -17,8 +20,9 @@ use workbench_core::client::ActivityClient;
 use workbench_core::drafts::{batch_send_pending, build_draft, send_draft, BuildOptions, DraftQueue};
 use serde_json::Value;
 use workbench_core::scrub::{
-    decode_text_bytes, extension_of, is_binary_ext, is_text_ext, scan_pii, scan_zip_bytes, scrub_text,
-    scrub_zip_bytes, ScrubOptions, MAX_FILE_BYTES,
+    decode_text_bytes, extension_of, is_binary_ext, is_stripped_entry, is_text_ext, pack_solid_7z_from_entries,
+    scan_7z_bytes, scan_pii, scan_zip_bytes, scrub_pc_info, scrub_payload, scrub_text, scrub_zip_bytes,
+    ScrubOptions, MAX_FILE_BYTES,
 };
 use workbench_core::settings::Settings;
 
@@ -50,6 +54,30 @@ enum Commands {
     },
     /// Settings + connection status (no socket when connect_activity is off).
     Status,
+    /// Print a privacy-clean hardware probe snapshot as JSON (hw-probe crate).
+    #[command(name = "hw-probe")]
+    HwProbe,
+    /// Scrub a directory and solid-pack it as a .7z archive (fail-closed scan).
+    #[command(name = "pack-7z")]
+    Pack7z {
+        input_dir: PathBuf,
+        #[arg(short = 'o', long = "output")]
+        output: PathBuf,
+    },
+    /// Print a JSON FairBench launch plan, or spawn the kit runner.
+    /// With --dry-run nothing is launched and the exit code is 0.
+    Run {
+        #[arg(long = "exe")]
+        exe: PathBuf,
+        #[arg(long = "kit")]
+        kit: Option<PathBuf>,
+        #[arg(long = "console")]
+        console: Option<String>,
+        #[arg(long = "profile")]
+        profile: Option<String>,
+        #[arg(long = "dry-run")]
+        dry_run: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -155,6 +183,221 @@ fn walk_files(root: &Path) -> Result<Vec<PathBuf>, Box<dyn std::error::Error>> {
     Ok(files)
 }
 
+
+/// FairBench kit detection, mirroring the workbench-ui GUI candidates:
+/// `LUNA_FAIRBENCH_KIT`, then `<cwd>/assets/fairbench-kit`, `<cwd>/fairbench-kit`,
+/// then the same layouts relative to the current executable.
+fn detect_kit() -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(p) = std::env::var("LUNA_FAIRBENCH_KIT") {
+        if !p.trim().is_empty() {
+            candidates.push(PathBuf::from(p));
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.join("assets").join("fairbench-kit"));
+        candidates.push(cwd.join("fairbench-kit"));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("assets").join("fairbench-kit"));
+            candidates.push(dir.join("fairbench-kit"));
+            if let Some(parent) = dir.parent() {
+                candidates.push(parent.join("assets").join("fairbench-kit"));
+            }
+        }
+    }
+    candidates.into_iter().find(|p| p.join("run_fairbench.ps1").exists())
+}
+
+fn effective_kit(cli_kit: Option<&Path>) -> Option<PathBuf> {
+    if let Some(k) = cli_kit {
+        return Some(k.to_path_buf());
+    }
+    if let Some(override_path) = Settings::load().kit_path_override {
+        let trimmed = override_path.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed));
+        }
+    }
+    detect_kit()
+}
+
+/// `pack-7z <input-dir> -o <out.7z>`: scrub every text member (same strip
+/// list as `scrub`: dumps/traces always stripped, screenshots stripped by
+/// default), solid-pack via activity-core, then fail-closed `scan_7z_bytes`
+/// verification of the packed bytes before anything is written.
+fn pack_7z_command(input_dir: &Path, output: &Path) -> Result<i32, Box<dyn std::error::Error>> {
+    if !input_dir.exists() {
+        return Err(format!("input not found: {}", input_dir.display()).into());
+    }
+    if !input_dir.is_dir() {
+        return Err(format!("pack-7z input must be a directory: {}", input_dir.display()).into());
+    }
+    let opts = ScrubOptions::default();
+    let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut report: BTreeMap<String, BTreeMap<String, u64>> = BTreeMap::new();
+    let mut total_replacements: u64 = 0;
+    for f in walk_files(input_dir)? {
+        let rel = f.strip_prefix(input_dir).unwrap_or(&f).to_string_lossy().replace('\\', "/");
+        if is_stripped_entry(&rel, &opts) {
+            continue;
+        }
+        let raw = read_limited(&f)?;
+        let base = rel.rsplit('/').next().unwrap_or(&rel).to_ascii_lowercase();
+        let (data, counts) = if base == "pc-info.json" {
+            let decoded = decode_text_bytes(&raw);
+            match serde_json::from_str::<Value>(&decoded) {
+                Ok(parsed) if parsed.is_object() => {
+                    let (cleaned, c) = scrub_pc_info(&parsed, &[]);
+                    (serde_json::to_string_pretty(&cleaned).unwrap_or_default().into_bytes(), c)
+                }
+                Ok(parsed) => {
+                    let (cleaned, c) = scrub_payload(&parsed, &[]);
+                    (serde_json::to_string_pretty(&cleaned).unwrap_or_default().into_bytes(), c)
+                }
+                Err(_) => {
+                    let (text, c) = scrub_text(&decoded, &[]);
+                    (text.into_bytes(), c)
+                }
+            }
+        } else if !is_binary_file(&f, &raw) {
+            let (text, c) = scrub_text(&decode_text_bytes(&raw), &[]);
+            (text.into_bytes(), c)
+        } else {
+            (raw, BTreeMap::new())
+        };
+        total_replacements += counts.values().sum::<u64>();
+        if !counts.is_empty() {
+            report.insert(rel.clone(), counts);
+        }
+        entries.push((rel, data));
+    }
+    let entry_names: Vec<String> = entries.iter().map(|(name, _)| name.clone()).collect();
+    let packed = pack_solid_7z_from_entries(&entries)
+        .map_err(|e| format!("pack-7z solid pack failed: {e}"))?;
+    // Fail-closed: never write an archive that still scans dirty.
+    let findings = scan_7z_bytes(&packed, &[])
+        .map_err(|e| format!("pack-7z post-pack scan failed: {e}"))?;
+    if !findings.is_empty() {
+        return Err(format!("pack-7z post-pack scan found PII, refusing to write output: {}", findings.join(", ")).into());
+    }
+    if let Some(parent) = output.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    std::fs::write(output, &packed)?;
+    let sha256 = workbench_core::claims::sha256_file(output)?;
+    println!(
+        "{}",
+        serde_json::json!({
+            "input": input_dir.display().to_string(),
+            "output": output.display().to_string(),
+            "sha256": sha256,
+            "size": packed.len(),
+            "replacements": report,
+            "total_replacements": total_replacements,
+            "entries": entry_names,
+        })
+    );
+    Ok(0)
+}
+
+/// `run --exe <path> [--kit <path>] [--console S|X] [--profile series-s] [--dry-run]`.
+///
+/// Prints a single-line JSON launch plan (with `exe`, `kit`, `profile`,
+/// `console`, `dry_run` and the full `command` vector). Without `--dry-run`
+/// it spawns `<kit>/run_fairbench.ps1` exactly like the GUI launch path
+/// (`powershell -ExecutionPolicy Bypass -File <script> -ExePath <exe>
+/// -Profile <series-s|series-x>`) and propagates its exit code. `--dry-run`
+/// launches nothing and always exits 0.
+fn run_fairbench_command(
+    exe: &Path,
+    kit_arg: Option<&Path>,
+    console_arg: Option<&str>,
+    profile_arg: Option<&str>,
+    dry_run: bool,
+) -> Result<i32, Box<dyn std::error::Error>> {
+    // Validate both selectors when given; an explicit --profile wins.
+    let console_from_arg: Option<String> = match console_arg {
+        Some(c) => {
+            let up = c.trim().to_ascii_uppercase();
+            if up != "S" && up != "X" {
+                return Err(format!("invalid --console {c:?}: expected S or X").into());
+            }
+            Some(up)
+        }
+        None => None,
+    };
+    let (profile, console): (&'static str, String) = match profile_arg {
+        Some(p) => match p.trim().to_ascii_lowercase().as_str() {
+            "series-s" => ("series-s", "S".to_string()),
+            "series-x" => ("series-x", "X".to_string()),
+            other => return Err(format!("invalid --profile {other:?}: expected series-s or series-x").into()),
+        },
+        None => match console_from_arg.as_deref() {
+            Some("X") => ("series-x", "X".to_string()),
+            _ => ("series-s", "S".to_string()),
+        },
+    };
+    let kit = effective_kit(kit_arg);
+    let script = kit.as_ref().map(|k| k.join("run_fairbench.ps1"));
+    let exe_str = exe.display().to_string();
+    let kit_str = kit.as_ref().map(|k| k.display().to_string());
+    let script_str = script.as_ref().map(|s| s.display().to_string());
+    let command: Vec<String> = vec![
+        "powershell".to_string(),
+        "-ExecutionPolicy".to_string(),
+        "Bypass".to_string(),
+        "-File".to_string(),
+        script_str.clone().unwrap_or_default(),
+        "-ExePath".to_string(),
+        exe_str.clone(),
+        "-Profile".to_string(),
+        profile.to_string(),
+    ];
+    let plan = serde_json::json!({
+        "exe": exe_str,
+        "exe_path": exe_str,
+        "kit": kit_str,
+        "kit_path": kit_str,
+        "script": script_str,
+        "console": console,
+        "profile": profile,
+        "dry_run": dry_run,
+        "command": command,
+    });
+    if dry_run {
+        println!("{plan}");
+        return Ok(0);
+    }
+    if !exe.exists() {
+        return Err(format!("executable not found: {}", exe.display()).into());
+    }
+    let script_path = match &script {
+        Some(s) if s.exists() => s.clone(),
+        _ => {
+            return Err(format!(
+                "FairBench kit not found (no run_fairbench.ps1 under {}); pass --kit <path>",
+                kit_str.clone().unwrap_or_else(|| "<undetected>".to_string())
+            )
+            .into())
+        }
+    };
+    println!("{plan}");
+    let status = std::process::Command::new("powershell")
+        .arg("-ExecutionPolicy")
+        .arg("Bypass")
+        .arg("-File")
+        .arg(&script_path)
+        .arg("-ExePath")
+        .arg(exe)
+        .arg("-Profile")
+        .arg(profile)
+        .status()?;
+    Ok(status.code().unwrap_or(1))
+}
 
 fn run() -> Result<i32, Box<dyn std::error::Error>> {
     let cli = Cli::parse();
@@ -353,6 +596,15 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
             }
             println!("{}", serde_json::to_string_pretty(&out)?);
             Ok(0)
+        }
+        Commands::HwProbe => {
+            let snapshot = hw_probe::probe_hardware()?;
+            println!("{}", serde_json::to_string_pretty(&snapshot)?);
+            Ok(0)
+        }
+        Commands::Pack7z { input_dir, output } => pack_7z_command(&input_dir, &output),
+        Commands::Run { exe, kit, console, profile, dry_run } => {
+            run_fairbench_command(&exe, kit.as_deref(), console.as_deref(), profile.as_deref(), dry_run)
         }
     }
 }

@@ -223,11 +223,28 @@ impl ActivityClient {
     }
 
     pub fn pair(&self, code: &str, device_label: &str) -> Result<PairResponse, ClientError> {
+        self.pair_with_hw_probe(code, device_label, None)
+    }
+
+    /// Pair with an optional privacy-clean hardware probe snapshot
+    /// (`hw_probe` field, sent only when `Some`). The pre-socket guards are
+    /// identical to [`Self::pair`]: opt-in first, then transparency.
+    pub fn pair_with_hw_probe(
+        &self,
+        code: &str,
+        device_label: &str,
+        hw_probe: Option<Value>,
+    ) -> Result<PairResponse, ClientError> {
         self.guard_optin()?;
         if !self.settings.transparency_accepted {
             return Err(ClientError::TransparencyNotAccepted);
         }
-        let payload = json!({"code": code, "device_label": device_label});
+        let mut payload = json!({"code": code, "device_label": device_label});
+        if let Some(hw) = hw_probe {
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert("hw_probe".to_string(), hw);
+            }
+        }
         self.with_retry(|| {
             let req = self.agent.post(&self.url("/luna/pair")).set("Content-Type", "application/json");
             let (_status, body) = self.call_with_json(req, &payload)?;

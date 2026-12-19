@@ -1,23 +1,37 @@
-//! activity-workbench GUI (pure-Rust dark mode, eframe/egui).
+//! activity-workbench GUI (pure-Rust, iced 0.14 Elm/MVU shell).
 //!
-//! Three tabs: Assignments & Run, Scrubbed Drafts, Settings.
-//! All network/disk-heavy work runs on worker threads via mpsc channels
-//! and is tracked per operation in `active_ops`.
+//! Four tabs: Assignments & Run, Scrubbed Drafts, Dirty / Failed Runs,
+//! Settings & Pairing (with the pre-link Transparency Modal).
+//! All network, disk-heavy, probe, and subprocess work runs through
+//! `iced::Task` + `spawn_blocking`, never on the update/view path.
+//! Zero sockets open until `connect_activity` and
+//! `transparency_accepted` are both on (enforced in `ActivityClient`
+//! and gated again before any UI task is spawned).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
+use std::io::{BufRead, BufReader, Cursor, Read};
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::mpsc::{channel, Receiver, Sender};
-use std::time::Duration;
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+
+use iced::widget::{
+    button, checkbox, column, container, pick_list, row, scrollable, space, text, text_input,
+    toggler,
+};
+use iced::{time, Color, Element, Font, Length, Subscription, Task, Theme};
 use workbench_core::claims::{expand_assignments, RunSpec};
 use workbench_core::client::{ActivityClient, AssignmentsResponse, HealthResponse, PairResponse};
-use workbench_core::drafts::{batch_send_pending, build_draft, send_draft, BuildOptions, Draft, DraftQueue, DraftStatus};
+use workbench_core::drafts::{
+    batch_send_pending, build_draft, send_draft, BuildOptions, Draft, DraftQueue, DraftStatus,
+};
 use workbench_core::settings::Settings;
+use workbench_core::telemetry::HwProbeSnapshot;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tab {
     AssignmentsRun,
     Drafts,
+    Dirty,
     Settings,
 }
 
@@ -29,72 +43,136 @@ enum ToastKind {
     Error,
 }
 
-fn toast_colors(kind: ToastKind) -> (egui::Color32, egui::Color32) {
+fn toast_colors(kind: ToastKind) -> (Color, Color) {
     match kind {
-        ToastKind::Info => (egui::Color32::from_rgb(45, 65, 95), egui::Color32::WHITE),
-        ToastKind::Success => (egui::Color32::from_rgb(35, 95, 55), egui::Color32::WHITE),
-        ToastKind::Warning => (egui::Color32::from_rgb(120, 95, 25), egui::Color32::WHITE),
-        ToastKind::Error => (egui::Color32::from_rgb(120, 40, 35), egui::Color32::WHITE),
+        ToastKind::Info => (Color::from_rgb8(45, 65, 95), Color::WHITE),
+        ToastKind::Success => (Color::from_rgb8(35, 95, 55), Color::WHITE),
+        ToastKind::Warning => (Color::from_rgb8(120, 95, 25), Color::WHITE),
+        ToastKind::Error => (Color::from_rgb8(120, 40, 35), Color::WHITE),
     }
 }
 
-enum Msg {
-    Health(Result<HealthResponse, String>),
-    Assignments(Result<AssignmentsResponse, String>),
-    Pair(Result<PairResponse, String>),
-    Unlink(Result<bool, String>),
-    BuiltDraft(Result<Draft, String>),
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QueueKind {
+    Drafts,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SettingToggle {
+    Connect,
+    Screenshots,
+    AutoSend,
+    GithubUpdates,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct TransparencyModalState {
+    open: bool,
+    check: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DirtyKind {
+    ParityBundle,
+    FailedRun,
+}
+
+#[derive(Debug, Clone)]
+struct DirtyRun {
+    name: String,
+    path: PathBuf,
+    kind: DirtyKind,
+    size_bytes: u64,
+    run_code: Option<String>,
+    console: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct ActiveRunState {
+    exe: String,
+    profile: String,
+    started_at: String,
+    pid: Option<u32>,
+}
+
+#[derive(Debug, Clone)]
+enum Message {
+    Tick(time::Instant),
+    TabSelected(Tab),
+    // Result messages from background tasks.
+    DraftsLoaded(Vec<Draft>),
+    DirtyRunsLoaded(Vec<DirtyRun>),
+    HwProbeReady(Result<HwProbeSnapshot, String>),
+    HealthChecked(Result<HealthResponse, String>),
+    AssignmentsLoaded(Result<AssignmentsResponse, String>),
+    PairResult(Result<PairResponse, String>),
+    UnlinkResult(Result<bool, String>),
+    DraftBuilt(Result<Draft, String>),
     DraftSent(String, String),
     BatchSent(String),
-    DraftList(Vec<Draft>),
-    Deleted(String, Result<bool, String>),
-    FairBenchDone(bool, String),
-    /// One streamed output line from a long-running worker (FairBench).
-    /// Carries an empty op name so it never clears the active-op tracking.
-    LogLine(String),
+    DraftDeleted(String, Result<bool, String>),
+    DirtySendResult(Result<String, String>),
+    FairBenchFinished(bool, String),
+    RunAbortResult(Result<String, String>),
+    ExternalLinkResult(Result<String, String>),
+    // User actions.
+    RefreshAssignments,
+    RefreshDrafts,
+    RefreshDirtyRuns,
+    TestHealth,
+    RunHwProbe,
+    SubmitPair,
+    ConfirmUnlinkClicked,
+    CancelUnlink,
+    DoUnlink,
+    OpenTransparencyModal,
+    CloseTransparencyModal,
+    TransparencyCheckChanged(bool),
+    AcceptTransparency(bool),
+    OpenExternalLink(String),
+    ToggleSetting(SettingToggle, bool),
+    ToggleAdvanced,
+    ToggleActivityLog,
+    PairCodeChanged(String),
+    ApiBaseUrlChanged(String),
+    DeviceLabelChanged(String),
+    KitPathOverrideChanged(String),
+    BrowseKitPath,
+    FairbenchExeChanged(String),
+    FairbenchConsoleChanged(String),
+    BrowseFairbenchExe,
+    InputPathChanged(String),
+    BrowseInputFolder,
+    BrowseInputZip,
+    RunCodeChanged(String),
+    ConsoleChoiceChanged(String),
+    CrashedChanged(bool),
+    ClearBuildExpiry,
+    UseAssignment(RunSpec),
+    LaunchFairBench,
+    AbortFairBench,
+    BuildDraft,
+    SelectDraft(String),
+    SelectDraftFile(String),
+    SendDraft(String),
+    BatchSendPending,
+    DeleteEntry(QueueKind, String),
+    SendDirtyRun(String),
+    FileDropped(PathBuf),
 }
 
-struct Envelope {
-    op: &'static str,
-    msg: Msg,
-}
-
-struct App {
-    settings: Settings,
-    settings_path: PathBuf,
-    tab: Tab,
-    tx: Sender<Envelope>,
-    rx: Receiver<Envelope>,
-    /// Names of background operations currently in flight. Concurrent ops
-    /// are tracked individually so one completion never clears another.
-    active_ops: BTreeSet<String>,
-    saved_at: Option<String>,
-    settings_warning: Option<String>,
-    // settings tab
-    pair_code: String,
-    transparency_open: bool,
-    transparency_check: bool,
-    health_text: String,
-    health_ok: Option<bool>,
-    confirm_unlink: bool,
-    // assignments & run tab
-    assignments: Vec<RunSpec>,
-    assignments_discord: String,
-    fairbench_exe: String,
-    fairbench_console: String,
-    input_path: String,
-    run_code: String,
-    console_choice: String,
-    crashed: bool,
-    build_expires_at: Option<i64>,
-    // drafts tab
-    queue: DraftQueue,
-    drafts: Vec<Draft>,
-    selected_draft: Option<String>,
-    selected_file: Option<String>,
-    // toast + activity log drawer
-    toast: Option<(ToastKind, String)>,
-    activity_log: Vec<String>,
+/// Run blocking sync work on tokio's blocking pool and deliver the result.
+fn blocking<T, F>(work: F) -> impl std::future::Future<Output = Result<T, String>>
+where
+    F: FnOnce() -> Result<T, String> + Send + 'static,
+    T: Send + 'static,
+{
+    async move {
+        match tokio::task::spawn_blocking(work).await {
+            Ok(r) => r,
+            Err(e) => Err(format!("worker task failed: {e}")),
+        }
+    }
 }
 
 fn detect_kit() -> Option<PathBuf> {
@@ -117,7 +195,9 @@ fn detect_kit() -> Option<PathBuf> {
             }
         }
     }
-    candidates.into_iter().find(|p| p.join("run_fairbench.ps1").exists())
+    candidates
+        .into_iter()
+        .find(|p| p.join("run_fairbench.ps1").exists())
 }
 
 fn fmt_countdown(secs: i64) -> String {
@@ -130,14 +210,14 @@ fn fmt_countdown(secs: i64) -> String {
     format!("{h}h {m:02}m {s:02}s")
 }
 
-fn status_color(s: &DraftStatus) -> egui::Color32 {
+fn status_color(s: &DraftStatus) -> Color {
     match s {
-        DraftStatus::Pending => egui::Color32::from_rgb(90, 140, 220),
-        DraftStatus::Sent => egui::Color32::from_rgb(60, 170, 90),
-        DraftStatus::LateAccepted => egui::Color32::from_rgb(190, 160, 60),
-        DraftStatus::QuarantinedPii => egui::Color32::from_rgb(210, 70, 60),
-        DraftStatus::HardwareMismatch => egui::Color32::from_rgb(210, 110, 40),
-        DraftStatus::DeadExpired => egui::Color32::from_rgb(120, 120, 130),
+        DraftStatus::Pending => Color::from_rgb8(90, 140, 220),
+        DraftStatus::Sent => Color::from_rgb8(60, 170, 90),
+        DraftStatus::LateAccepted => Color::from_rgb8(190, 160, 60),
+        DraftStatus::QuarantinedPii => Color::from_rgb8(210, 70, 60),
+        DraftStatus::HardwareMismatch => Color::from_rgb8(210, 110, 40),
+        DraftStatus::DeadExpired => Color::from_rgb8(120, 120, 130),
     }
 }
 
@@ -145,27 +225,344 @@ fn now_hms() -> String {
     chrono::Local::now().format("%H:%M:%S").to_string()
 }
 
-impl App {
-    fn new() -> Self {
+/// Parity-auditor writes dirty bundles to `<app_data_dir>/dirty/`.
+fn dirty_dir() -> PathBuf {
+    Settings::app_data_dir().join("dirty")
+}
+
+/// Parse an `AV-...` run code (and an optional following S/X console token)
+/// out of a bundle or folder name such as `AV-1234_S_DIRTY-PARITY.7z`.
+fn parse_run_code(name: &str) -> Option<(String, Option<String>)> {
+    let upper = name.to_ascii_uppercase();
+    let pos = upper.find("AV-")?;
+    let rest_start = pos + 3;
+    let mut end = rest_start;
+    for &b in name.as_bytes().iter().skip(rest_start) {
+        let c = b as char;
+        if c.is_ascii_alphanumeric() || c == '-' {
+            end += 1;
+        } else {
+            break;
+        }
+    }
+    if end - rest_start < 2 {
+        return None;
+    }
+    let code = name.get(pos..end)?.to_string();
+    let console = {
+        let after = name.get(end..).unwrap_or("");
+        let tok = after.trim_start_matches('_');
+        let first = tok.chars().next();
+        match first {
+            Some(c) if c.eq_ignore_ascii_case(&'s') || c.eq_ignore_ascii_case(&'x') => {
+                let second_ok = tok.len() == 1
+                    || matches!(tok.as_bytes().get(1), Some(b'_') | Some(b'-') | Some(b'.'));
+                if second_ok {
+                    Some(c.to_ascii_uppercase().to_string())
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    };
+    Some((code, console))
+}
+
+/// List dirty-parity bundles plus failed-run folders from local sources.
+/// Runs on a blocking worker; the filesystem reads must stay off update/view.
+fn list_dirty_runs(kit: Option<PathBuf>) -> Vec<DirtyRun> {
+    let mut out: Vec<DirtyRun> = Vec::new();
+    let dir = dirty_dir();
+    if let Ok(rd) = std::fs::read_dir(&dir) {
+        let mut bundles: Vec<DirtyRun> = Vec::new();
+        for entry in rd.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !name.to_ascii_uppercase().ends_with("_DIRTY-PARITY.7Z") {
+                continue;
+            }
+            let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+            let (run_code, console) = match parse_run_code(&name) {
+                Some((c, s)) => (Some(c), s),
+                None => (None, None),
+            };
+            bundles.push(DirtyRun {
+                name,
+                path,
+                kind: DirtyKind::ParityBundle,
+                size_bytes: size,
+                run_code,
+                console,
+            });
+        }
+        bundles.sort_by(|a, b| a.name.cmp(&b.name));
+        out.extend(bundles);
+    }
+    // Failed runs: every subfolder of a local failed_runs source.
+    let mut failed_sources: Vec<PathBuf> = vec![Settings::app_data_dir().join("failed_runs")];
+    if let Some(k) = &kit {
+        failed_sources.push(k.join("failed_runs"));
+    }
+    if let Some(k) = detect_kit() {
+        failed_sources.push(k.join("failed_runs"));
+    }
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut failed: Vec<DirtyRun> = Vec::new();
+    for src in failed_sources {
+        if !src.is_dir() {
+            continue;
+        }
+        if let Ok(rd) = std::fs::read_dir(&src) {
+            for entry in rd.flatten() {
+                let path = entry.path();
+                if !path.is_dir() {
+                    continue;
+                }
+                let key = path.display().to_string();
+                if !seen.insert(key) {
+                    continue;
+                }
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let (run_code, console) = match parse_run_code(&name) {
+                    Some((c, s)) => (Some(c), s),
+                    None => (None, None),
+                };
+                failed.push(DirtyRun {
+                    name,
+                    path,
+                    kind: DirtyKind::FailedRun,
+                    size_bytes: 0,
+                    run_code,
+                    console,
+                });
+            }
+        }
+    }
+    failed.sort_by(|a, b| a.name.cmp(&b.name));
+    out.extend(failed);
+    out
+}
+
+fn push_shared_line(buffer: &Arc<Mutex<VecDeque<String>>>, line: String) {
+    if let Ok(mut q) = buffer.lock() {
+        q.push_back(line);
+        while q.len() > 400 {
+            q.pop_front();
+        }
+    }
+}
+
+fn extract_entry(
+    raw_name: &str,
+    declared_size: u64,
+    reader: &mut dyn Read,
+    dest_dir: &Path,
+    budget: &mut usize,
+    count: &mut usize,
+) -> Result<(), String> {
+    use workbench_core::scrub::{
+        validate_archive_entry_path, MAX_ZIP_ENTRIES, MAX_ZIP_MEMBER_BYTES,
+        MAX_ZIP_TOTAL_UNCOMPRESSED,
+    };
+    let safe_name = validate_archive_entry_path(raw_name).map_err(|e| e.to_string())?;
+    if declared_size > MAX_ZIP_MEMBER_BYTES as u64 {
+        return Err(format!("Archive member {raw_name:?} exceeds size limit."));
+    }
+    *count += 1;
+    if *count > MAX_ZIP_ENTRIES {
+        return Err(format!(
+            "Archive exceeds maximum entry count ({MAX_ZIP_ENTRIES})."
+        ));
+    }
+    let limit = (MAX_ZIP_MEMBER_BYTES as u64).saturating_add(1);
+    let mut data: Vec<u8> = Vec::new();
+    reader
+        .take(limit)
+        .read_to_end(&mut data)
+        .map_err(|e| e.to_string())?;
+    if data.len() > MAX_ZIP_MEMBER_BYTES {
+        return Err("Archive member exceeds size limit.".to_string());
+    }
+    *budget += data.len();
+    if *budget > MAX_ZIP_TOTAL_UNCOMPRESSED {
+        return Err("Archive total uncompressed size limit exceeded.".to_string());
+    }
+    let mut dest = dest_dir.to_path_buf();
+    for part in safe_name.split('/') {
+        dest.push(part);
+    }
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    std::fs::write(&dest, &data).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Extract one solid `.7z` dirty bundle into `dest_dir` with the same
+/// caps and path validation as activity-core's archive scanner. The
+/// extracted tree is then fed to the normal draft builder, which scrubs
+/// it again fail-closed before anything can be sent.
+fn extract_7z_bundle(bundle: &Path, dest_dir: &Path) -> Result<(), String> {
+    use sevenz_rust2::{ArchiveReader, EntryDecision, Password};
+    use workbench_core::scrub::MAX_ZIP_BYTES;
+    let raw = std::fs::read(bundle).map_err(|e| format!("read bundle: {e}"))?;
+    if raw.len() > MAX_ZIP_BYTES {
+        return Err(format!(
+            "Archive exceeds maximum compressed size ({MAX_ZIP_BYTES} bytes)."
+        ));
+    }
+    std::fs::create_dir_all(dest_dir).map_err(|e| e.to_string())?;
+    let mut reader = ArchiveReader::new(Cursor::new(raw), Password::empty())
+        .map_err(|e| format!("7z error: {e}"))?;
+    let mut stored: Option<String> = None;
+    let mut budget = 0usize;
+    let mut count = 0usize;
+    let result = reader.for_each_entries_with_decision(|entry, r| {
+        if stored.is_some() {
+            return Ok(EntryDecision::Stop);
+        }
+        if entry.is_directory || entry.is_anti_item {
+            return Ok(EntryDecision::Continue);
+        }
+        let name = entry.name.clone();
+        let size = entry.size;
+        match extract_entry(&name, size, r, dest_dir, &mut budget, &mut count) {
+            Ok(()) => Ok(EntryDecision::Continue),
+            Err(e) => {
+                stored = Some(e);
+                Ok(EntryDecision::Stop)
+            }
+        }
+    });
+    if let Some(e) = stored {
+        return Err(e);
+    }
+    result.map_err(|e| format!("7z error: {e}"))?;
+    if count == 0 {
+        return Err("dirty bundle contains no files".to_string());
+    }
+    Ok(())
+}
+
+/// Open a workspace source file (transparency modal links) with the
+/// platform opener. Paths are internal constants, verified on disk first.
+fn open_source_file(rel: &str) -> Result<String, String> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.join(rel));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        let mut dir = exe.parent().map(|p| p.to_path_buf());
+        for _ in 0..5 {
+            if let Some(d) = &dir {
+                candidates.push(d.join(rel));
+                dir = d.parent().map(|p| p.to_path_buf());
+            } else {
+                break;
+            }
+        }
+    }
+    let found = candidates.into_iter().find(|p| p.is_file());
+    let path = match found {
+        Some(p) => p,
+        None => {
+            return Err(format!(
+                "source file not found: {rel} (searched relative to the working directory and executable folder)"
+            ))
+        }
+    };
+    #[cfg(windows)]
+    let spawned = Command::new("cmd")
+        .arg("/C")
+        .arg("start")
+        .arg("")
+        .arg(&path)
+        .spawn();
+    #[cfg(target_os = "macos")]
+    let spawned = Command::new("open").arg(&path).spawn();
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    let spawned = Command::new("xdg-open").arg(&path).spawn();
+    spawned.map_err(|e| format!("failed to open {rel}: {e}"))?;
+    Ok(format!("opened {rel}"))
+}
+
+fn file_drop_filter(
+    event: iced::Event,
+    _status: iced::event::Status,
+    _window: iced::window::Id,
+) -> Option<Message> {
+    match event {
+        iced::Event::Window(iced::window::Event::FileDropped(path)) => {
+            Some(Message::FileDropped(path))
+        }
+        _ => None,
+    }
+}
+
+struct AppState {
+    active_tab: Tab,
+    settings: Settings,
+    settings_path: PathBuf,
+    settings_warning: Option<String>,
+    saved_at: Option<String>,
+    pair_code: String,
+    advanced_open: bool,
+    activity_log_open: bool,
+    transparency_modal: TransparencyModalState,
+    health_text: String,
+    health_ok: Option<bool>,
+    confirm_unlink: bool,
+    hw_probe: Option<HwProbeSnapshot>,
+    hw_probe_error: Option<String>,
+    assignments: Vec<RunSpec>,
+    assignments_discord: String,
+    fairbench_exe: String,
+    fairbench_console: String,
+    input_path: String,
+    run_code: String,
+    console_choice: String,
+    crashed: bool,
+    build_expires_at: Option<i64>,
+    queue: DraftQueue,
+    drafts: Vec<Draft>,
+    dirty_runs: Vec<DirtyRun>,
+    selected_draft: Option<String>,
+    selected_file: Option<String>,
+    active_ops: BTreeSet<String>,
+    active_run: Option<ActiveRunState>,
+    fairbench_pid: Arc<Mutex<Option<u32>>>,
+    fairbench_log_buffer: Arc<Mutex<VecDeque<String>>>,
+    log_lines: VecDeque<String>,
+    toast: Option<(ToastKind, String)>,
+    now_unix: i64,
+    kit_path_override_text: String,
+}
+
+impl AppState {
+    fn boot() -> (Self, Task<Message>) {
         let settings_path = Settings::default_path();
         let (settings, settings_warning) = Settings::load_from_with_warning(&settings_path);
-        let (tx, rx) = channel::<Envelope>();
         let queue = DraftQueue::new(DraftQueue::default_dir());
-        let mut app = Self {
+        let kit_override_text = settings.kit_path_override.clone().unwrap_or_default();
+        let mut state = Self {
+            active_tab: Tab::AssignmentsRun,
             settings,
             settings_path,
-            tab: Tab::AssignmentsRun,
-            tx,
-            rx,
-            active_ops: BTreeSet::new(),
-            saved_at: None,
             settings_warning,
+            saved_at: None,
             pair_code: String::new(),
-            transparency_open: false,
-            transparency_check: false,
+            advanced_open: false,
+            activity_log_open: false,
+            transparency_modal: TransparencyModalState::default(),
             health_text: "not checked".to_string(),
             health_ok: None,
             confirm_unlink: false,
+            hw_probe: None,
+            hw_probe_error: None,
             assignments: Vec::new(),
             assignments_discord: String::new(),
             fairbench_exe: String::new(),
@@ -177,25 +574,89 @@ impl App {
             build_expires_at: None,
             queue,
             drafts: Vec::new(),
+            dirty_runs: Vec::new(),
             selected_draft: None,
             selected_file: None,
+            active_ops: BTreeSet::new(),
+            active_run: None,
+            fairbench_pid: Arc::new(Mutex::new(None)),
+            fairbench_log_buffer: Arc::new(Mutex::new(VecDeque::new())),
+            log_lines: VecDeque::new(),
             toast: None,
-            activity_log: Vec::new(),
+            now_unix: chrono::Utc::now().timestamp(),
+            kit_path_override_text: kit_override_text,
         };
-        if let Some(w) = app.settings_warning.clone() {
-            app.log(ToastKind::Warning, w);
+        if let Some(w) = state.settings_warning.clone() {
+            state.log(ToastKind::Warning, w);
         }
-        // Initial draft list loads on a worker thread, never the UI thread.
-        app.spawn_refresh_drafts();
-        app
+        // Initial loads run as tasks on worker threads, never in boot/view.
+        state.active_ops.insert("list-drafts".to_string());
+        state.active_ops.insert("list-dirty".to_string());
+        state.active_ops.insert("hw-probe".to_string());
+        let queue_dir = state.queue.dir.clone();
+        let kit = state.effective_kit_path();
+        let drafts_task = Task::perform(
+            blocking(move || Ok::<Vec<Draft>, String>(DraftQueue::new(queue_dir).list())),
+            |r: Result<Vec<Draft>, String>| Message::DraftsLoaded(r.unwrap_or_default()),
+        );
+        let dirty_task = Task::perform(
+            blocking(move || Ok::<Vec<DirtyRun>, String>(list_dirty_runs(kit))),
+            |r: Result<Vec<DirtyRun>, String>| Message::DirtyRunsLoaded(r.unwrap_or_default()),
+        );
+        let probe_task = Task::perform(
+            blocking(move || hw_probe::probe_hardware().map_err(|e| e.to_string())),
+            Message::HwProbeReady,
+        );
+        (state, Task::batch([drafts_task, dirty_task, probe_task]))
+    }
+
+    fn subscription(state: &AppState) -> Subscription<Message> {
+        let drop_sub = iced::event::listen_with(file_drop_filter);
+        if state.needs_tick() {
+            Subscription::batch([
+                time::every(time::Duration::from_secs(1)).map(Message::Tick),
+                drop_sub,
+            ])
+        } else {
+            drop_sub
+        }
+    }
+
+    fn needs_tick(&self) -> bool {
+        self.active_run.is_some()
+            || !self.active_ops.is_empty()
+            || !self.assignments.is_empty()
+            || self.build_expires_at.is_some()
+            || self.drafts.iter().any(|d| d.expires_at.is_some())
     }
 
     fn log(&mut self, kind: ToastKind, msg: impl Into<String>) {
         let m = msg.into();
         self.toast = Some((kind, m.clone()));
-        self.activity_log.push(format!("{} {m}", now_hms()));
-        if self.activity_log.len() > 100 {
-            self.activity_log.remove(0);
+        self.push_log_line(format!("{} {m}", now_hms()));
+    }
+
+    fn push_log_line(&mut self, line: String) {
+        self.log_lines.push_back(line);
+        while self.log_lines.len() > 100 {
+            self.log_lines.pop_front();
+        }
+    }
+
+    fn drain_fairbench_log(&mut self) {
+        let lines: Vec<String> = match self.fairbench_log_buffer.lock() {
+            Ok(mut buf) => buf.drain(..).collect(),
+            Err(_) => Vec::new(),
+        };
+        for line in lines {
+            self.push_log_line(format!("{} {line}", now_hms()));
+        }
+        if let Some(run) = &mut self.active_run {
+            if let Ok(slot) = self.fairbench_pid.lock() {
+                if slot.is_some() {
+                    run.pid = *slot;
+                }
+            }
         }
     }
 
@@ -210,237 +671,25 @@ impl App {
         ActivityClient::new(self.settings.clone())
     }
 
-    fn is_busy(&self) -> bool {
-        !self.active_ops.is_empty()
-    }
-
-    /// Run `work` on a worker thread, tracking it under `op` until its
-    /// result message comes back through the channel.
-    fn spawn_op<F>(&mut self, op: &'static str, work: F)
-    where
-        F: FnOnce() -> Msg + Send + 'static,
-    {
-        self.active_ops.insert(op.to_string());
-        let tx = self.tx.clone();
-        std::thread::spawn(move || {
-            let msg = work();
-            let _ = tx.send(Envelope { op, msg });
-        });
-    }
-
-    fn poll_messages(&mut self) {
-        let mut pending: Vec<Envelope> = Vec::new();
-        while let Ok(e) = self.rx.try_recv() {
-            pending.push(e);
+    /// UI-side socket gate mirroring the ActivityClient pre-socket guards:
+    /// no network task is spawned unless the tester opted in (Connect)
+    /// and accepted the transparency screen.
+    fn network_allowed(&mut self, what: &str) -> bool {
+        if !self.settings.connect_activity {
+            self.log(
+                ToastKind::Warning,
+                format!("{what} skipped: Connect is OFF in Settings; no network call made"),
+            );
+            false
+        } else if !self.settings.transparency_accepted {
+            self.log(
+                ToastKind::Warning,
+                format!("{what} skipped: transparency screen not accepted; no network call made"),
+            );
+            false
+        } else {
+            true
         }
-        for env in pending {
-            self.active_ops.remove(env.op);
-            match env.msg {
-                Msg::Health(Ok(h)) => {
-                    self.health_ok = Some(h.ok);
-                    self.health_text = format!("ok={} athena_configured={}", h.ok, h.athena_configured);
-                }
-                Msg::Health(Err(e)) => {
-                    self.health_ok = Some(false);
-                    self.health_text = format!("health failed: {e}");
-                    self.log(ToastKind::Warning, format!("health check failed: {e}"));
-                }
-                Msg::Assignments(Ok(resp)) => {
-                    self.assignments_discord = resp.discord_id.clone();
-                    self.assignments = expand_assignments(&resp.assignments);
-                    self.log(ToastKind::Success, format!("loaded {} run spec(s)", self.assignments.len()));
-                }
-                Msg::Assignments(Err(e)) => {
-                    self.log(ToastKind::Error, format!("assignments failed: {e}"))
-                }
-                Msg::Pair(Ok(resp)) => {
-                    self.settings.token = Some(resp.token);
-                    self.settings.discord_id = Some(resp.discord_id);
-                    self.pair_code.clear();
-                    self.save_settings();
-                    self.log(ToastKind::Success, "paired; token saved locally");
-                }
-                Msg::Pair(Err(e)) => self.log(ToastKind::Error, format!("pairing failed: {e}")),
-                Msg::Unlink(Ok(unlinked)) => {
-                    self.confirm_unlink = false;
-                    if unlinked {
-                        self.settings.token = None;
-                        self.settings.discord_id = None;
-                        // Claims belong to the old pairing: drop them.
-                        self.assignments.clear();
-                        self.assignments_discord.clear();
-                        self.save_settings();
-                        self.log(ToastKind::Success, "unlinked; local token removed");
-                    } else {
-                        self.log(ToastKind::Warning, "unlink complete (unlinked=false)");
-                    }
-                }
-                Msg::Unlink(Err(e)) => {
-                    self.confirm_unlink = false;
-                    self.log(ToastKind::Error, format!("unlink failed: {e}"));
-                }
-                Msg::BuiltDraft(Ok(d)) => {
-                    self.log(ToastKind::Success, format!("built draft {} [{}]", d.id, d.status.as_str()));
-                    self.selected_draft = Some(d.id.clone());
-                    self.selected_file = d.files.first().map(|f| f.name.clone());
-                    self.tab = Tab::Drafts;
-                    self.spawn_refresh_drafts();
-                }
-                Msg::BuiltDraft(Err(e)) => {
-                    self.log(ToastKind::Error, format!("draft build failed: {e}"))
-                }
-                Msg::DraftSent(id, outcome) => {
-                    self.log(ToastKind::Info, format!("draft {id}: {outcome}"));
-                    self.spawn_refresh_drafts();
-                }
-                Msg::BatchSent(summary) => {
-                    self.log(ToastKind::Info, summary);
-                    self.spawn_refresh_drafts();
-                }
-                Msg::DraftList(list) => {
-                    if let Some(id) = &self.selected_draft {
-                        if !list.iter().any(|d| &d.id == id) {
-                            self.selected_draft = None;
-                            self.selected_file = None;
-                        }
-                    }
-                    self.drafts = list;
-                }
-                Msg::Deleted(id, Ok(true)) => {
-                    if self.selected_draft.as_deref() == Some(id.as_str()) {
-                        self.selected_draft = None;
-                        self.selected_file = None;
-                    }
-                    self.log(ToastKind::Success, format!("deleted draft {id}"));
-                    self.spawn_refresh_drafts();
-                }
-                Msg::Deleted(_id, Ok(false)) => {
-                    self.log(ToastKind::Warning, "draft not found (already deleted?)");
-                    self.spawn_refresh_drafts();
-                }
-                Msg::Deleted(_id, Err(e)) => {
-                    self.log(ToastKind::Error, format!("delete failed: {e}"))
-                }
-                Msg::FairBenchDone(ok, text) => {
-                    let kind = if ok { ToastKind::Success } else { ToastKind::Error };
-                    self.log(kind, text);
-                }
-                Msg::LogLine(line) => {
-                    self.activity_log.push(format!("{} {line}", now_hms()));
-                    if self.activity_log.len() > 100 {
-                        self.activity_log.remove(0);
-                    }
-                }
-            }
-        }
-    }
-
-    fn open_transparency(&mut self) {
-        // Every opening starts unchecked; Accept/Cancel close immediately.
-        self.transparency_check = false;
-        self.transparency_open = true;
-    }
-
-    fn spawn_pair(&mut self) {
-        if self.pair_code.trim().is_empty() {
-            self.log(ToastKind::Warning, "enter a pairing code first");
-            return;
-        }
-        if !self.settings.transparency_accepted {
-            self.open_transparency();
-            return;
-        }
-        // A new pairing invalidates claims made under any previous pairing.
-        self.assignments.clear();
-        self.assignments_discord.clear();
-        let client = self.client();
-        let code = self.pair_code.clone();
-        let label = self.settings.device_label.clone();
-        self.spawn_op("pair", move || Msg::Pair(client.pair(&code, &label).map_err(|e| e.to_string())));
-    }
-
-    fn spawn_health(&mut self) {
-        let client = self.client();
-        self.spawn_op("health", move || Msg::Health(client.health().map_err(|e| e.to_string())));
-    }
-
-    fn spawn_assignments(&mut self) {
-        let client = self.client();
-        self.spawn_op("assignments", move || {
-            Msg::Assignments(client.assignments().map_err(|e| e.to_string()))
-        });
-    }
-
-    fn spawn_unlink(&mut self) {
-        let client = self.client();
-        self.spawn_op("unlink", move || Msg::Unlink(client.unlink().map_err(|e| e.to_string())));
-    }
-
-    fn spawn_refresh_drafts(&mut self) {
-        let dir = self.queue.dir.clone();
-        self.spawn_op("list-drafts", move || {
-            let queue = DraftQueue::new(dir);
-            Msg::DraftList(queue.list())
-        });
-    }
-
-    fn spawn_build(&mut self) {
-        let queue_dir = self.queue.dir.clone();
-        let input = PathBuf::from(self.input_path.clone());
-        let code = self.run_code.clone();
-        let console = self.console_choice.clone();
-        let crashed = self.crashed;
-        let expires_at = self.build_expires_at;
-        let include = self.settings.send_screenshots;
-        self.spawn_op("build-draft", move || {
-            let queue = DraftQueue::new(queue_dir);
-            let r = build_draft(
-                &queue,
-                &input,
-                &code,
-                &console,
-                &BuildOptions { include_screenshots: include, crashed, expires_at },
-            )
-            .map_err(|e| e.to_string());
-            Msg::BuiltDraft(r)
-        });
-    }
-
-    fn spawn_send(&mut self, id: String) {
-        let client = self.client();
-        let queue_dir = self.queue.dir.clone();
-        self.spawn_op("send-draft", move || {
-            let queue = DraftQueue::new(queue_dir);
-            let outcome = match queue.load(&id) {
-                Ok(mut d) => match send_draft(&queue, &client, &mut d) {
-                    Ok(st) => format!("status={}", st.as_str()),
-                    Err(e) => format!("error: {e} (status={})", d.status.as_str()),
-                },
-                Err(e) => format!("load error: {e}"),
-            };
-            Msg::DraftSent(id, outcome)
-        });
-    }
-
-    fn spawn_batch_send(&mut self) {
-        let client = self.client();
-        let queue_dir = self.queue.dir.clone();
-        self.spawn_op("batch-send", move || {
-            let queue = DraftQueue::new(queue_dir);
-            let results = batch_send_pending(&queue, &client);
-            let sent = results.iter().filter(|r| r.error.is_none()).count();
-            let summary =
-                format!("batch send: {} attempted, {} ok, {} errors", results.len(), sent, results.len() - sent);
-            Msg::BatchSent(summary)
-        });
-    }
-
-    fn spawn_delete(&mut self, id: String) {
-        let queue_dir = self.queue.dir.clone();
-        self.spawn_op("delete-draft", move || {
-            let queue = DraftQueue::new(queue_dir);
-            Msg::Deleted(id.clone(), queue.delete(&id).map_err(|e| e.to_string()))
-        });
     }
 
     fn effective_kit_path(&self) -> Option<PathBuf> {
@@ -453,686 +702,1814 @@ impl App {
         detect_kit()
     }
 
-    fn spawn_fairbench(&mut self, script: PathBuf, exe: String, profile: &'static str) {
-        // Long-running: stdout/stderr lines stream into the Activity Log
-        // as they arrive (empty-op LogLine messages), and the final
-        // FairBenchDone message clears the "fairbench" active op.
-        use std::io::{BufRead, BufReader};
-        use std::process::Stdio;
-        self.active_ops.insert("fairbench".to_string());
-        let tx = self.tx.clone();
-        std::thread::spawn(move || {
-            let spawned = Command::new("powershell")
-                .arg("-ExecutionPolicy")
-                .arg("Bypass")
-                .arg("-File")
-                .arg(&script)
-                .arg("-ExePath")
-                .arg(&exe)
-                .arg("-Profile")
-                .arg(profile)
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn();
-            let mut child = match spawned {
-                Ok(c) => c,
-                Err(e) => {
-                    let _ = tx.send(Envelope {
-                        op: "fairbench",
-                        msg: Msg::FairBenchDone(false, format!("FairBench launch failed: {e}")),
-                    });
-                    return;
-                }
-            };
-            if let Some(stderr) = child.stderr.take() {
-                let tx_err = tx.clone();
-                std::thread::spawn(move || {
-                    for line in BufReader::new(stderr).lines().flatten() {
-                        let _ = tx_err.send(Envelope { op: "", msg: Msg::LogLine(line) });
-                    }
-                });
-            }
-            let mut tail: Vec<String> = Vec::new();
-            if let Some(stdout) = child.stdout.take() {
-                for line in BufReader::new(stdout).lines() {
-                    match line {
-                        Ok(l) => {
-                            if !l.trim().is_empty() {
-                                tail.push(l.clone());
-                                if tail.len() > 40 {
-                                    tail.remove(0);
-                                }
-                            }
-                            let _ = tx.send(Envelope { op: "", msg: Msg::LogLine(l) });
-                        }
-                        Err(_) => break,
-                    }
-                }
-            }
-            match child.wait() {
-                Ok(status) => {
-                    let ok = status.success();
-                    let _ = tx.send(Envelope {
-                        op: "fairbench",
-                        msg: Msg::FairBenchDone(
-                            ok,
-                            format!("FairBench finished (exit {:?}): {}", status.code(), tail.join(" | ")),
-                        ),
-                    });
-                }
-                Err(e) => {
-                    let _ = tx.send(Envelope {
-                        op: "fairbench",
-                        msg: Msg::FairBenchDone(false, format!("FairBench wait failed: {e}")),
-                    });
-                }
-            }
-        });
+    fn open_transparency(&mut self) {
+        // Every opening starts unchecked; Accept/Cancel close immediately.
+        self.transparency_modal = TransparencyModalState {
+            open: true,
+            check: false,
+        };
     }
 
-    fn ui_assignments_run(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Assignments & Run");
-        ui.separator();
-        ui.label(
-            egui::RichText::new(
-                "Claiming happens in Discord #tester-claims - never auto-claimed in this app. Fetch shows claims already made for your paired Discord ID.",
-            )
-            .background_color(egui::Color32::from_rgb(120, 95, 20))
-            .color(egui::Color32::from_rgb(255, 235, 160)),
-        );
-        ui.horizontal(|ui| {
-            if ui.button("Fetch assignments").clicked() {
-                self.spawn_assignments();
-            }
-            if !self.assignments_discord.is_empty() {
-                ui.label(format!("discord_id: {}", self.assignments_discord));
-            }
-        });
-        ui.separator();
-        ui.label(egui::RichText::new("Assignments").strong());
-        let now = chrono::Utc::now().timestamp();
-        let mut use_clicked: Option<RunSpec> = None;
-        egui::ScrollArea::vertical().max_height(200.0).show(ui, |ui| {
-            egui::Grid::new("assignments_grid").striped(true).show(ui, |ui| {
-                ui.label(egui::RichText::new("Run code").strong());
-                ui.label(egui::RichText::new("Console").strong());
-                ui.label(egui::RichText::new("Build").strong());
-                ui.label(egui::RichText::new("Snapshot").strong());
-                ui.label(egui::RichText::new("Countdown").strong());
-                ui.label(egui::RichText::new("").strong());
-                ui.end_row();
-                for spec in &self.assignments {
-                    ui.label(&spec.run_code);
-                    ui.label(&spec.console);
-                    ui.label(format!("{}/{}", spec.owner, spec.repo));
-                    ui.label(format!("{} @ {}", spec.snapshot_tag, spec.snapshot_commit));
-                    ui.label(fmt_countdown(spec.expires_at - now));
-                    if ui.button("Use").clicked() {
-                        use_clicked = Some(spec.clone());
-                    }
-                    ui.end_row();
-                }
-            });
-            if self.assignments.is_empty() {
-                ui.label("No assignments loaded. Pair first (Settings), enable Connect, then Fetch. BOTH claims appear as separate S and X rows.");
-            }
-        });
-        if let Some(spec) = use_clicked {
-            self.run_code = spec.run_code.clone();
-            self.console_choice = spec.console.clone();
-            self.build_expires_at = Some(spec.expires_at);
+    fn pair_task(&mut self) -> Task<Message> {
+        if self.pair_code.trim().is_empty() {
+            self.log(ToastKind::Warning, "enter a pairing code first");
+            return Task::none();
+        }
+        if !self.settings.connect_activity {
             self.log(
-                ToastKind::Info,
-                format!("loaded run code {} ({}) into the draft builder", spec.run_code, spec.console),
+                ToastKind::Warning,
+                "pairing failed: connect_activity is off (opt-in disabled); no network call made",
+            );
+            return Task::none();
+        }
+        if !self.settings.transparency_accepted {
+            self.open_transparency();
+            return Task::none();
+        }
+        // A new pairing invalidates claims made under any previous pairing.
+        self.assignments.clear();
+        self.assignments_discord.clear();
+        self.active_ops.insert("pair".to_string());
+        let client = self.client();
+        let code = self.pair_code.clone();
+        let label = self.settings.device_label.clone();
+        let hw_value = self
+            .hw_probe
+            .as_ref()
+            .map(|s| serde_json::to_value(s).unwrap_or(serde_json::Value::Null));
+        Task::perform(
+            blocking(move || {
+                client
+                    .pair_with_hw_probe(&code, &label, hw_value)
+                    .map_err(|e| e.to_string())
+            }),
+            Message::PairResult,
+        )
+    }
+
+    fn health_task(&mut self) -> Task<Message> {
+        if !self.network_allowed("health check") {
+            self.health_text = "not checked".to_string();
+            self.health_ok = None;
+            return Task::none();
+        }
+        self.active_ops.insert("health".to_string());
+        let client = self.client();
+        Task::perform(
+            blocking(move || client.health().map_err(|e| e.to_string())),
+            Message::HealthChecked,
+        )
+    }
+
+    fn assignments_task(&mut self) -> Task<Message> {
+        if !self.network_allowed("assignments fetch") {
+            return Task::none();
+        }
+        self.active_ops.insert("assignments".to_string());
+        let client = self.client();
+        Task::perform(
+            blocking(move || client.assignments().map_err(|e| e.to_string())),
+            Message::AssignmentsLoaded,
+        )
+    }
+
+    fn unlink_task(&mut self) -> Task<Message> {
+        if !self.network_allowed("unlink") {
+            self.confirm_unlink = false;
+            return Task::none();
+        }
+        self.active_ops.insert("unlink".to_string());
+        let client = self.client();
+        Task::perform(
+            blocking(move || client.unlink().map_err(|e| e.to_string())),
+            Message::UnlinkResult,
+        )
+    }
+
+    fn refresh_drafts_task(&mut self) -> Task<Message> {
+        self.active_ops.insert("list-drafts".to_string());
+        let dir = self.queue.dir.clone();
+        Task::perform(
+            blocking(move || Ok::<Vec<Draft>, String>(DraftQueue::new(dir).list())),
+            |r: Result<Vec<Draft>, String>| Message::DraftsLoaded(r.unwrap_or_default()),
+        )
+    }
+
+    fn refresh_dirty_task(&mut self) -> Task<Message> {
+        self.active_ops.insert("list-dirty".to_string());
+        let kit = self.effective_kit_path();
+        Task::perform(
+            blocking(move || Ok::<Vec<DirtyRun>, String>(list_dirty_runs(kit))),
+            |r: Result<Vec<DirtyRun>, String>| Message::DirtyRunsLoaded(r.unwrap_or_default()),
+        )
+    }
+
+    fn hw_probe_task(&mut self) -> Task<Message> {
+        self.active_ops.insert("hw-probe".to_string());
+        Task::perform(
+            blocking(move || hw_probe::probe_hardware().map_err(|e| e.to_string())),
+            Message::HwProbeReady,
+        )
+    }
+
+    fn launch_fairbench_task(&mut self) -> Task<Message> {
+        let exe = self.fairbench_exe.trim().to_string();
+        if !Path::new(&exe).exists() {
+            self.log(ToastKind::Error, format!("executable not found: {exe}"));
+            return Task::none();
+        }
+        let kit_path = match self.effective_kit_path() {
+            Some(k) => k,
+            None => {
+                self.log(
+                    ToastKind::Error,
+                    "FairBench kit not found; set a kit path override in Settings",
+                );
+                return Task::none();
+            }
+        };
+        let profile: &'static str = if self.fairbench_console == "X" {
+            "series-x"
+        } else {
+            "series-s"
+        };
+        if let Ok(mut slot) = self.fairbench_pid.lock() {
+            *slot = None;
+        }
+        if let Ok(mut buf) = self.fairbench_log_buffer.lock() {
+            buf.clear();
+        }
+        self.active_ops.insert("fairbench".to_string());
+        self.active_run = Some(ActiveRunState {
+            exe: exe.clone(),
+            profile: profile.to_string(),
+            started_at: now_hms(),
+            pid: None,
+        });
+        let script = kit_path.join("run_fairbench.ps1");
+        let log_buffer = self.fairbench_log_buffer.clone();
+        let pid_slot = self.fairbench_pid.clone();
+        Task::perform(
+            blocking(move || -> Result<(bool, String), String> {
+                let spawned = Command::new("powershell")
+                    .arg("-ExecutionPolicy")
+                    .arg("Bypass")
+                    .arg("-File")
+                    .arg(&script)
+                    .arg("-ExePath")
+                    .arg(&exe)
+                    .arg("-Profile")
+                    .arg(profile)
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn();
+                let mut child = match spawned {
+                    Ok(c) => c,
+                    Err(e) => return Ok((false, format!("FairBench launch failed: {e}"))),
+                };
+                if let Ok(mut slot) = pid_slot.lock() {
+                    *slot = Some(child.id());
+                }
+                if let Some(stderr) = child.stderr.take() {
+                    let buf = log_buffer.clone();
+                    std::thread::spawn(move || {
+                        for line in BufReader::new(stderr).lines().flatten() {
+                            push_shared_line(&buf, line);
+                        }
+                    });
+                }
+                let mut tail: Vec<String> = Vec::new();
+                if let Some(stdout) = child.stdout.take() {
+                    for line in BufReader::new(stdout).lines() {
+                        match line {
+                            Ok(l) => {
+                                if !l.trim().is_empty() {
+                                    tail.push(l.clone());
+                                    if tail.len() > 40 {
+                                        tail.remove(0);
+                                    }
+                                }
+                                push_shared_line(&log_buffer, l);
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                }
+                match child.wait() {
+                    Ok(status) => Ok((
+                        status.success(),
+                        format!(
+                            "FairBench finished (exit {:?}): {}",
+                            status.code(),
+                            tail.join(" | ")
+                        ),
+                    )),
+                    Err(e) => Ok((false, format!("FairBench wait failed: {e}"))),
+                }
+            }),
+            |r: Result<(bool, String), String>| match r {
+                Ok((ok, text)) => Message::FairBenchFinished(ok, text),
+                Err(e) => Message::FairBenchFinished(false, e),
+            },
+        )
+    }
+
+    fn abort_fairbench_task(&mut self) -> Task<Message> {
+        let pid = self
+            .active_run
+            .as_ref()
+            .and_then(|r| r.pid)
+            .or_else(|| self.fairbench_pid.lock().ok().and_then(|s| *s));
+        let pid = match pid {
+            Some(p) => p,
+            None => {
+                self.log(
+                    ToastKind::Warning,
+                    "no FairBench run pid recorded yet; nothing to abort",
+                );
+                return Task::none();
+            }
+        };
+        Task::perform(
+            blocking(move || -> Result<String, String> {
+                #[cfg(windows)]
+                {
+                    let st = Command::new("taskkill")
+                        .arg("/PID")
+                        .arg(pid.to_string())
+                        .arg("/T")
+                        .arg("/F")
+                        .status()
+                        .map_err(|e| e.to_string())?;
+                    return Ok(format!(
+                        "abort requested for FairBench pid {pid} (taskkill exit {:?})",
+                        st.code()
+                    ));
+                }
+                #[cfg(not(windows))]
+                {
+                    return Ok(format!(
+                        "abort unsupported on this platform for FairBench pid {pid}"
+                    ));
+                }
+            }),
+            Message::RunAbortResult,
+        )
+    }
+
+    fn build_draft_task(&mut self) -> Task<Message> {
+        self.active_ops.insert("build-draft".to_string());
+        let queue_dir = self.queue.dir.clone();
+        let input = PathBuf::from(self.input_path.clone());
+        let code = self.run_code.clone();
+        let console = self.console_choice.clone();
+        let crashed = self.crashed;
+        let expires_at = self.build_expires_at;
+        let include = self.settings.send_screenshots;
+        Task::perform(
+            blocking(move || {
+                let queue = DraftQueue::new(queue_dir);
+                build_draft(
+                    &queue,
+                    &input,
+                    &code,
+                    &console,
+                    &BuildOptions {
+                        include_screenshots: include,
+                        crashed,
+                        expires_at,
+                    },
+                )
+                .map_err(|e| e.to_string())
+            }),
+            Message::DraftBuilt,
+        )
+    }
+
+    fn send_draft_task(&mut self, id: String) -> Task<Message> {
+        if !self.network_allowed("draft send") {
+            return Task::none();
+        }
+        self.active_ops.insert("send-draft".to_string());
+        let client = self.client();
+        let queue_dir = self.queue.dir.clone();
+        let id_for_result = id.clone();
+        Task::perform(
+            blocking(move || -> Result<(String, String), String> {
+                let queue = DraftQueue::new(queue_dir);
+                let outcome = match queue.load(&id) {
+                    Ok(mut d) => match send_draft(&queue, &client, &mut d) {
+                        Ok(st) => format!("status={}", st.as_str()),
+                        Err(e) => format!("error: {e} (status={})", d.status.as_str()),
+                    },
+                    Err(e) => format!("load error: {e}"),
+                };
+                Ok((id, outcome))
+            }),
+            move |r: Result<(String, String), String>| match r {
+                Ok((id, outcome)) => Message::DraftSent(id, outcome),
+                Err(e) => Message::DraftSent(id_for_result, format!("error: {e}")),
+            },
+        )
+    }
+
+    fn batch_send_task(&mut self) -> Task<Message> {
+        let pending = self
+            .drafts
+            .iter()
+            .filter(|d| d.status == DraftStatus::Pending)
+            .count();
+        if pending == 0 {
+            self.log(ToastKind::Info, "batch send: 0 attempted, 0 ok, 0 errors");
+            return Task::none();
+        }
+        if !self.network_allowed("batch send") {
+            return Task::none();
+        }
+        self.active_ops.insert("batch-send".to_string());
+        let client = self.client();
+        let queue_dir = self.queue.dir.clone();
+        Task::perform(
+            blocking(move || -> Result<String, String> {
+                let queue = DraftQueue::new(queue_dir);
+                let results = batch_send_pending(&queue, &client);
+                let sent = results.iter().filter(|r| r.error.is_none()).count();
+                Ok(format!(
+                    "batch send: {} attempted, {} ok, {} errors",
+                    results.len(),
+                    sent,
+                    results.len() - sent
+                ))
+            }),
+            |r: Result<String, String>| {
+                Message::BatchSent(r.unwrap_or_else(|e| format!("batch send failed: {e}")))
+            },
+        )
+    }
+
+    fn delete_draft_task(&mut self, id: String) -> Task<Message> {
+        self.active_ops.insert("delete-draft".to_string());
+        let queue_dir = self.queue.dir.clone();
+        let id_for_result = id.clone();
+        Task::perform(
+            blocking(move || -> Result<(String, Result<bool, String>), String> {
+                let queue = DraftQueue::new(queue_dir);
+                Ok((id.clone(), queue.delete(&id).map_err(|e| e.to_string())))
+            }),
+            move |r: Result<(String, Result<bool, String>), String>| match r {
+                Ok((id, res)) => Message::DraftDeleted(id, res),
+                Err(e) => Message::DraftDeleted(id_for_result, Err(e)),
+            },
+        )
+    }
+
+    /// Explicit opt-in dirty send. Uses only the existing crashed-draft
+    /// client path: build a crashed draft (extracting `.7z` bundles to a
+    /// temp tree first so the builder can scrub their contents), then
+    /// `send_draft`. No new bot endpoint is invented.
+    fn send_dirty_task(&mut self, path_key: &str) -> Task<Message> {
+        let entry = match self
+            .dirty_runs
+            .iter()
+            .find(|d| d.path.display().to_string() == path_key)
+        {
+            Some(e) => e.clone(),
+            None => {
+                self.log(
+                    ToastKind::Warning,
+                    "dirty run no longer listed; refresh the Dirty tab",
+                );
+                return Task::none();
+            }
+        };
+        let run_code = match &entry.run_code {
+            Some(c) => c.clone(),
+            None => {
+                self.log(
+                    ToastKind::Warning,
+                    format!(
+                        "send disabled for {}: no AV- run code parseable from the filename",
+                        entry.name
+                    ),
+                );
+                return Task::none();
+            }
+        };
+        if !self.network_allowed("dirty run send") {
+            return Task::none();
+        }
+        self.active_ops.insert("send-dirty".to_string());
+        let console = entry.console.clone().unwrap_or_else(|| "S".to_string());
+        let client = self.client();
+        let queue_dir = self.queue.dir.clone();
+        let include_screenshots = self.settings.send_screenshots;
+        let kind = entry.kind;
+        let path = entry.path.clone();
+        Task::perform(
+            blocking(move || -> Result<String, String> {
+                let nanos = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                let tmp_root = std::env::temp_dir().join(format!(
+                    "activity-workbench-dirty-{}-{nanos}",
+                    std::process::id()
+                ));
+                let (input_path, cleanup) = if kind == DirtyKind::ParityBundle {
+                    extract_7z_bundle(&path, &tmp_root)?;
+                    (tmp_root.clone(), Some(tmp_root))
+                } else {
+                    (path.clone(), None)
+                };
+                let queue = DraftQueue::new(queue_dir);
+                let built = build_draft(
+                    &queue,
+                    &input_path,
+                    &run_code,
+                    &console,
+                    &BuildOptions {
+                        include_screenshots,
+                        crashed: true,
+                        expires_at: None,
+                    },
+                );
+                let result = match built {
+                    Ok(mut draft) => match send_draft(&queue, &client, &mut draft) {
+                        Ok(st) => Ok(format!(
+                            "dirty run sent via crashed-draft path: draft {} status={} (NON-SCORING)",
+                            draft.id,
+                            st.as_str()
+                        )),
+                        Err(e) => Err(format!(
+                            "dirty send failed for draft {}: {e} (status={})",
+                            draft.id,
+                            draft.status.as_str()
+                        )),
+                    },
+                    Err(e) => Err(format!("dirty draft build failed: {e}")),
+                };
+                if let Some(dir) = cleanup {
+                    let _ = std::fs::remove_dir_all(&dir);
+                }
+                result
+            }),
+            Message::DirtySendResult,
+        )
+    }
+
+    fn update(&mut self, message: Message) -> Task<Message> {
+        match message {
+            Message::Tick(instant) => {
+                let _ = instant;
+                self.now_unix = chrono::Utc::now().timestamp();
+                self.drain_fairbench_log();
+                Task::none()
+            }
+            Message::TabSelected(tab) => {
+                self.active_tab = tab;
+                Task::none()
+            }
+            Message::DraftsLoaded(list) => {
+                self.active_ops.remove("list-drafts");
+                if let Some(id) = &self.selected_draft {
+                    if !list.iter().any(|d| &d.id == id) {
+                        self.selected_draft = None;
+                        self.selected_file = None;
+                    }
+                }
+                self.drafts = list;
+                Task::none()
+            }
+            Message::DirtyRunsLoaded(list) => {
+                self.active_ops.remove("list-dirty");
+                self.dirty_runs = list;
+                Task::none()
+            }
+            Message::HwProbeReady(result) => {
+                self.active_ops.remove("hw-probe");
+                match result {
+                    Ok(snap) => {
+                        self.hw_probe = Some(snap);
+                        self.hw_probe_error = None;
+                    }
+                    Err(e) => {
+                        self.hw_probe_error = Some(e.clone());
+                        self.log(ToastKind::Warning, format!("hardware probe failed: {e}"));
+                    }
+                }
+                Task::none()
+            }
+            Message::HealthChecked(result) => {
+                self.active_ops.remove("health");
+                match result {
+                    Ok(h) => {
+                        self.health_ok = Some(h.ok);
+                        self.health_text =
+                            format!("ok={} athena_configured={}", h.ok, h.athena_configured);
+                    }
+                    Err(e) => {
+                        self.health_ok = Some(false);
+                        self.health_text = format!("health failed: {e}");
+                        self.log(ToastKind::Warning, format!("health check failed: {e}"));
+                    }
+                }
+                Task::none()
+            }
+            Message::AssignmentsLoaded(result) => {
+                self.active_ops.remove("assignments");
+                match result {
+                    Ok(resp) => {
+                        self.assignments_discord = resp.discord_id.clone();
+                        self.assignments = expand_assignments(&resp.assignments);
+                        self.log(
+                            ToastKind::Success,
+                            format!("loaded {} run spec(s)", self.assignments.len()),
+                        );
+                    }
+                    Err(e) => self.log(ToastKind::Error, format!("assignments failed: {e}")),
+                }
+                Task::none()
+            }
+            Message::PairResult(result) => {
+                self.active_ops.remove("pair");
+                match result {
+                    Ok(resp) => {
+                        self.settings.token = Some(resp.token);
+                        self.settings.discord_id = Some(resp.discord_id);
+                        self.pair_code.clear();
+                        self.save_settings();
+                        self.log(ToastKind::Success, "paired; token saved locally");
+                    }
+                    Err(e) => self.log(ToastKind::Error, format!("pairing failed: {e}")),
+                }
+                Task::none()
+            }
+            Message::UnlinkResult(result) => {
+                self.active_ops.remove("unlink");
+                self.confirm_unlink = false;
+                match result {
+                    Ok(true) => {
+                        self.settings.token = None;
+                        self.settings.discord_id = None;
+                        // Claims belong to the old pairing: drop them.
+                        self.assignments.clear();
+                        self.assignments_discord.clear();
+                        self.save_settings();
+                        self.log(ToastKind::Success, "unlinked; local token removed");
+                    }
+                    Ok(false) => self.log(ToastKind::Warning, "unlink complete (unlinked=false)"),
+                    Err(e) => self.log(ToastKind::Error, format!("unlink failed: {e}")),
+                }
+                Task::none()
+            }
+            Message::DraftBuilt(result) => {
+                self.active_ops.remove("build-draft");
+                match result {
+                    Ok(d) => {
+                        self.log(
+                            ToastKind::Success,
+                            format!("built draft {} [{}]", d.id, d.status.as_str()),
+                        );
+                        self.selected_draft = Some(d.id.clone());
+                        self.selected_file = d.files.first().map(|f| f.name.clone());
+                        self.active_tab = Tab::Drafts;
+                        self.refresh_drafts_task()
+                    }
+                    Err(e) => {
+                        self.log(ToastKind::Error, format!("draft build failed: {e}"));
+                        Task::none()
+                    }
+                }
+            }
+            Message::DraftSent(id, outcome) => {
+                self.active_ops.remove("send-draft");
+                self.log(ToastKind::Info, format!("draft {id}: {outcome}"));
+                self.refresh_drafts_task()
+            }
+            Message::BatchSent(summary) => {
+                self.active_ops.remove("batch-send");
+                self.log(ToastKind::Info, summary);
+                self.refresh_drafts_task()
+            }
+            Message::DraftDeleted(id, result) => {
+                self.active_ops.remove("delete-draft");
+                match result {
+                    Ok(true) => {
+                        if self.selected_draft.as_deref() == Some(id.as_str()) {
+                            self.selected_draft = None;
+                            self.selected_file = None;
+                        }
+                        self.log(ToastKind::Success, format!("deleted draft {id}"));
+                        self.refresh_drafts_task()
+                    }
+                    Ok(false) => {
+                        self.log(ToastKind::Warning, "draft not found (already deleted?)");
+                        self.refresh_drafts_task()
+                    }
+                    Err(e) => {
+                        self.log(ToastKind::Error, format!("delete failed: {e}"));
+                        Task::none()
+                    }
+                }
+            }
+            Message::DirtySendResult(result) => {
+                self.active_ops.remove("send-dirty");
+                match result {
+                    Ok(text) => {
+                        self.log(ToastKind::Success, text);
+                        self.refresh_drafts_task()
+                    }
+                    Err(e) => {
+                        self.log(ToastKind::Error, e);
+                        Task::none()
+                    }
+                }
+            }
+            Message::FairBenchFinished(ok, text) => {
+                self.active_ops.remove("fairbench");
+                self.active_run = None;
+                if let Ok(mut slot) = self.fairbench_pid.lock() {
+                    *slot = None;
+                }
+                self.drain_fairbench_log();
+                let kind = if ok {
+                    ToastKind::Success
+                } else {
+                    ToastKind::Error
+                };
+                self.log(kind, text);
+                Task::none()
+            }
+            Message::RunAbortResult(result) => match result {
+                Ok(text) => {
+                    self.log(ToastKind::Info, text);
+                    Task::none()
+                }
+                Err(e) => {
+                    self.log(ToastKind::Error, format!("abort failed: {e}"));
+                    Task::none()
+                }
+            },
+            Message::ExternalLinkResult(result) => match result {
+                Ok(text) => {
+                    self.log(ToastKind::Info, text);
+                    Task::none()
+                }
+                Err(e) => {
+                    self.log(ToastKind::Warning, e);
+                    Task::none()
+                }
+            },
+            Message::RefreshAssignments => self.assignments_task(),
+            Message::RefreshDrafts => self.refresh_drafts_task(),
+            Message::RefreshDirtyRuns => self.refresh_dirty_task(),
+            Message::TestHealth => self.health_task(),
+            Message::RunHwProbe => self.hw_probe_task(),
+            Message::SubmitPair => self.pair_task(),
+            Message::ConfirmUnlinkClicked => {
+                self.confirm_unlink = true;
+                Task::none()
+            }
+            Message::CancelUnlink => {
+                self.confirm_unlink = false;
+                Task::none()
+            }
+            Message::DoUnlink => self.unlink_task(),
+            Message::OpenTransparencyModal => {
+                self.open_transparency();
+                Task::none()
+            }
+            Message::CloseTransparencyModal => {
+                self.transparency_modal.open = false;
+                Task::none()
+            }
+            Message::TransparencyCheckChanged(v) => {
+                self.transparency_modal.check = v;
+                Task::none()
+            }
+            Message::AcceptTransparency(accepted) => {
+                if accepted {
+                    self.settings.transparency_accepted = true;
+                    self.save_settings();
+                    self.transparency_modal.open = false;
+                    self.log(ToastKind::Success, "transparency accepted");
+                    if !self.pair_code.trim().is_empty() {
+                        return self.pair_task();
+                    }
+                } else {
+                    self.transparency_modal.open = false;
+                }
+                Task::none()
+            }
+            Message::OpenExternalLink(rel) => Task::perform(
+                blocking(move || open_source_file(&rel)),
+                Message::ExternalLinkResult,
+            ),
+            Message::ToggleSetting(which, v) => {
+                match which {
+                    SettingToggle::Connect => self.settings.connect_activity = v,
+                    SettingToggle::Screenshots => self.settings.send_screenshots = v,
+                    SettingToggle::AutoSend => self.settings.auto_send_runs = v,
+                    SettingToggle::GithubUpdates => self.settings.check_github_updates = v,
+                }
+                self.save_settings();
+                Task::none()
+            }
+            Message::ToggleAdvanced => {
+                self.advanced_open = !self.advanced_open;
+                Task::none()
+            }
+            Message::ToggleActivityLog => {
+                self.activity_log_open = !self.activity_log_open;
+                Task::none()
+            }
+            Message::PairCodeChanged(v) => {
+                self.pair_code = v;
+                Task::none()
+            }
+            Message::ApiBaseUrlChanged(v) => {
+                self.settings.api_base_url = v;
+                self.health_text = "not checked".to_string();
+                self.health_ok = None;
+                self.save_settings();
+                Task::none()
+            }
+            Message::DeviceLabelChanged(v) => {
+                self.settings.device_label = v;
+                self.save_settings();
+                Task::none()
+            }
+            Message::KitPathOverrideChanged(v) => {
+                self.kit_path_override_text = v.clone();
+                self.settings.kit_path_override = Some(v);
+                self.save_settings();
+                Task::none()
+            }
+            Message::BrowseKitPath => {
+                // Native picker dialog, as in the previous GUI. The dialog
+                // itself is interactive; no heavy work runs here.
+                if let Some(path) = rfd::FileDialog::new().pick_folder() {
+                    let text = path.display().to_string();
+                    self.kit_path_override_text = text.clone();
+                    self.settings.kit_path_override = Some(text);
+                    self.save_settings();
+                }
+                Task::none()
+            }
+            Message::FairbenchExeChanged(v) => {
+                self.fairbench_exe = v;
+                Task::none()
+            }
+            Message::FairbenchConsoleChanged(v) => {
+                self.fairbench_console = v;
+                Task::none()
+            }
+            Message::BrowseFairbenchExe => {
+                if let Some(path) = rfd::FileDialog::new()
+                    .add_filter("Executable", &["exe"])
+                    .pick_file()
+                {
+                    self.fairbench_exe = path.display().to_string();
+                }
+                Task::none()
+            }
+            Message::InputPathChanged(v) => {
+                self.input_path = v;
+                Task::none()
+            }
+            Message::BrowseInputFolder => {
+                if let Some(path) = rfd::FileDialog::new().pick_folder() {
+                    self.input_path = path.display().to_string();
+                }
+                Task::none()
+            }
+            Message::BrowseInputZip => {
+                if let Some(path) = rfd::FileDialog::new()
+                    .add_filter("ZIP archive", &["zip"])
+                    .pick_file()
+                {
+                    self.input_path = path.display().to_string();
+                }
+                Task::none()
+            }
+            Message::RunCodeChanged(v) => {
+                self.run_code = v;
+                Task::none()
+            }
+            Message::ConsoleChoiceChanged(v) => {
+                self.console_choice = v;
+                Task::none()
+            }
+            Message::CrashedChanged(v) => {
+                self.crashed = v;
+                Task::none()
+            }
+            Message::ClearBuildExpiry => {
+                self.build_expires_at = None;
+                Task::none()
+            }
+            Message::UseAssignment(spec) => {
+                self.run_code = spec.run_code.clone();
+                self.console_choice = spec.console.clone();
+                self.build_expires_at = Some(spec.expires_at);
+                self.log(
+                    ToastKind::Info,
+                    format!(
+                        "loaded run code {} ({}) into the draft builder",
+                        spec.run_code, spec.console
+                    ),
+                );
+                Task::none()
+            }
+            Message::LaunchFairBench => self.launch_fairbench_task(),
+            Message::AbortFairBench => self.abort_fairbench_task(),
+            Message::BuildDraft => {
+                if self.input_path.trim().is_empty() || self.run_code.trim().is_empty() {
+                    self.log(
+                        ToastKind::Warning,
+                        "enter an input folder/ZIP and a run code to build",
+                    );
+                    Task::none()
+                } else {
+                    self.build_draft_task()
+                }
+            }
+            Message::SelectDraft(id) => {
+                self.selected_draft = Some(id.clone());
+                self.selected_file = self
+                    .drafts
+                    .iter()
+                    .find(|d| d.id == id)
+                    .and_then(|d| d.files.first().map(|f| f.name.clone()));
+                Task::none()
+            }
+            Message::SelectDraftFile(name) => {
+                self.selected_file = Some(name);
+                Task::none()
+            }
+            Message::SendDraft(id) => self.send_draft_task(id),
+            Message::BatchSendPending => self.batch_send_task(),
+            Message::DeleteEntry(QueueKind::Drafts, id) => self.delete_draft_task(id),
+            Message::SendDirtyRun(path_key) => self.send_dirty_task(&path_key),
+            Message::FileDropped(path) => {
+                self.input_path = path.display().to_string();
+                self.active_tab = Tab::AssignmentsRun;
+                self.log(
+                    ToastKind::Info,
+                    format!("dropped path loaded: {}", self.input_path),
+                );
+                Task::none()
+            }
+        }
+    }
+
+    fn view(&self) -> Element<'_, Message> {
+        if self.transparency_modal.open {
+            return self.transparency_view();
+        }
+        let mut sidebar = column![
+            text("actiVIty Workbench").size(22),
+            text("Pure-Rust telemetry & FairBench runner").size(12),
+            hrule(),
+        ]
+        .spacing(8)
+        .padding(12)
+        .width(Length::Fixed(235.0));
+        for (tab, label) in [
+            (Tab::AssignmentsRun, "Assignments & Run"),
+            (Tab::Drafts, "Scrubbed Drafts"),
+            (Tab::Dirty, "Dirty / Failed Runs"),
+            (Tab::Settings, "Settings & Pairing"),
+        ] {
+            let selected = self.active_tab == tab;
+            sidebar = sidebar.push(
+                button(text(label).width(Length::Fill))
+                    .width(Length::Fill)
+                    .on_press(Message::TabSelected(tab))
+                    .style(move |theme: &Theme, status| {
+                        if selected {
+                            iced::widget::button::primary(theme, status)
+                        } else {
+                            iced::widget::button::secondary(theme, status)
+                        }
+                    }),
             );
         }
-        ui.separator();
+        sidebar = sidebar.push(hrule());
+        sidebar = sidebar.push(status_row(self.settings.connect_activity, "Connect"));
+        sidebar = sidebar.push(status_row(self.settings.token.is_some(), "Paired"));
+        let health_color = match self.health_ok {
+            Some(true) => Color::from_rgb8(80, 200, 110),
+            Some(false) => Color::from_rgb8(220, 80, 70),
+            None => Color::from_rgb8(130, 130, 140),
+        };
+        sidebar = sidebar.push(status_row_color(health_color, "Health"));
+        if !self.active_ops.is_empty() {
+            let ops: Vec<String> = self.active_ops.iter().cloned().collect();
+            sidebar = sidebar
+                .push(text(format!("Working: {}", ops.join(", "))))
+                .spacing(8);
+        }
+        if let Some(saved) = &self.saved_at {
+            sidebar = sidebar
+                .push(
+                    text(format!("Saved {saved}"))
+                        .color(Color::from_rgb8(90, 200, 120))
+                        .size(12),
+                )
+                .spacing(8);
+        }
+
+        let mut main = column![].spacing(10).padding(12).width(Length::Fill);
+        if let Some((kind, toast_text)) = &self.toast {
+            let (bg, fg) = toast_colors(*kind);
+            main = main.push(
+                container(text(toast_text.as_str()).color(fg))
+                    .width(Length::Fill)
+                    .padding(8)
+                    .style(move |_| container::Style {
+                        background: Some(iced::Background::Color(bg)),
+                        ..Default::default()
+                    }),
+            );
+        }
+        main = main.push(match self.active_tab {
+            Tab::AssignmentsRun => self.assignments_view(),
+            Tab::Drafts => self.drafts_view(),
+            Tab::Dirty => self.dirty_view(),
+            Tab::Settings => self.settings_view(),
+        });
+        main = main.push(hrule());
+        let log_button_label = if self.activity_log_open {
+            "Activity Log [-]".to_string()
+        } else {
+            "Activity Log [+]".to_string()
+        };
+        main = main.push(button(text(log_button_label)).on_press(Message::ToggleActivityLog));
+        if self.activity_log_open {
+            let mut log_col = column![].spacing(2).width(Length::Fill);
+            if self.log_lines.is_empty() {
+                log_col = log_col.push(text("No activity yet."));
+            }
+            for line in &self.log_lines {
+                log_col = log_col.push(text(line.as_str()).font(Font::MONOSPACE).size(11));
+            }
+            main = main.push(
+                scrollable(log_col)
+                    .height(Length::Fixed(140.0))
+                    .width(Length::Fill),
+            );
+        }
+
+        row![sidebar, main]
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
+    }
+
+    fn assignments_view(&self) -> Element<'_, Message> {
+        let now = self.now_unix;
+        let mut col = column![
+            text("Assignments & Run").size(24),
+            hrule(),
+            container(
+                text(
+                    "Claiming happens in Discord #tester-claims - never auto-claimed in this app. \
+                     Fetch shows claims already made for your paired Discord ID.",
+                )
+                .color(Color::from_rgb8(255, 235, 160))
+                .width(Length::Fill),
+            )
+            .width(Length::Fill)
+            .padding(8)
+            .style(|_| container::Style {
+                background: Some(iced::Background::Color(Color::from_rgb8(120, 95, 20))),
+                ..Default::default()
+            }),
+        ]
+        .spacing(10)
+        .width(Length::Fill);
+
+        let mut fetch_row =
+            row![button("Fetch assignments").on_press(Message::RefreshAssignments)].spacing(10);
+        if !self.assignments_discord.is_empty() {
+            fetch_row = fetch_row.push(text(format!("discord_id: {}", self.assignments_discord)));
+        }
+        col = col.push(fetch_row);
+        col = col.push(hrule());
+        col = col.push(text("Assignments").size(16));
+
+        let mut list = column![].spacing(4).width(Length::Fill);
+        list = list.push(
+            row![
+                text("Run code").width(Length::Fixed(110.0)),
+                text("Console").width(Length::Fixed(70.0)),
+                text("Build").width(Length::Fixed(220.0)),
+                text("Snapshot").width(Length::Fixed(260.0)),
+                text("Countdown").width(Length::Fixed(120.0)),
+                text("").width(Length::Fixed(70.0)),
+            ]
+            .spacing(8),
+        );
+        for spec in &self.assignments {
+            list = list.push(
+                row![
+                    text(spec.run_code.as_str()).width(Length::Fixed(110.0)),
+                    text(spec.console.as_str()).width(Length::Fixed(70.0)),
+                    text(format!("{}/{}", spec.owner, spec.repo)).width(Length::Fixed(220.0)),
+                    text(format!("{} @ {}", spec.snapshot_tag, spec.snapshot_commit))
+                        .width(Length::Fixed(260.0)),
+                    text(fmt_countdown(spec.expires_at - now)).width(Length::Fixed(120.0)),
+                    button("Use")
+                        .width(Length::Fixed(70.0))
+                        .on_press(Message::UseAssignment(spec.clone())),
+                ]
+                .spacing(8),
+            );
+        }
+        if self.assignments.is_empty() {
+            list = list.push(text(
+                "No assignments loaded. Pair first (Settings), enable Connect, then Fetch. \
+                 BOTH claims appear as separate S and X rows.",
+            ));
+        }
+        col = col.push(
+            scrollable(list)
+                .height(Length::Fixed(200.0))
+                .width(Length::Fill),
+        );
+        col = col.push(hrule());
+
         // FairBench runner card.
-        ui.label(egui::RichText::new("FairBench runner").strong());
         let kit_path = self.effective_kit_path();
         let kit_found = kit_path
             .as_ref()
             .map(|p| p.join("run_fairbench.ps1").exists())
             .unwrap_or(false);
-        ui.horizontal(|ui| {
+        let mut kit_row = row![].spacing(8);
+        kit_row = kit_row.push(badge(
             if kit_found {
-                ui.label(
-                    egui::RichText::new("Kit detected")
-                        .background_color(egui::Color32::from_rgb(35, 95, 55))
-                        .color(egui::Color32::WHITE),
-                );
+                "Kit detected"
             } else {
-                ui.label(
-                    egui::RichText::new("Kit missing")
-                        .background_color(egui::Color32::from_rgb(140, 60, 30))
-                        .color(egui::Color32::WHITE),
-                );
-            }
-            if let Some(p) = &kit_path {
-                ui.label(egui::RichText::new(p.display().to_string()).small());
-            }
-        });
-        ui.horizontal(|ui| {
-            ui.label("Executable:");
-            ui.text_edit_singleline(&mut self.fairbench_exe);
-            if ui.button("Browse…").clicked() {
-                if let Some(path) = rfd::FileDialog::new().add_filter("Executable", &["exe"]).pick_file() {
-                    self.fairbench_exe = path.display().to_string();
-                }
-            }
-            ui.label("console:");
-            egui::ComboBox::from_id_salt("fairbench_console")
-                .selected_text(self.fairbench_console.clone())
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.fairbench_console, "S".to_string(), "S (Series S)");
-                    ui.selectable_value(&mut self.fairbench_console, "X".to_string(), "X (Series X)");
-                });
-        });
+                "Kit missing"
+            },
+            if kit_found {
+                Color::from_rgb8(35, 95, 55)
+            } else {
+                Color::from_rgb8(140, 60, 30)
+            },
+        ));
+        if let Some(p) = &kit_path {
+            kit_row = kit_row.push(text(p.display().to_string()).size(12));
+        }
         let launch_enabled = kit_found && !self.fairbench_exe.trim().is_empty();
-        if ui.add_enabled(launch_enabled, egui::Button::new("Launch FairBench")).clicked() {
-            let exe = self.fairbench_exe.trim().to_string();
-            if !Path::new(&exe).exists() {
-                self.log(ToastKind::Error, format!("executable not found: {exe}"));
-            } else if let Some(kit) = kit_path.clone() {
-                let profile: &'static str = if self.fairbench_console == "X" { "series-x" } else { "series-s" };
-                self.spawn_fairbench(kit.join("run_fairbench.ps1"), exe, profile);
+        let profile_label = if self.fairbench_console == "X" {
+            "Series X 4K (series-x)"
+        } else {
+            "Series S 1080p (series-s)"
+        };
+        let mut runner = column![
+            text("FairBench runner").size(16),
+            kit_row,
+            row![
+                text("Executable:"),
+                text_input("C:\\path\\game.exe", &self.fairbench_exe)
+                    .on_input(Message::FairbenchExeChanged)
+                    .width(Length::Fill),
+                button("Browse...").on_press(Message::BrowseFairbenchExe),
+                text("console:"),
+                pick_list(
+                    vec!["S".to_string(), "X".to_string()],
+                    Some(&self.fairbench_console),
+                    Message::FairbenchConsoleChanged,
+                )
+                .width(Length::Fixed(80.0)),
+                text(profile_label).size(12),
+            ]
+            .spacing(8)
+            .width(Length::Fill),
+            row![
+                button("Launch FairBench").on_press_maybe(if launch_enabled {
+                    Some(Message::LaunchFairBench)
+                } else {
+                    None
+                }),
+                button("Abort run").on_press_maybe(if self.active_run.is_some() {
+                    Some(Message::AbortFairBench)
+                } else {
+                    None
+                }),
+            ]
+            .spacing(8),
+        ]
+        .spacing(8);
+        if let Some(run) = &self.active_run {
+            runner = runner.push(text(format!(
+                "FairBench running since {}: {} [{}]{}",
+                run.started_at,
+                run.exe,
+                run.profile,
+                run.pid.map(|p| format!(" pid {p}")).unwrap_or_default()
+            )));
+            let mut pane = column![text("Live log").size(14)]
+                .spacing(2)
+                .width(Length::Fill);
+            for line in &self.log_lines {
+                pane = pane.push(text(line.as_str()).font(Font::MONOSPACE).size(11));
             }
+            runner = runner.push(
+                scrollable(pane)
+                    .height(Length::Fixed(120.0))
+                    .width(Length::Fill),
+            );
         }
-        ui.separator();
+        col = col.push(card(runner));
+
         // Build scrubbed draft card.
-        ui.label(egui::RichText::new("Build scrubbed draft").strong());
-        ui.horizontal(|ui| {
-            ui.label("input (folder/ZIP):");
-            ui.text_edit_singleline(&mut self.input_path);
-        });
-        ui.horizontal(|ui| {
-            if ui.button("Browse Folder…").clicked() {
-                if let Some(path) = rfd::FileDialog::new().pick_folder() {
-                    self.input_path = path.display().to_string();
-                }
-            }
-            if ui
-                .button("Browse ZIP…")
-                .clicked()
-            {
-                if let Some(path) = rfd::FileDialog::new().add_filter("ZIP archive", &["zip"]).pick_file() {
-                    self.input_path = path.display().to_string();
-                }
-            }
-            ui.label(egui::RichText::new("(or drag and drop a folder/ZIP)").small());
-        });
-        ui.horizontal(|ui| {
-            ui.label("run code AV-...:");
-            ui.text_edit_singleline(&mut self.run_code);
-            ui.label("console:");
-            egui::ComboBox::from_id_salt("build_console")
-                .selected_text(self.console_choice.clone())
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.console_choice, "S".to_string(), "S (Series S)");
-                    ui.selectable_value(&mut self.console_choice, "X".to_string(), "X (Series X)");
-                });
-            ui.checkbox(&mut self.crashed, "crashed run (failed_runs)");
-        });
-        if let Some(exp) = self.build_expires_at {
-            ui.horizontal(|ui| {
-                ui.label(format!("expires_at {exp} - countdown {}", fmt_countdown(exp - now)));
-                if ui.button("Clear expiry").clicked() {
-                    self.build_expires_at = None;
-                }
-            });
-        }
         let build_valid = !self.input_path.trim().is_empty() && !self.run_code.trim().is_empty();
+        let mut builder = column![
+            text("Build scrubbed draft").size(16),
+            row![
+                text("input (folder/ZIP):"),
+                text_input("C:\\path\\run-folder or run.zip", &self.input_path)
+                    .on_input(Message::InputPathChanged)
+                    .width(Length::Fill),
+            ]
+            .spacing(8)
+            .width(Length::Fill),
+            row![
+                button("Browse Folder...").on_press(Message::BrowseInputFolder),
+                button("Browse ZIP...").on_press(Message::BrowseInputZip),
+                text("(or drag and drop a folder/ZIP)").size(12),
+            ]
+            .spacing(8),
+            row![
+                text("run code AV-...:"),
+                text_input("AV-XXXXXX", &self.run_code)
+                    .on_input(Message::RunCodeChanged)
+                    .width(Length::Fixed(160.0)),
+                text("console:"),
+                pick_list(
+                    vec!["S".to_string(), "X".to_string()],
+                    Some(&self.console_choice),
+                    Message::ConsoleChoiceChanged,
+                )
+                .width(Length::Fixed(80.0)),
+                checkbox(self.crashed)
+                    .label("crashed run (failed_runs)")
+                    .on_toggle(Message::CrashedChanged),
+            ]
+            .spacing(8),
+        ]
+        .spacing(8);
+        if let Some(exp) = self.build_expires_at {
+            builder = builder.push(
+                row![
+                    text(format!(
+                        "expires_at {exp} - countdown {}",
+                        fmt_countdown(exp - now)
+                    )),
+                    button("Clear expiry").on_press(Message::ClearBuildExpiry),
+                ]
+                .spacing(8),
+            );
+        }
         if !build_valid {
-            ui.label(egui::RichText::new("Enter an input folder/ZIP and a run code to build.").small().italics());
+            builder =
+                builder.push(text("Enter an input folder/ZIP and a run code to build.").size(12));
         }
-        if ui.add_enabled(build_valid, egui::Button::new("Build scrubbed draft")).clicked() {
-            self.spawn_build();
-        }
-        ui.label("Dumps (.dmp/.mdmp/.etl/.evtx) are always stripped; screenshots are stripped unless Send screenshots is on in Settings.");
+        builder = builder.push(
+            button("Build scrubbed draft").on_press_maybe(if build_valid {
+                Some(Message::BuildDraft)
+            } else {
+                None
+            }),
+        );
+        builder = builder.push(text(
+            "Dumps (.dmp/.mdmp/.etl/.evtx) are always stripped; screenshots are stripped unless \
+             Send screenshots is on in Settings.",
+        ));
+        col = col.push(card(builder));
+        col.into()
     }
 
-    fn ui_drafts(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Scrubbed Drafts");
-        ui.separator();
-        let pending_count = self.drafts.iter().filter(|d| d.status == DraftStatus::Pending).count();
-        let selected_status = self
+    fn drafts_view(&self) -> Element<'_, Message> {
+        let now = self.now_unix;
+        let pending_count = self
+            .drafts
+            .iter()
+            .filter(|d| d.status == DraftStatus::Pending)
+            .count();
+        let selected = self
             .selected_draft
             .as_ref()
-            .and_then(|id| self.drafts.iter().find(|d| &d.id == id))
-            .map(|d| d.status.clone());
-        let can_send = matches!(selected_status, Some(DraftStatus::Pending));
-        let has_selection = self.selected_draft.is_some();
-        ui.horizontal(|ui| {
-            if ui.button("Refresh").clicked() {
-                self.spawn_refresh_drafts();
-            }
-            if ui.add_enabled(can_send, egui::Button::new("Send Selected")).clicked() {
-                if let Some(id) = self.selected_draft.clone() {
-                    self.spawn_send(id);
-                }
-            }
-            if ui.button(format!("Batch Send Pending ({pending_count})")).clicked() {
-                self.spawn_batch_send();
-            }
-            if ui.add_enabled(has_selection, egui::Button::new("Delete")).clicked() {
-                if let Some(id) = self.selected_draft.clone() {
-                    self.spawn_delete(id);
-                }
-            }
-        });
-        let now = chrono::Utc::now().timestamp();
-        let mut clicked_draft: Option<String> = None;
-        let mut clicked_file: Option<String> = None;
-        // Single scroll for the queue list, inspector, and preview. Drafts
-        // are borrowed by reference: no per-frame clones of drafts or texts.
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            for d in &self.drafts {
-                ui.horizontal(|ui| {
-                    let selected = self.selected_draft.as_deref() == Some(d.id.as_str());
-                    if ui
-                        .selectable_label(selected, format!("{}  {} [{}]", d.run_code, d.console, d.id))
-                        .clicked()
-                    {
-                        clicked_draft = Some(d.id.clone());
-                    }
-                    ui.label(
-                        egui::RichText::new(d.status.as_str())
-                            .background_color(status_color(&d.status))
-                            .color(egui::Color32::WHITE),
-                    );
-                    if let Some(cd) = d.countdown_secs(now) {
-                        ui.label(fmt_countdown(cd));
-                    }
-                    ui.label(format!("replacements: {}", d.total_replacements()));
-                });
-            }
-            if self.drafts.is_empty() {
-                ui.label("No drafts yet. Build one in Assignments & Run.");
-            }
-            if let Some(id) = self.selected_draft.clone() {
-                if let Some(draft) = self.drafts.iter().find(|d| d.id == id) {
-                    ui.separator();
-                    ui.label(
-                        egui::RichText::new(format!("Draft {} - {} console {}", draft.id, draft.run_code, draft.console))
-                            .strong(),
-                    );
-                    ui.label(
-                        egui::RichText::new(draft.status.as_str())
-                            .background_color(status_color(&draft.status))
-                            .color(egui::Color32::WHITE),
-                    );
-                    ui.label(format!(
-                        "crashed: {} | total replacements: {}",
-                        draft.crashed,
-                        draft.total_replacements()
-                    ));
-                    if let Some(summary) = &draft.crash_summary {
-                        ui.label(format!("crash_summary: {summary}"));
-                    }
-                    if draft.status == DraftStatus::QuarantinedPii {
-                        let counts_txt =
-                            draft.pii_counts.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(", ");
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "QUARANTINED (PII counts: {counts_txt}). Remediation: inspect the scrubbed preview below, fix the source log, rebuild the draft, then send the new pending draft. Nothing was published."
-                            ))
-                            .color(egui::Color32::from_rgb(230, 110, 90)),
-                        );
-                    }
-                    if draft.status == DraftStatus::HardwareMismatch {
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "HARDWARE MISMATCH on field '{}'. Rebuild the draft on the claimed hardware class or ask a Lead in Discord. Nothing was published.",
-                                draft.mismatch_field.clone().unwrap_or_default()
-                            ))
-                            .color(egui::Color32::from_rgb(230, 160, 80)),
-                        );
-                    }
-                    if draft.status == DraftStatus::DeadExpired {
-                        ui.label(
-                            egui::RichText::new(
-                                "EXPIRED: Send is blocked. A Lead late-draft override in Discord is required.",
-                            )
-                            .color(egui::Color32::from_rgb(180, 180, 190)),
-                        );
-                    }
-                    if let Some(err) = &draft.last_error {
-                        ui.label(format!("last error: {err}"));
-                    }
-                    ui.label("Per-file replacement counts:");
-                    for f in &draft.files {
-                        let counts_txt =
-                            f.counts.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(", ");
-                        let label = if counts_txt.is_empty() {
-                            f.name.clone()
-                        } else {
-                            format!("{} ({})", f.name, counts_txt)
-                        };
-                        let selected = self.selected_file.as_deref() == Some(f.name.as_str());
-                        if ui.selectable_label(selected, label).clicked() {
-                            clicked_file = Some(f.name.clone());
-                        }
-                    }
-                    if let Some(fname) = self.selected_file.clone() {
-                        if let Some(file) = draft.files.iter().find(|f| f.name == fname) {
-                            ui.separator();
-                            ui.label(egui::RichText::new(format!("Scrubbed preview: {fname}")).strong());
-                            // One read-only selectable monospace preview,
-                            // rendered from the stored (truncated) preview
-                            // text by reference: no editable clone, no
-                            // second render of the same text.
-                            if !file.preview.is_empty() {
-                                ui.add(
-                                    egui::Label::new(
-                                        egui::RichText::new(file.preview.as_str()).font(egui::FontId::monospace(12.0)),
-                                    )
-                                    .wrap_mode(egui::TextWrapMode::Wrap)
-                                    .selectable(true),
-                                );
-                            } else {
-                                let truncated: String = file.text.chars().take(4000).collect();
-                                ui.add(
-                                    egui::Label::new(
-                                        egui::RichText::new(truncated.as_str()).font(egui::FontId::monospace(12.0)),
-                                    )
-                                    .wrap_mode(egui::TextWrapMode::Wrap)
-                                    .selectable(true),
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-        });
-        if let Some(id) = clicked_draft {
-            self.selected_draft = Some(id.clone());
-            self.selected_file = self
-                .drafts
-                .iter()
-                .find(|d| d.id == id)
-                .and_then(|d| d.files.first().map(|f| f.name.clone()));
-        }
-        if let Some(fname) = clicked_file {
-            self.selected_file = Some(fname);
-        }
-    }
-
-    fn ui_settings(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            ui.heading("Settings");
-            if let Some(saved) = &self.saved_at {
-                ui.label(egui::RichText::new(format!("Saved {saved}")).color(egui::Color32::from_rgb(90, 200, 120)).small());
-            }
-        });
-        ui.separator();
-        if let Some(w) = self.settings_warning.clone() {
-            ui.label(egui::RichText::new(w).color(egui::Color32::from_rgb(230, 180, 80)));
-        }
-        ui.label(egui::RichText::new("Opt-in switches (all default OFF, saved instantly)").strong());
-        let c1 = ui
-            .checkbox(&mut self.settings.connect_activity, "Connect to actiVIty (master switch; OFF = no socket ever opened)")
-            .changed();
-        let c2 = ui.checkbox(&mut self.settings.send_screenshots, "Send screenshots in scrubbed drafts").changed();
-        let c3 = ui
-            .checkbox(&mut self.settings.auto_send_runs, "Auto-send runs (and retry network/5xx failures)")
-            .changed();
-        let c4 = ui.checkbox(&mut self.settings.check_github_updates, "Check GitHub for updates").changed();
-        if c1 || c2 || c3 || c4 {
-            self.save_settings();
-        }
-        ui.separator();
-        ui.label(egui::RichText::new("Pairing").strong());
-        ui.horizontal(|ui| {
-            ui.label("pairing code:");
-            ui.add(egui::TextEdit::singleline(&mut self.pair_code).password(true));
-            if ui.button("Pair").clicked() {
-                self.spawn_pair();
-            }
-            if ui.button("View Transparency").clicked() {
-                self.open_transparency();
-            }
-        });
-        ui.horizontal(|ui| {
-            if self.confirm_unlink {
-                ui.label(
-                    egui::RichText::new("Unlink this device? The locally stored token will be removed.")
-                        .color(egui::Color32::from_rgb(230, 110, 90)),
-                );
-                if ui
-                    .add(
-                        egui::Button::new(egui::RichText::new("Confirm Unlink").color(egui::Color32::WHITE))
-                            .fill(egui::Color32::from_rgb(150, 40, 35)),
-                    )
-                    .clicked()
-                {
-                    self.spawn_unlink();
-                }
-                if ui.button("Cancel").clicked() {
-                    self.confirm_unlink = false;
-                }
-            } else if ui
-                .add(
-                    egui::Button::new(egui::RichText::new("Unlink").color(egui::Color32::from_rgb(230, 140, 120)))
-                        .fill(egui::Color32::from_rgb(70, 30, 28)),
-                )
-                .clicked()
-            {
-                self.confirm_unlink = true;
-            }
-            ui.label(format!("paired discord_id: {}", self.settings.discord_id.clone().unwrap_or_else(|| "-".to_string())));
-        });
-        // Advanced: collapsed by default.
-        let mut advanced_changed = false;
-        egui::CollapsingHeader::new("Advanced").default_open(false).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label("API base URL:");
-                let resp = ui.text_edit_singleline(&mut self.settings.api_base_url);
-                if resp.changed() {
-                    self.health_text = "not checked".to_string();
-                    self.health_ok = None;
-                    advanced_changed = true;
-                }
-            });
-            ui.horizontal(|ui| {
-                ui.label("Device label:");
-                let resp = ui.text_edit_singleline(&mut self.settings.device_label);
-                if resp.changed() {
-                    advanced_changed = true;
-                }
-            });
-            ui.horizontal(|ui| {
-                ui.label("Custom kit path override:");
-                let resp = ui.text_edit_singleline(self.settings.kit_path_override.get_or_insert_with(String::new));
-                if resp.changed() {
-                    advanced_changed = true;
-                }
-                if ui.button("Browse…").clicked() {
-                    if let Some(path) = rfd::FileDialog::new().pick_folder() {
-                        self.settings.kit_path_override = Some(path.display().to_string());
-                        advanced_changed = true;
-                    }
-                }
-            });
-            ui.horizontal(|ui| {
-                if ui.button("Test Connection (/health)").clicked() {
-                    self.spawn_health();
-                }
-                ui.label(format!("health: {}", self.health_text));
-            });
-        });
-        if advanced_changed {
-            self.save_settings();
-        }
-        ui.label(egui::RichText::new(format!("settings file: {}", self.settings_path.display())).small());
-    }
-
-    fn ui_transparency_modal(&mut self, ctx: &egui::Context) {
-        if !self.transparency_open {
-            return;
-        }
-        let mut accept_clicked = false;
-        let mut cancel_clicked = false;
-        egui::Window::new("Transparency Screen")
-            .collapsible(false)
-            .resizable(true)
-            .show(ctx, |ui| {
-                egui::ScrollArea::vertical().max_height(380.0).show(ui, |ui| {
-                    ui.label(egui::RichText::new("What a scrubbed draft sends").strong());
-                    for line in [
-                        "Hardware class info: GPU model/vendor, CPU model, system RAM, VRAM, OS name/build (pc_info, private fields removed).",
-                        "FPS, frametime and pacing metrics per pass (avg/min/max FPS, 1% and 0.1% lows, frame counts, durations).",
-                        "Gate receipts G1-G4 and Item 5 with the overall verdict, and consoleValuesHeld fair-check status.",
-                        "Crash flags (crashed/cancelled, failure kind), a crash_summary of error codes and module names, and scrubbed crash log lines such as DXGI_ERROR_DEVICE_REMOVED / 0x887A0005.",
-                        "On-device scrubbing replaces only private substrings: [folder] for home/user paths, [user] for usernames/host values, [redacted] for emails, tokens, serials, MAC and IP addresses.",
-                    ] {
-                        ui.label(format!("• {line}"));
-                    }
-                    ui.separator();
-                    ui.label(egui::RichText::new("What never leaves this machine").strong());
-                    for line in [
-                        "Windows usernames and user-domain values.",
-                        "PC/host names and home folder paths.",
-                        "Serial numbers, MAC addresses, and IP addresses.",
-                        "Unscrubbed logs (anything that has not passed through the scrubber).",
-                        "Memory dumps (.dmp/.mdmp) and trace captures (.etl/.evtx) - always stripped.",
-                    ] {
-                        ui.label(format!("• {line}"));
-                    }
-                    ui.separator();
-                    ui.label("The server re-scans every upload. PII hits quarantine the upload (422, nothing publishes). Late drafts (202) count only with a Lead override in Discord. Expired unsent drafts become dead_expired.");
-                });
-                ui.checkbox(&mut self.transparency_check, "I have read this screen and accept it");
-                ui.horizontal(|ui| {
-                    if ui.add_enabled(self.transparency_check, egui::Button::new("Accept")).clicked() {
-                        accept_clicked = true;
-                    }
-                    if ui.button("Cancel").clicked() {
-                        cancel_clicked = true;
-                    }
-                });
-            });
-        // No Window::open() flag to resurrect the modal: Accept and Cancel
-        // close it immediately here.
-        if accept_clicked {
-            self.settings.transparency_accepted = true;
-            self.save_settings();
-            self.transparency_open = false;
-            self.log(ToastKind::Success, "transparency accepted");
-            if !self.pair_code.trim().is_empty() {
-                self.spawn_pair();
-            }
-        }
-        if cancel_clicked {
-            self.transparency_open = false;
-        }
-    }
-}
-
-impl eframe::App for App {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.poll_messages();
-        // Drag-and-drop: load the first dropped path into the draft builder.
-        let dropped = ctx.input(|i| i.raw.dropped_files.clone());
-        for f in dropped {
-            if let Some(p) = f.path {
-                self.input_path = p.display().to_string();
-                self.tab = Tab::AssignmentsRun;
-                self.log(ToastKind::Info, format!("dropped path loaded: {}", self.input_path));
-            }
-        }
-        if self.is_busy() {
-            ctx.request_repaint_after(Duration::from_millis(200));
-        }
-        egui::SidePanel::left("tabs").default_width(185.0).show(ctx, |ui| {
-            ui.heading("actiVIty Workbench");
-            ui.label(egui::RichText::new("Pure-Rust telemetry & FairBench runner").small());
-            ui.separator();
-            for (tab, label) in [
-                (Tab::AssignmentsRun, "Assignments & Run"),
-                (Tab::Drafts, "Scrubbed Drafts"),
-                (Tab::Settings, "Settings"),
-            ] {
-                let selected = self.tab == tab;
-                if ui.selectable_label(selected, label).clicked() {
-                    self.tab = tab;
-                }
-            }
-            ui.separator();
-            let dot = |ui: &mut egui::Ui, on: bool, label: &str, on_text: Option<&str>| {
-                let color = if on {
-                    egui::Color32::from_rgb(80, 200, 110)
+            .and_then(|id| self.drafts.iter().find(|d| &d.id == id));
+        let can_send = matches!(selected.map(|d| &d.status), Some(DraftStatus::Pending));
+        let mut col = column![
+            text("Scrubbed Drafts").size(24),
+            hrule(),
+            row![
+                button("Refresh").on_press(Message::RefreshDrafts),
+                button("Send Selected").on_press_maybe(if can_send {
+                    selected.map(|d| Message::SendDraft(d.id.clone()))
                 } else {
-                    egui::Color32::from_rgb(130, 130, 140)
+                    None
+                }),
+                button(text(format!("Batch Send Pending ({pending_count})")))
+                    .on_press(Message::BatchSendPending),
+                button("Delete").on_press_maybe(
+                    self.selected_draft
+                        .clone()
+                        .map(|id| Message::DeleteEntry(QueueKind::Drafts, id))
+                ),
+            ]
+            .spacing(8),
+        ]
+        .spacing(10)
+        .width(Length::Fill);
+
+        let mut list = column![].spacing(6).width(Length::Fill);
+        for d in &self.drafts {
+            let is_selected = self.selected_draft.as_deref() == Some(d.id.as_str());
+            let mut r = row![
+                button(
+                    text(format!("{}  {} [{}]", d.run_code, d.console, d.id))
+                        .width(Length::Fixed(320.0))
+                )
+                .on_press(Message::SelectDraft(d.id.clone()))
+                .style(move |theme: &Theme, status| {
+                    if is_selected {
+                        iced::widget::button::primary(theme, status)
+                    } else {
+                        iced::widget::button::secondary(theme, status)
+                    }
+                }),
+                badge(d.status.as_str(), status_color(&d.status)),
+            ]
+            .spacing(8);
+            if let Some(cd) = d.countdown_secs(now) {
+                r = r.push(text(fmt_countdown(cd)));
+            }
+            r = r.push(text(format!("replacements: {}", d.total_replacements())));
+            list = list.push(r);
+        }
+        if self.drafts.is_empty() {
+            list = list.push(text("No drafts yet. Build one in Assignments & Run."));
+        }
+        if let Some(draft) = selected {
+            list = list.push(hrule());
+            list = list.push(
+                text(format!(
+                    "Draft {} - {} console {}",
+                    draft.id, draft.run_code, draft.console
+                ))
+                .size(16),
+            );
+            list = list.push(badge(draft.status.as_str(), status_color(&draft.status)));
+            list = list.push(text(format!(
+                "crashed: {} | total replacements: {}",
+                draft.crashed,
+                draft.total_replacements()
+            )));
+            if let Some(summary) = &draft.crash_summary {
+                list = list.push(text(format!("crash_summary: {summary}")));
+            }
+            if draft.status == DraftStatus::QuarantinedPii {
+                let counts_txt = draft
+                    .pii_counts
+                    .iter()
+                    .map(|(k, v)| format!("{k}={v}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                list = list.push(
+                    text(format!(
+                        "QUARANTINED (PII counts: {counts_txt}). Remediation: inspect the scrubbed \
+                         preview below, fix the source log, rebuild the draft, then send the new \
+                         pending draft. Nothing was published."
+                    ))
+                    .color(Color::from_rgb8(230, 110, 90)),
+                );
+            }
+            if draft.status == DraftStatus::HardwareMismatch {
+                list = list.push(
+                    text(format!(
+                        "HARDWARE MISMATCH on field '{}'. Rebuild the draft on the claimed hardware \
+                         class or ask a Lead in Discord. Nothing was published.",
+                        draft.mismatch_field.clone().unwrap_or_default()
+                    ))
+                    .color(Color::from_rgb8(230, 160, 80)),
+                );
+            }
+            if draft.status == DraftStatus::DeadExpired {
+                list = list.push(
+                    text("EXPIRED: Send is blocked. A Lead late-draft override in Discord is required.")
+                        .color(Color::from_rgb8(180, 180, 190)),
+                );
+            }
+            if let Some(err) = &draft.last_error {
+                list = list.push(text(format!("last error: {err}")));
+            }
+            list = list.push(text("Per-file replacement counts:"));
+            for f in &draft.files {
+                let counts_txt = f
+                    .counts
+                    .iter()
+                    .map(|(k, v)| format!("{k}={v}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let label = if counts_txt.is_empty() {
+                    f.name.clone()
+                } else {
+                    format!("{} ({})", f.name, counts_txt)
                 };
-                ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("●").color(color));
-                    ui.label(on_text.unwrap_or(label).to_string());
-                });
-            };
-            dot(ui, self.settings.connect_activity, "Connect", None);
-            dot(ui, self.settings.token.is_some(), "Paired", None);
-            let (health_on, health_label) = match self.health_ok {
-                Some(true) => (true, "Health"),
-                Some(false) => (false, "Health"),
-                None => (false, "Health"),
-            };
-            let health_color = match self.health_ok {
-                Some(true) => egui::Color32::from_rgb(80, 200, 110),
-                Some(false) => egui::Color32::from_rgb(220, 80, 70),
-                None => egui::Color32::from_rgb(130, 130, 140),
-            };
-            let _ = health_on;
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("●").color(health_color));
-                ui.label(health_label);
-            });
-            if self.is_busy() {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label(format!("Working: {}", self.active_ops.iter().cloned().collect::<Vec<_>>().join(", ")));
-                });
+                let f_selected = self.selected_file.as_deref() == Some(f.name.as_str());
+                list = list.push(
+                    button(text(label).width(Length::Fill))
+                        .width(Length::Fill)
+                        .on_press(Message::SelectDraftFile(f.name.clone()))
+                        .style(move |theme: &Theme, status| {
+                            if f_selected {
+                                iced::widget::button::primary(theme, status)
+                            } else {
+                                iced::widget::button::secondary(theme, status)
+                            }
+                        }),
+                );
             }
-            if let Some(saved) = &self.saved_at {
-                ui.label(egui::RichText::new(format!("Saved {saved}")).color(egui::Color32::from_rgb(90, 200, 120)).small());
-            }
-        });
-        egui::CentralPanel::default().show(ctx, |ui| {
-            if let Some((kind, text)) = &self.toast {
-                let (bg, fg) = toast_colors(*kind);
-                ui.label(egui::RichText::new(text.as_str()).background_color(bg).color(fg));
-            }
-            match self.tab {
-                Tab::AssignmentsRun => self.ui_assignments_run(ui),
-                Tab::Drafts => self.ui_drafts(ui),
-                Tab::Settings => self.ui_settings(ui),
-            }
-            ui.separator();
-            egui::CollapsingHeader::new("Activity Log").default_open(false).show(ui, |ui| {
-                egui::ScrollArea::vertical().max_height(140.0).show(ui, |ui| {
-                    if self.activity_log.is_empty() {
-                        ui.label("No activity yet.");
+            if let Some(fname) = &self.selected_file {
+                if let Some(file) = draft.files.iter().find(|f| &f.name == fname) {
+                    let source = if !file.text.is_empty() {
+                        file.text.as_str()
+                    } else {
+                        file.preview.as_str()
+                    };
+                    let total_chars = source.chars().count();
+                    let mut shown: String = source.chars().take(20_000).collect();
+                    if total_chars > 20_000 {
+                        shown.push_str(&format!(
+                            "\n... [display truncated at 20000 of {total_chars} chars; \
+                             the full scrubbed text remains in the draft manifest]"
+                        ));
                     }
-                    for m in &self.activity_log {
-                        ui.label(egui::RichText::new(m.as_str()).font(egui::FontId::monospace(11.0)));
+                    list = list.push(hrule());
+                    list = list.push(text(format!("Scrubbed preview: {fname}")).size(16));
+                    if shown.is_empty() {
+                        list = list.push(text("(no scrubbed text for this file)"));
+                    } else {
+                        list = list.push(
+                            text(shown)
+                                .font(Font::MONOSPACE)
+                                .size(12)
+                                .width(Length::Fill)
+                                .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
+                        );
                     }
-                });
-            });
-        });
-        self.ui_transparency_modal(ctx);
+                }
+            }
+        }
+        col = col.push(scrollable(list).height(Length::Fill).width(Length::Fill));
+        col.into()
+    }
+
+    fn dirty_view(&self) -> Element<'_, Message> {
+        let mut col = column![
+            text("Dirty / Failed Runs").size(24),
+            hrule(),
+            container(
+                text("DIRTY / FAILED - NON-SCORING")
+                    .color(Color::WHITE)
+                    .size(18)
+                    .width(Length::Fill),
+            )
+            .width(Length::Fill)
+            .padding(10)
+            .style(|_| container::Style {
+                background: Some(iced::Background::Color(Color::from_rgb8(165, 35, 30))),
+                ..Default::default()
+            }),
+            text(
+                "Parity failed or crashed bundles are never publishable and never count toward \
+                 coverage. Sending is explicit opt-in per bundle, below.",
+            ),
+            row![
+                button("Refresh").on_press(Message::RefreshDirtyRuns),
+                text(format!("dirty dir: {}", dirty_dir().display())).size(12),
+            ]
+            .spacing(8),
+        ]
+        .spacing(10)
+        .width(Length::Fill);
+
+        let mut list = column![].spacing(8).width(Length::Fill);
+        for entry in &self.dirty_runs {
+            let (kind_label, kind_color) = match entry.kind {
+                DirtyKind::ParityBundle => ("DIRTY-PARITY bundle", Color::from_rgb8(165, 35, 30)),
+                DirtyKind::FailedRun => ("Failed run", Color::from_rgb8(170, 100, 25)),
+            };
+            let size_label = if entry.kind == DirtyKind::ParityBundle {
+                format!("{} bytes", entry.size_bytes)
+            } else {
+                "-".to_string()
+            };
+            let mut card_col = column![
+                row![
+                    text(entry.name.as_str()).size(14).width(Length::Fill),
+                    badge(kind_label, kind_color),
+                ]
+                .spacing(8)
+                .width(Length::Fill),
+                row![
+                    text(format!(
+                        "run_code: {}",
+                        entry.run_code.clone().unwrap_or_else(|| "-".to_string())
+                    )),
+                    text(format!(
+                        "console: {}",
+                        entry.console.clone().unwrap_or_else(|| "-".to_string())
+                    )),
+                    text(size_label),
+                    text(entry.path.display().to_string()).size(11),
+                ]
+                .spacing(12),
+            ]
+            .spacing(6);
+            let path_key = entry.path.display().to_string();
+            match &entry.run_code {
+                Some(_) => {
+                    card_col = card_col.push(
+                        row![
+                            button("Send for Quota & Dev Diagnostics")
+                                .on_press(Message::SendDirtyRun(path_key)),
+                            text(
+                                "Uses the existing crashed-draft upload path only (build crashed \
+                                 draft, then send). NON-SCORING server-side.",
+                            )
+                            .size(12),
+                        ]
+                        .spacing(8),
+                    );
+                }
+                None => {
+                    card_col = card_col.push(
+                        row![
+                            button("Send for Quota & Dev Diagnostics")
+                                .on_press_maybe(None::<Message>),
+                            text("Send disabled: no AV- run code parseable from the filename.")
+                                .size(12),
+                        ]
+                        .spacing(8),
+                    );
+                }
+            }
+            list = list.push(card(card_col));
+        }
+        if self.dirty_runs.is_empty() {
+            list = list.push(text(
+                "No dirty parity bundles or failed runs found. Dirty bundles are written to \
+                 <app-data>/dirty/*_DIRTY-PARITY.7z by parity-auditor (no .ready marker); \
+                 failed runs are listed from local failed_runs folders when present.",
+            ));
+        }
+        col = col.push(scrollable(list).height(Length::Fill).width(Length::Fill));
+        col.into()
+    }
+
+    fn settings_view(&self) -> Element<'_, Message> {
+        let mut col = column![].spacing(10).width(Length::Fill);
+        let mut heading = row![text("Settings & Pairing").size(24)].spacing(10);
+        if let Some(saved) = &self.saved_at {
+            heading = heading.push(
+                text(format!("Saved {saved}"))
+                    .color(Color::from_rgb8(90, 200, 120))
+                    .size(12),
+            );
+        }
+        col = col.push(heading);
+        col = col.push(hrule());
+        if let Some(w) = &self.settings_warning {
+            col = col.push(text(w.as_str()).color(Color::from_rgb8(230, 180, 80)));
+        }
+        col = col.push(text("Opt-in switches (all default OFF, saved instantly)").size(16));
+        col = col.push(
+            toggler(self.settings.connect_activity)
+                .label("Connect to actiVIty (master switch; OFF = no socket ever opened)")
+                .on_toggle(|v| Message::ToggleSetting(SettingToggle::Connect, v)),
+        );
+        col = col.push(
+            toggler(self.settings.send_screenshots)
+                .label("Send screenshots in scrubbed drafts")
+                .on_toggle(|v| Message::ToggleSetting(SettingToggle::Screenshots, v)),
+        );
+        col = col.push(
+            toggler(self.settings.auto_send_runs)
+                .label("Auto-send runs (and retry network/5xx failures)")
+                .on_toggle(|v| Message::ToggleSetting(SettingToggle::AutoSend, v)),
+        );
+        col = col.push(
+            toggler(self.settings.check_github_updates)
+                .label("Check GitHub for updates")
+                .on_toggle(|v| Message::ToggleSetting(SettingToggle::GithubUpdates, v)),
+        );
+        col = col.push(hrule());
+        col = col.push(text("Pairing").size(16));
+        col = col.push(
+            row![
+                text("pairing code:"),
+                text_input("10-minute code", &self.pair_code)
+                    .secure(true)
+                    .on_input(Message::PairCodeChanged)
+                    .on_submit(Message::SubmitPair)
+                    .width(Length::Fixed(220.0)),
+                button("Link").on_press(Message::SubmitPair),
+                button("View Transparency").on_press(Message::OpenTransparencyModal),
+            ]
+            .spacing(8),
+        );
+        if self.confirm_unlink {
+            col = col.push(
+                row![
+                    text("Unlink this device? The locally stored token will be removed.")
+                        .color(Color::from_rgb8(230, 110, 90)),
+                    button("Confirm Unlink")
+                        .on_press(Message::DoUnlink)
+                        .style(|theme: &Theme, status| iced::widget::button::danger(theme, status)),
+                    button("Cancel").on_press(Message::CancelUnlink),
+                ]
+                .spacing(8),
+            );
+        } else {
+            col = col.push(
+                row![
+                    button("Unlink")
+                        .on_press(Message::ConfirmUnlinkClicked)
+                        .style(|theme: &Theme, status| iced::widget::button::danger(theme, status)),
+                    text(format!(
+                        "paired discord_id: {}",
+                        self.settings
+                            .discord_id
+                            .clone()
+                            .unwrap_or_else(|| "-".to_string())
+                    )),
+                    text(format!(
+                        "transparency accepted: {}",
+                        if self.settings.transparency_accepted {
+                            "yes"
+                        } else {
+                            "no"
+                        }
+                    ))
+                    .size(12),
+                ]
+                .spacing(8),
+            );
+        }
+
+        // Hardware probe card (privacy-clean snapshot, sent once on pairing).
+        col = col.push(hrule());
+        col = col.push(text("Hardware probe (hw-probe)").size(16));
+        let mut probe_col = column![].spacing(6).width(Length::Fill);
+        match &self.hw_probe {
+            Some(snap) => {
+                let vendor =
+                    workbench_core::hardware::vendor_from_pci_id(snap.vendor_id).unwrap_or("-");
+                probe_col = probe_col.push(text(format!(
+                    "GPU: {} (vendor {} 0x{:04x}, device 0x{:04x})",
+                    snap.gpu_name, vendor, snap.vendor_id, snap.device_id
+                )));
+                probe_col = probe_col.push(text(format!(
+                    "VRAM: {} MiB   driver: {}",
+                    snap.vram_mb,
+                    snap.driver_version
+                        .clone()
+                        .unwrap_or_else(|| "-".to_string())
+                )));
+                probe_col = probe_col.push(text(format!(
+                    "CPU: {} ({} physical / {} logical cores)",
+                    snap.cpu_model, snap.physical_cores, snap.logical_cores
+                )));
+                probe_col = probe_col.push(text(format!("RAM: {} MiB", snap.ram_mb)));
+                probe_col =
+                    probe_col.push(text(format!("OS: {} {}", snap.os_name, snap.os_version)));
+                probe_col =
+                    probe_col.push(text(format!("probe source: {}", snap.probe_source)).size(12));
+                probe_col = probe_col.push(
+                    text("Sent once with the pairing code (Link). Never collected: hostname, username, serials, MACs, IPs.")
+                        .size(12),
+                );
+            }
+            None => {
+                if let Some(e) = &self.hw_probe_error {
+                    probe_col = probe_col.push(text(format!("probe failed: {e}")));
+                } else {
+                    probe_col = probe_col.push(text("Not probed yet."));
+                }
+            }
+        }
+        probe_col = probe_col.push(button("Re-run hardware probe").on_press(Message::RunHwProbe));
+        col = col.push(card(probe_col));
+
+        col = col.push(hrule());
+        let advanced_label = if self.advanced_open {
+            "Advanced [-]"
+        } else {
+            "Advanced [+]"
+        };
+        col = col.push(button(text(advanced_label)).on_press(Message::ToggleAdvanced));
+        if self.advanced_open {
+            col = col.push(
+                row![
+                    text("API base URL:"),
+                    text_input("http://127.0.0.1:8765", &self.settings.api_base_url)
+                        .on_input(Message::ApiBaseUrlChanged)
+                        .width(Length::Fill),
+                ]
+                .spacing(8)
+                .width(Length::Fill),
+            );
+            col = col.push(
+                row![
+                    text("Device label:"),
+                    text_input("activity-workbench", &self.settings.device_label)
+                        .on_input(Message::DeviceLabelChanged)
+                        .width(Length::Fill),
+                ]
+                .spacing(8)
+                .width(Length::Fill),
+            );
+            col = col.push(
+                row![
+                    text("Custom kit path override:"),
+                    text_input("", &self.kit_path_override_text)
+                        .on_input(Message::KitPathOverrideChanged)
+                        .width(Length::Fill),
+                    button("Browse...").on_press(Message::BrowseKitPath),
+                ]
+                .spacing(8)
+                .width(Length::Fill),
+            );
+            col = col.push(
+                row![
+                    button("Test Connection (/health)").on_press(Message::TestHealth),
+                    text(format!("health: {}", self.health_text)),
+                ]
+                .spacing(8),
+            );
+        }
+        col = col.push(text(format!("settings file: {}", self.settings_path.display())).size(12));
+        scrollable(col.width(Length::Fill).padding(4))
+            .height(Length::Fill)
+            .width(Length::Fill)
+            .into()
+    }
+
+    fn transparency_view(&self) -> Element<'_, Message> {
+        let collected: Vec<String> = vec![
+            "Hardware probe at pairing (once, with Link): GPU model, vendor and device IDs, VRAM, driver version, CPU model and core counts, system RAM, OS name and version."
+                .to_string(),
+            "Hardware class info in drafts: GPU model/vendor, CPU model, system RAM, VRAM, OS name/build (pc_info, private fields removed).".to_string(),
+            "FPS, frametime and pacing metrics per pass (avg/min/max FPS, 1% and 0.1% lows, frame counts, durations).".to_string(),
+            "Gate receipts G1-G4 and Item 5 with the overall verdict, and consoleValuesHeld fair-check status.".to_string(),
+            "Crash flags (crashed/cancelled, failure kind), a crash_summary of error codes and module names, and scrubbed crash log lines such as DXGI_ERROR_DEVICE_REMOVED / 0x887A0005.".to_string(),
+            "On-device scrubbing replaces only private substrings: [folder] for home/user paths, [user] for usernames/host values, [redacted] for emails, tokens, serials, MAC and IP addresses.".to_string(),
+        ];
+        let never_sent: Vec<String> = vec![
+            "Windows usernames and user-domain values.".to_string(),
+            "PC/host names and home folder paths.".to_string(),
+            "Serial numbers, MAC addresses, and IP addresses.".to_string(),
+            "Unscrubbed logs (anything that has not passed through the scrubber).".to_string(),
+            "Memory dumps (.dmp/.mdmp) and trace captures (.etl/.evtx) - always stripped."
+                .to_string(),
+        ];
+        let mut collected_col =
+            column![text("Collected and sent in a scrubbed draft").size(16)].spacing(6);
+        for line in &collected {
+            collected_col = collected_col.push(text(format!("- {line}")));
+        }
+        let mut never_col = column![text("What never leaves this machine").size(16)].spacing(6);
+        for line in &never_sent {
+            never_col = never_col.push(text(format!("- {line}")));
+        }
+        let card_col = column![
+            text("Transparency Screen").size(24),
+            row![
+                collected_col.width(Length::Fill),
+                never_col.width(Length::Fill)
+            ]
+            .spacing(16),
+            hrule(),
+            text(
+                "The server re-scans every upload. PII hits quarantine the upload (422, nothing \
+                 publishes). Late drafts (202) count only with a Lead override in Discord. \
+                 Expired unsent drafts become dead_expired.",
+            ),
+            text("Open the sources yourself:").size(14),
+            row![
+                source_link_button("docs/TELEMETRY-SCHEMA.md", "docs/TELEMETRY-SCHEMA.md"),
+                source_link_button(
+                    "crates/activity-core/src/scrub.rs",
+                    "crates/activity-core/src/scrub.rs"
+                ),
+                source_link_button(
+                    "crates/activity-core/src/archive7z.rs",
+                    "crates/activity-core/src/archive7z.rs",
+                ),
+            ]
+            .spacing(8),
+            checkbox(self.transparency_modal.check)
+                .label("I have read this screen and accept it")
+                .on_toggle(Message::TransparencyCheckChanged),
+            row![
+                button("Accept")
+                    .on_press_maybe(if self.transparency_modal.check {
+                        Some(Message::AcceptTransparency(true))
+                    } else {
+                        None
+                    })
+                    .style(|theme: &Theme, status| iced::widget::button::primary(theme, status)),
+                button("Cancel").on_press(Message::CloseTransparencyModal),
+            ]
+            .spacing(8),
+        ]
+        .spacing(10)
+        .width(Length::Fixed(980.0));
+        let card_el = container(scrollable(card_col.padding(16)).height(Length::Fixed(620.0)))
+            .style(|_| container::Style {
+                background: Some(iced::Background::Color(Color::from_rgb8(32, 34, 42))),
+                ..Default::default()
+            })
+            .padding(4);
+        container(card_el)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .center_x(Length::Fill)
+            .center_y(Length::Fill)
+            .style(|_| container::Style {
+                background: Some(iced::Background::Color(Color::from_rgba8(0, 0, 0, 0.55))),
+                ..Default::default()
+            })
+            .into()
     }
 }
 
-fn main() -> eframe::Result<()> {
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([1150.0, 780.0]),
-        ..Default::default()
+fn source_link_button(label: &'static str, rel: &'static str) -> Element<'static, Message> {
+    button(text(label).size(13))
+        .on_press(Message::OpenExternalLink(rel.to_string()))
+        .style(|theme: &Theme, status| iced::widget::button::text(theme, status))
+        .into()
+}
+
+fn status_row(on: bool, label: &str) -> Element<'_, Message> {
+    let color = if on {
+        Color::from_rgb8(80, 200, 110)
+    } else {
+        Color::from_rgb8(130, 130, 140)
     };
-    eframe::run_native(
-        "actiVIty Workbench",
-        options,
-        Box::new(|cc| {
-            cc.egui_ctx.set_visuals(egui::Visuals::dark());
-            Ok(Box::new(App::new()))
-        }),
-    )
+    status_row_color(color, label)
+}
+
+fn status_row_color(color: Color, label: &str) -> Element<'_, Message> {
+    row![text("\u{25CF}").color(color), text(label.to_string()),]
+        .spacing(8)
+        .into()
+}
+
+fn badge<'a>(label: &str, bg: Color) -> Element<'a, Message> {
+    container(text(label.to_string()).color(Color::WHITE).size(12))
+        .padding(4)
+        .style(move |_| container::Style {
+            background: Some(iced::Background::Color(bg)),
+            ..Default::default()
+        })
+        .into()
+}
+
+fn card<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
+    container(content.into())
+        .width(Length::Fill)
+        .padding(10)
+        .style(|_| container::Style {
+            background: Some(iced::Background::Color(Color::from_rgb8(38, 40, 48))),
+            ..Default::default()
+        })
+        .into()
+}
+
+fn hrule() -> Element<'static, Message> {
+    container(space().width(Length::Fill).height(Length::Fixed(1.0)))
+        .width(Length::Fill)
+        .style(|_| container::Style {
+            background: Some(iced::Background::Color(Color::from_rgb8(70, 70, 80))),
+            ..Default::default()
+        })
+        .into()
+}
+
+fn main() -> iced::Result {
+    iced::application(AppState::boot, AppState::update, AppState::view)
+        .title("actiVIty Workbench")
+        .theme(Theme::Dark)
+        .window_size(iced::Size::new(1150.0, 780.0))
+        .centered()
+        .subscription(AppState::subscription)
+        .run()
 }
