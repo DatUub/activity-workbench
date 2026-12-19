@@ -1,16 +1,35 @@
 //! Automatic cross-platform hardware verifier for actiVIty Workbench.
 //!
-//! Uses Windows DXGI `EnumAdapters1` for true 64-bit `DedicatedVideoMemory`
-//! (avoiding WMI's 4 GiB 32-bit cap) plus `sysinfo` for CPU, RAM, and OS.
+//! Windows uses DXGI `EnumAdapters1` for true 64-bit `DedicatedVideoMemory`,
+//! avoiding the WMI 4 GiB 32-bit cap. Linux uses DRM sysfs under
+//! `/sys/class/drm` with best effort `nvidia-smi` enrichment. macOS uses
+//! `system_profiler SPDisplaysDataType -json`. Every platform also uses
+//! `sysinfo` for CPU, RAM, and OS. Pure text parsers shared by the Linux and
+//! macOS probes live in [`parsers`] and run on all platforms.
 
 use activity_core::telemetry::{GpuAdapterInfo, HwProbeSnapshot};
 use sysinfo::{CpuRefreshKind, MemoryRefreshKind, RefreshKind, System};
 
+/// Pure, platform independent parsers for Linux sysfs trees, `nvidia-smi`
+/// output, and macOS `system_profiler` JSON.
+pub mod parsers;
+
 #[cfg(windows)]
 mod windows_dxgi;
 
-#[cfg(not(windows))]
-mod linux_stub;
+// The Linux and macOS modules use only std, so they also compile under
+// `cfg(test)` on other platforms. That lets `cargo test` on Windows catch
+// syntax and type errors in code that only runs on those operating systems.
+#[cfg(any(target_os = "linux", test))]
+#[allow(dead_code)]
+mod linux_sysfs;
+
+#[cfg(any(target_os = "macos", test))]
+#[allow(dead_code)]
+mod macos_probe;
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+mod fallback_stub;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProbeError {
@@ -93,8 +112,16 @@ pub fn probe_hardware() -> Result<HwProbeSnapshot, ProbeError> {
     {
         windows_dxgi::probe_windows()
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
     {
-        linux_stub::probe_non_windows()
+        linux_sysfs::probe_linux()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos_probe::probe_macos()
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    {
+        fallback_stub::probe_fallback()
     }
 }

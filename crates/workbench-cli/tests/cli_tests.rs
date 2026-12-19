@@ -147,7 +147,8 @@ fn cli_hw_probe_shape() {
     assert!(v["vram_mb"].as_u64().unwrap_or(0) > 0, "vram_mb should be > 0: {v}");
     assert!(v["ram_mb"].as_u64().unwrap_or(0) > 0, "ram_mb should be > 0: {v}");
     assert!(
-        ["windows_dxgi", "linux_stub", "sysinfo"].contains(&v["probe_source"].as_str().unwrap_or("")),
+        ["windows_dxgi", "linux_sysfs", "macos_system_profiler", "unsupported_platform"]
+            .contains(&v["probe_source"].as_str().unwrap_or("")),
         "unexpected probe_source: {v}"
     );
 }
