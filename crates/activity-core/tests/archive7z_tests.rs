@@ -1,7 +1,7 @@
-//! Solid `.7z` scrubbing/packing tests for `workbench_core::archive7z`.
+//! Solid `.7z` scrubbing/packing tests for `activity_core::archive7z`.
 
 use std::io::{Cursor, Write};
-use workbench_core::scrub::{
+use activity_core::scrub::{
     pack_solid_7z_from_entries, scan_7z_bytes, scan_zip_bytes, scrub_7z_bytes, scrub_zip_bytes,
     validate_archive_entry_path, ScrubOptions, MAX_ZIP_MEMBER_BYTES,
 };

@@ -1,0 +1,38 @@
+//! activity-core: pure portable Rust domain crate shared by actiVIty Workbench
+//! and actiVIty Tester Bot.
+//!
+//! Contains zero Discord, SQL, HTTP client, GUI, or Windows-only dependencies.
+
+pub mod archive7z;
+pub mod coverage;
+pub mod hardware;
+pub mod port_manifest;
+pub mod scoring;
+pub mod scrub;
+pub mod telemetry;
+pub mod transcript;
+
+pub use coverage::{
+    compute_build_coverage, default_bonus_slots, effective_primary_oses, effective_primary_vendors,
+    format_coverage_line, gate_penalty, open_consoles_for_setup, setup_needed_for_console,
+    ActiveClaimRecord, BonusSlotProgress, BuildCoverageSpec, BuildCoverageSummary, ConsoleProgress,
+    CountingTestRecord, TesterProfileSummary,
+};
+pub use hardware::{
+    classify_hw_mismatch, detect_hardware_mismatch, expand_console_list, infer_gpu_vendor,
+    normalize_gpu, normalize_os, normalize_tier, vendor_from_pci_id, HardwareMismatchVerdict,
+};
+pub use port_manifest::{
+    compare_port_settings, compute_port_fingerprint, from_environment, load_port_manifest_file,
+    parse_port_manifest_bytes, virage_known_port_stem, PortCompareOutcome, PortManifestError,
+    PortSettings, PortSettingsSource,
+};
+pub use scrub::{
+    pack_solid_7z_from_entries, scan_7z_bytes, scan_payload_for_pii, scrub_7z_bytes, scrub_pc_info,
+    scrub_payload, scrub_text, scrub_zip_bytes, validate_archive_entry_path,
+};
+pub use telemetry::{
+    DirtyParityManifest, DraftRequest, FrameStats, GateEvidence, GpuAdapterInfo, HwProbeSnapshot,
+    LossyShortcut, ParityDiffItem, ParityReceipt, PassStats, Payload, PcInfo,
+};
+pub use transcript::{parse_tester_transcript, ParsedTesterTranscript};

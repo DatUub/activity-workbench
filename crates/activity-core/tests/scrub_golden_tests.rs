@@ -8,7 +8,7 @@
 
 use serde_json::Value;
 use std::path::PathBuf;
-use workbench_core::scrub::{scan_pii, scrub_text};
+use activity_core::scrub::{scan_pii, scrub_text};
 
 #[test]
 fn system_prefix_exempt_only_when_followed_by_folder() {

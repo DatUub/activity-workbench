@@ -1,6 +1,8 @@
 [workspace]
 resolver = "2"
 members = [
+  "crates/activity-core",
+  "crates/hw-probe",
   "crates/workbench-core",
   "crates/workbench-cli",
   "crates/workbench-ui",

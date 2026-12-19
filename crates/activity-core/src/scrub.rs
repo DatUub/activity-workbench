@@ -103,11 +103,11 @@ fn is_private_key(key: &str) -> bool {
     )
 }
 
-pub(crate) const TEXT_EXTS: &[&str] = &[
+pub const TEXT_EXTS: &[&str] = &[
     ".txt", ".log", ".json", ".csv", ".ini", ".cfg", ".conf", ".md", ".yaml", ".yml", ".xml",
     ".toml", ".properties", ".env", ".out", ".err", ".trace", ".stackdump", ".tsv",
 ];
-pub(crate) const BINARY_EXTS: &[&str] = &[
+pub const BINARY_EXTS: &[&str] = &[
     ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".ico", ".pdb", ".exe", ".dll", ".so",
     ".dylib", ".bin", ".dmp", ".zst", ".gz", ".7z", ".rar", ".tar", ".xz", ".pdf",
 ];
@@ -888,7 +888,7 @@ pub struct ScrubbedEntry {
     pub data: Vec<u8>,
 }
 
-pub(crate) fn entries_to_zip_bytes(entries: &[ScrubbedEntry]) -> Result<Vec<u8>, ScrubError> {
+pub fn entries_to_zip_bytes(entries: &[ScrubbedEntry]) -> Result<Vec<u8>, ScrubError> {
     let mut cursor = Cursor::new(Vec::new());
     {
         let mut writer = zip::ZipWriter::new(&mut cursor);

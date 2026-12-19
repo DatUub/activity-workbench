@@ -1,16 +1,18 @@
-//! workbench-core: pure-Rust core for the actiVIty Workbench fork of
-//! LUNA Benchmark Studio.
+//! workbench-core: desktop client/drafts/claims/settings layer over shared
+//! `activity-core` domain modules.
 
-pub mod archive7z;
+pub use activity_core::{
+    archive7z, coverage, hardware, port_manifest, scoring, scrub, telemetry, transcript,
+};
+
 pub mod claims;
 pub mod client;
 pub mod drafts;
-pub mod scrub;
 pub mod settings;
-pub mod telemetry;
 
 pub use claims::{
-    expand_assignment, expand_assignments, normalize_draft_console, scan_file_malware, verify_sha256, RunSpec,
+    expand_assignment, expand_assignments, normalize_draft_console, scan_file_malware,
+    verify_sha256, RunSpec,
 };
 pub use client::{ActivityClient, Assignment, ClientError};
 pub use drafts::{build_draft, Draft, DraftQueue, DraftStatus};
@@ -19,4 +21,4 @@ pub use scrub::{
     scrub_payload, scrub_text, scrub_zip_bytes, validate_archive_entry_path,
 };
 pub use settings::Settings;
-pub use telemetry::{DraftRequest, PcInfo, Payload};
+pub use telemetry::{DraftRequest, Payload, PcInfo};

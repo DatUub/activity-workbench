@@ -197,3 +197,191 @@ impl DraftRequest {
         serde_json::to_value(self).unwrap_or(Value::Null)
     }
 }
+
+/// One enumerated GPU adapter from DXGI (Windows) or sysfs DRM (Linux).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GpuAdapterInfo {
+    pub name: String,
+    pub vendor_id: u32,
+    pub device_id: u32,
+    pub dedicated_vram_mb: u64,
+    pub shared_system_mb: u64,
+    pub is_software: bool,
+}
+
+/// Privacy-clean automatic hardware snapshot collected at Workbench pairing.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HwProbeSnapshot {
+    pub gpu_name: String,
+    pub vendor_id: u32,
+    pub device_id: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub driver_version: Option<String>,
+    pub vram_mb: u64,
+    #[serde(default)]
+    pub all_gpus: Vec<GpuAdapterInfo>,
+    pub cpu_model: String,
+    pub physical_cores: u32,
+    pub logical_cores: u32,
+    pub ram_mb: u64,
+    pub os_name: String,
+    pub os_version: String,
+    pub probe_source: String,
+}
+
+impl HwProbeSnapshot {
+    /// Convert to privacy-clean `PcInfo` (no hostname, username, or serial).
+    pub fn to_pc_info(&self) -> PcInfo {
+        let mut extra = BTreeMap::new();
+        extra.insert(
+            "vendor_id".to_string(),
+            Value::from(format!("0x{:04x}", self.vendor_id)),
+        );
+        extra.insert(
+            "device_id".to_string(),
+            Value::from(format!("0x{:04x}", self.device_id)),
+        );
+        extra.insert("physical_cores".to_string(), Value::from(self.physical_cores));
+        extra.insert("logical_cores".to_string(), Value::from(self.logical_cores));
+        if let Some(ref drv) = self.driver_version {
+            if !drv.is_empty() {
+                extra.insert("driver_version".to_string(), Value::from(drv.clone()));
+            }
+        }
+        let os = if self.os_version.is_empty() {
+            self.os_name.clone()
+        } else if self.os_name.is_empty()
+            || self
+                .os_version
+                .to_ascii_lowercase()
+                .starts_with(&self.os_name.to_ascii_lowercase())
+        {
+            self.os_version.clone()
+        } else {
+            format!("{} {}", self.os_name, self.os_version)
+        };
+        PcInfo {
+            gpu: self.gpu_name.clone(),
+            cpu: self.cpu_model.clone(),
+            ram_mb: self.ram_mb,
+            vram_mb: self.vram_mb,
+            os,
+            extra,
+        }
+    }
+}
+
+/// One setting discrepancy detected during 1:1 console-parity auditing.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ParityDiffItem {
+    pub setting_key: String,
+    pub expected: String,
+    pub actual: String,
+    pub configurable: bool,
+    pub reason: String,
+}
+
+/// One lossy shortcut observed for human Lead-to-Lead deduction review.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LossyShortcut {
+    pub code: String,
+    pub evidence_line: String,
+    pub suggested_note: String,
+}
+
+/// Raw parsed gate evidence for Module 2. G2 defaults to `"hold"`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct GateEvidence {
+    pub parser_id: String,
+    pub g1_status: String,
+    pub g2_display_status: String,
+    #[serde(default)]
+    pub g2_raw_counters: BTreeMap<String, Value>,
+    pub g3_fg_state: String,
+    #[serde(default)]
+    pub g4_mesh_loop_counters: BTreeMap<String, Value>,
+    #[serde(default)]
+    pub readback_stats: BTreeMap<String, Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port_cfg_fingerprint: Option<String>,
+}
+
+impl Default for GateEvidence {
+    fn default() -> Self {
+        Self {
+            parser_id: String::new(),
+            g1_status: "unchecked".to_string(),
+            g2_display_status: "hold".to_string(),
+            g2_raw_counters: BTreeMap::new(),
+            g3_fg_state: "unchecked".to_string(),
+            g4_mesh_loop_counters: BTreeMap::new(),
+            readback_stats: BTreeMap::new(),
+            port_cfg_fingerprint: None,
+        }
+    }
+}
+
+/// Receipt emitted by Module 2 (`parity-auditor`) for a run.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct ParityReceipt {
+    pub profile: String,
+    pub parity_ok: bool,
+    #[serde(default)]
+    pub mismatches: Vec<ParityDiffItem>,
+    #[serde(default)]
+    pub lossy_shortcuts: Vec<LossyShortcut>,
+    #[serde(default)]
+    pub gate_evidence: GateEvidence,
+}
+
+/// Manifest stored inside `dirty/*_DIRTY-PARITY.7z` on parity failure abort.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct DirtyParityManifest {
+    pub schema_version: u32,
+    pub status: String,
+    pub publishable: bool,
+    pub counts_toward_quota: bool,
+    pub counts_toward_coverage: bool,
+    pub run_code: String,
+    pub console: String,
+    pub family: String,
+    pub timed_out: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    pub abort_reason: String,
+    pub receipt: ParityReceipt,
+    pub pc_info: PcInfo,
+    pub created_at: i64,
+}
+
+impl DirtyParityManifest {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        run_code: impl Into<String>,
+        console: impl Into<String>,
+        family: impl Into<String>,
+        timed_out: bool,
+        exit_code: Option<i32>,
+        abort_reason: impl Into<String>,
+        receipt: ParityReceipt,
+        pc_info: PcInfo,
+        created_at: i64,
+    ) -> Self {
+        Self {
+            schema_version: 1,
+            status: "incomplete_dirty".to_string(),
+            publishable: false,
+            counts_toward_quota: true,
+            counts_toward_coverage: false,
+            run_code: run_code.into(),
+            console: console.into(),
+            family: family.into(),
+            timed_out,
+            exit_code,
+            abort_reason: abort_reason.into(),
+            receipt,
+            pc_info,
+            created_at,
+        }
+    }
+}
