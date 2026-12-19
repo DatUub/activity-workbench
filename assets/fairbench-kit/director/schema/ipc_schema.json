@@ -33,7 +33,7 @@
       "cmd": "record_arm",
       "fields": {
         "timeline": "output timelines\\pass<N>_spline.json",
-        "pass": "pass0_prologue|pass1_save1|pass2_save2|pass3_city"
+        "pass": "pass0_prologue|pass1_save1|pass2_save2|pass3_city|prologue-warm|openworld-warm|prologue|openworld|openworld-rtoff"
       },
       "hotkeys": "F9 toggles recording; F10 adds marker"
     },

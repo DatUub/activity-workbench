@@ -1,14 +1,15 @@
 # FairBench-Kit
 
-Unified 4-pass parity benchmark suite with fail-fast cancellation, crash-safe unbuffered logging,
+Unified parity benchmark suite with fail-fast cancellation, crash-safe unbuffered logging,
 input-injection cleanup, TDR forensics, automated 4-Gate + Item 5 auditing, a memory watchdog,
-and atomic ZIP delivery for Luna Benchmark Studio.
+and atomic ZIP delivery for Luna Benchmark Studio. The default run protocol is the upstream
+official schedule. The legacy 4-pass schedule stays selectable for comparison runs.
 
 ## Directory Structure
 
-- `run_fairbench.ps1` - Main orchestrator (`try`/`finally` cleanup, deterministic pass3 city traversal,
-  fail-fast crash/hang/parity cancellation, unbuffered `ProcessStartInfo` `AutoFlush` logging, save
-  restore, env/cache hygiene).
+- `run_fairbench.ps1` - Main orchestrator (`try`/`finally` cleanup, deterministic pass3 city traversal
+  in fairbench mode, fail-fast crash cancellation, unbuffered `ProcessStartInfo` `AutoFlush` logging,
+  save restore, env/cache hygiene). See Run protocols below.
 - `audit_gates.ps1` - Automated 4-Gate (`G1`-`G4`) + `Item 5` parser generating `gate_receipt.json`.
 - `collect_telemetry.ps1` - 1 Hz hardware/process telemetry sampler (`hw_telemetry_pass<N>.csv`) and
   PresentMon ETW metrics parser (`metrics_pass<N>.json`).
@@ -22,12 +23,17 @@ and atomic ZIP delivery for Luna Benchmark Studio.
 - `saves\pass0_prologue\` - Cold-boot + opening cutscene (`(Autosave) Prologue`), read-only snapshot.
 - `saves\pass1_save1\` - Save 1 (`Gone Fishing`), read-only snapshot.
 - `saves\pass2_save2\` - Save 2 (`(Autosave) Lab Fees`), read-only snapshot.
+- Official openworld save - assembled at runtime in the run directory staging area from
+  `saves\pass1_save1\` plus the `SARC0015` entity tree from `saves\pass2_save2\`. The overlapping
+  files are byte-identical between the two sources. The assembled tree has 13 files and every file
+  is hash-checked against its source before use. No merged snapshot is committed to the repo.
+  Provenance is recorded in `manifest.json` under `openworldAssembly` and in `fair.json`.
 - `saves\pass3_city\` - Personal in-city save (`(Autosave) Welcome to Vice City`), read-only snapshot
   with clean baseline `settings.xml`. Driven automatically by the deterministic input loop below; no
   human driving/input is required.
 - `tools\PresentMon.exe` - Intel PresentMon 2.6.1.
 - `out\` (created at runtime) - Atomic final ZIPs (`fairbench_<build>_<commit>_<profile>.zip`) and
-  `<run_id>.ready` markers. Written when all 4 passes complete cleanly with
+  `<run_id>.ready` markers. Written when all scheduled passes complete cleanly with
   `consoleValuesHeld=true`, when a run crashes (`failureKind: "CRASHED"`), and when the memory
   watchdog stops a build (`failureKind: "out_of_memory"`): a crash and an out-of-memory stop are
   both results and are delivered as normal ZIPs. The ZIP carries `crash_report.json`, per-pass
@@ -51,9 +57,67 @@ powershell -NoProfile -ExecutionPolicy Bypass -File ".\run_fairbench.ps1" `
   -GameExe "F:\GTA VI\game_scarlett_master.exe" `
   -Profile series-s `
   -BuildName mothercore `
-  -CommitId 64f700e `
-  -PassDurationSec 90
+  -CommitId 64f700e
 ```
+
+That command runs the official protocol, which is the default. Official durations are fixed by
+the schedule, so `-PassDurationSec` is rejected in official mode. For the legacy schedule add
+`-Protocol fairbench`, optionally with `-PassDurationSec 90`.
+
+## Run protocols (`-Protocol`)
+
+Default is `-Protocol official`, the upstream actiVIty fair-test schedule. It runs five passes in
+this order. `prologue-warm` runs 180 seconds in world from the `pass0_prologue` save.
+`openworld-warm` runs 180 seconds from the assembled openworld save. Then `prologue` runs 300
+seconds from `pass0_prologue`, `openworld` runs 300 seconds from the assembled openworld save, and
+`openworld-rtoff` runs 300 seconds from the same save at the lowest ray tracing. The two warm-up
+passes are recorded but not ranked. Only the three measured passes enter headline FPS, the gates
+ranking scopes, and the measured completion list. A warm-up crash still cancels the run like any
+other crash, because non-ranking affects only aggregates and never pass or failure handling.
+
+The schedule also fixes a screenshot interval per pass. Warm-ups shoot every 60 seconds. Measured
+passes shoot every 10 seconds, except `openworld-rtoff` at 30 seconds. Screenshot capture itself
+arrives with Gap 3. This runner records the interval and logs it per pass until then.
+
+`-Protocol fairbench` runs the legacy schedule. `pass0_prologue`, `pass1_save1`, `pass2_save2`, and
+`pass3_city` each run `-PassDurationSec` seconds in world. The default is 90 seconds. Pass indices
+for `-Passes` are protocol-relative. Index 3 is `pass3_city` under fairbench and `openworld` under
+official. Index 4 exists only under official.
+
+The shader cache is wiped once, before the first executed pass of the run. It is never wiped
+between the warm-up passes and the measured passes. Compile retries and crash-search probes keep
+the warmed cache, as before. When a subset run starts at a later pass, the wipe happens before
+that first executed pass and `fair.json` records `cacheClean.firstPass`, so the gates can tell a
+true cold start from a warm shortcut.
+
+Comparability warning. Official results are not comparable to the old 4x90 FairBench runs. The
+durations differ, the measured passes start from a warmed cache, and the ranking set is prologue
+plus openworld plus openworld-rtoff instead of the four legacy saves. Do not compare overall
+average FPS across protocols. The old clancy 4x90 run is reproducible only with
+`-Protocol fairbench -PassDurationSec 90`. Every result records its protocol in `manifest.json`,
+`run_summary.json`, `fair.json`, `crash_report.json`, `gate_receipt.json`, `results_screen.json`,
+the ready marker, and each pass status, so the difference stays machine-visible.
+
+Known limitation. The rtoff pass lowers ray tracing through `settings.ini` only. The five lowered
+keys are `bvh_quality`, `rt_directional_shadows`, `rt_local_shadows`, `rt_lod_light_shadows`, and
+`rt_dynamic_shadows`. Builds that take ray tracing from environment variables are not lowered yet.
+Each pass records `rtLowIniApplied` and `rtEnvApplied` for this reason. When the settings override
+is disabled for a run, the rtoff pass records `rtMode` as requested rather than applied and warns
+in the log. One more recorded difference stays as it was. Menu entry presses begin at 12 seconds
+here and at 30 seconds upstream. Gap 2 does not align that timing.
+
+Director timelines and input follow the protocol. Fairbench passes keep their spline timelines and
+their index-era input branches under the names `prologue_legacy`, `cycle`, and `city`. Official
+passes run no timeline because none is proven for the merged openworld spawn. Official prologue
+passes hold the backward key for 3 seconds every 15 seconds during the first 150 seconds in world
+and then take the shared 30 second cycle. Official openworld passes take the shared cycle for the
+whole pass. The per-pass `inputMode` is recorded in the manifest schedule, each pass status, and
+`fair.json` under `inputModes`.
+
+A `-Passes` subset ends `CANCELLED` with failure kind `INCOMPLETE` under both protocols and
+delivers no result ZIP. An out-of-range index is rejected with the valid schedule listed. Passing
+`-PassDurationSec` under official is also rejected, because a shortened official run would look
+comparable while measuring something shorter.
 
 ## Ranking FPS Window (in-world only)
 
@@ -64,17 +128,19 @@ The raw row counters (`totalRows`, application frame percentage, display/present
 full-pass for the G1-G4 gates and Item 5, and `metrics_pass<N>.json` records the window under
 `presentmon.measurementWindow` (`mode: "in_world"`, `startMs`, `endMs`, `windowRows`,
 `excludedRows`, `windowSeconds`). Per-pass and overall `Average FPS`, `Min` / `Max`, `1%` / `0.1%`
-lows, `Time` and `Number of Frames` on the results screen come from this window. A run that never
-reaches the world has no ranking FPS (`windowRows: 0`, `avgFps: null`), though crash results are
-still delivered as normal ZIPs.
+lows, `Time` and `Number of Frames` on the results screen come from this window. In official mode
+those headline numbers cover the measured passes only. Warm-up metrics stay in their own
+`metrics_pass<N>.json` files and in the ZIP, but they never enter the headline average, the
+per-pass results breakdown, or the G3 scope. A run that never reaches the world has no ranking FPS
+(`windowRows: 0`, `avgFps: null`), though crash results are still delivered as normal ZIPs.
 
 ## 19 Dec 2026 Protections (activity-bench-kit-4 Port)
 
 These rules were ported from kit 4 dated 19 Dec 2026 and reimplemented in this kit's style and
-file layout. The defaults in "Timeouts, Warm Cache & Dry-Run Options" below are unchanged:
-4 passes at `-PassDurationSec 90` by default, in-world FPS only, cold wipe scoped to the bench
-working cache directory, per-family build-info parity overrides, and the warn-only gate schema
-v1 shape are all preserved.
+file layout. The fairbench schedule (`-Protocol fairbench`, 4 passes at `-PassDurationSec 90` by
+default) and the official default schedule are both defined above. In-world FPS only, the cold
+wipe scoped to the bench working cache directory, per-family build-info parity overrides, and the
+warn-only gate schema v1 shape are preserved under both protocols.
 
 ### Fair-test switches
 
@@ -139,7 +205,7 @@ kit 4: one shared counter for the whole run, at most 3 retries in total, and no 
 blamed for a retry. The per-pass `compileRetries`, `compileRetryReason` and `attempts` fields
 and the run-level `compileRetries` in `fair.json`, `run_summary.json`, `crash_report.json` and
 `manifest.json` record what happened. Crashed, hung, aborted and out-of-memory passes never
-retry through this path, and a retried pass0 does not re-run the cold cache wipe.
+retry through this path, and a retried first pass does not re-run the cold cache wipe.
 
 ### Crash-switch search and fair restore
 
@@ -177,10 +243,11 @@ name such as `vodka-ss-2` or `vodka-sx-055` resolves back to the base build mani
 re-run ZIP includes it just like a first-run ZIP. The same file is copied into the manual audit
 bundle for non-delivered cancelled runs.
 
-## Deterministic Pass 3 (`pass3_city`) Input
+## Deterministic Pass 3 (`pass3_city`) Input (fairbench only)
 
-`pass3_city` uses a fixed, repeatable keyboard + mouse injection schedule instead of any manual
-driving assumption:
+`pass3_city` uses a fixed, repeatable keyboard and mouse injection schedule instead of any manual
+driving assumption. Official passes never take this branch. Their input modes are described under
+Run protocols above:
 
 - `-CityTraversal sprint_pan` (default): holds `W` (forward) + `Shift` (forward sidewalk sprint) for the
   whole measurement window, and every 10 s cycle sends a fixed camera pan: `+180` mouse counts right at
@@ -232,21 +299,23 @@ audit set is copied to `failed_runs\<run_id>\`, no `.zip` or `.ready` is written
 `zips\`, `%TEMP%\fairbench-latest\` or `-StudioZipDir` (prior clean ZIPs are left untouched), and
 the run prints `FAIRBENCH_CANCELLED=<failed_runs path>`.
 
-A clean run completes with **all four passes (`pass0_prologue`..`pass3_city`) at `COMPLETED` and
-`consoleValuesHeld=true`**; clean runs, crash results and out-of-memory results use the same
-atomic delivery path.
+A clean run completes with **every scheduled pass at `COMPLETED` and `consoleValuesHeld=true`**.
+That is all five official passes including warm-ups, or all four fairbench passes. Clean runs,
+crash results and out-of-memory results use the same atomic delivery path.
 
 ## Timeouts, Warm Cache & Dry-Run Options
 
-- `-WorldTimeoutSec` defaults to `2400` (40 min): a cold Pass 0 has to compile tens of thousands of
+- `-WorldTimeoutSec` defaults to `2400` (40 min): a cold first pass has to compile tens of thousands of
   title pipelines before the world is reported in the window title (`draws >= 200`).
 - `-StallThresholdSec` defaults to `15` per fail-fast contract. On a cold pipeline rebuild some
   engines freeze frames briefly while compiling a single heavy pipeline; pass a larger value such as
   `-StallThresholdSec 120` for a cold-start validation run if needed.
 - `-CacheDir <path>` overrides `cache\<build>_<profile>` (useful to reuse a warmed title cache).
-- `-SkipColdCacheWipe` skips `Clear-ColdCaches` on Pass 0 and records `"skipped": true` in
-  `fair.json`'s `cacheClean`; **dry-run validation only** - do not use for a production G1 cold-boot
-  receipt.
+- `-SkipColdCacheWipe` skips `Clear-ColdCaches` before the first executed pass and records
+  `"skipped": true` in `fair.json`'s `cacheClean`. The wipe otherwise fires once per run, never
+  between warm-up and measured passes. **Dry-run validation only.** Do not use it for a production
+  G1 cold-boot receipt. Under official mode G1 reads HOLD from a warm cache. Fairbench audit
+  behaviour is unchanged for legacy runs, including the recorded clancy run.
 - `Clear-ColdCaches` is scoped to the bench's own working cache directory (`cache\<build>_<profile>`
   or `-CacheDir`). It **never** clears `%LOCALAPPDATA%\D3DSCache`, `NVIDIA\DXCache`, `AMD\DxCache`
   or other games' and other forks' cache folders (owner ruling 2026-12-19). `fair.json`'s
@@ -254,8 +323,9 @@ atomic delivery path.
 - Unprivileged dry-runs must pass `-AllowNoEtw` (G3 will read `HOLD` because PresentMon ETW needs
   Admin or Performance Log Users). Gates whose counters are not emitted by a given title log also
   read `HOLD` rather than a false `PASS`.
-- A dry-run restricted with `-Passes` (fewer than all 4 passes) is treated as incomplete and
-  `CANCELLED` (`failureKind: "INCOMPLETE"`); it will not publish a ZIP.
+- A dry-run restricted with `-Passes` (fewer than all scheduled passes) is treated as incomplete
+  and `CANCELLED` (`failureKind: "INCOMPLETE"`); it will not publish a ZIP. Under official mode
+  that means fewer than all five indices.
 
 ## Audit Only (Standalone)
 
@@ -263,6 +333,10 @@ atomic delivery path.
 powershell -NoProfile -ExecutionPolicy Bypass -File ".\audit_gates.ps1" `
   -RunDir ".\logs\<run_id>"
 ```
+
+`audit_gates.ps1` auto-detects the protocol from `manifest.json`, then `run_summary.json`, then
+`fair.json`. A run directory with none of those stamps is read as a legacy fairbench run. Pass
+`-Protocol official` or `-Protocol fairbench` to override detection.
 
 After `audit_gates.ps1` writes `gate_receipt.json`, `run_fairbench.ps1` runs a
 warn-only schema v1 shape check against `schemas\gate_receipt.schema.json` at the

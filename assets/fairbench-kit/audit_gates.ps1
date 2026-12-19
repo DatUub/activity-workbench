@@ -3,26 +3,37 @@
   Automated 4-Gate + Item 5 parser for fairbench-kit -> gate_receipt.json.
 
 .DESCRIPTION
-  Parses runtime_pass0..3.log, presentmon_pass0..3.csv, metrics_pass0..3.json,
-  fair.json, and run_summary.json into gate_receipt.json.
+  Parses the per-pass logs, PresentMon CSVs, metrics_pass<N>.json files,
+  fair.json, run_summary.json, and manifest.json into gate_receipt.json.
+  The pass schedule comes from -Protocol when given, else the protocol
+  stamped in manifest.json (then run_summary.json, then fair.json), else
+  the legacy fairbench schedule. A manifest passSchedule, when present,
+  is the schedule source of truth.
 
   Gates:
-    G1 (Pipelines)    : Cold Pass 0 window ((N being made) > 0) has not_ready_skips=0,
-                        draws_and_dispatches_not_run=0, dropped=0, zero skip warnings.
-    G2 (RT Geometry)  : All 10s RT lines across Passes 0-3 (esp. pass3_city) show
-                        refused=none/0, instance_misses=0, skipped total/why_sum/geom=0,
+    G1 (Pipelines)    : Cold first-scheduled-pass window ((N being made) > 0)
+                        has not_ready_skips=0, draws_and_dispatches_not_run=0,
+                        dropped=0, zero skip warnings. The cold pass is
+                        prologue-warm under official and pass0_prologue
+                        under fairbench.
+    G2 (RT Geometry)  : All 10s RT lines across passes (RT memory scoped to
+                        the measured console passes) show refused=none/0,
+                        instance_misses=0, skipped total/why_sum/geom=0,
                         remap active_miss=0, lru_evicted=0, live RT memory > 0 MiB.
     G3 (Present Sync) : waits_passed_unmet=0, forced_submissions=0, presents_waited_unmet=0,
                         100% Application frames, median Display/Present ratio in [0.97, 1.03].
+                        Measured passes only (warm-ups excluded).
     G4 (Loops & Mesh) : loops_stopped=0, mesh_yz_ignored=0, indirect_dropped=0,
-                        non-zero DispatchMesh / ExecuteIndirect counts in pass3_city.
+                        non-zero DispatchMesh / ExecuteIndirect counts in the
+                        mesh scope pass (openworld official, pass3_city fairbench).
     Item 5 (FG)       : fg_enabled=false by default; when sdk_presented_frames is emitted,
                         |(sdk_presented_frames - 1) - presentmon_presented_frames| <= 1.
 #>
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$RunDir,
-    [string]$OutPath = ''
+    [string]$OutPath = '',
+    [string]$Protocol = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -66,18 +77,49 @@ function Get-DoubleMatches([string]$text, [string]$pattern) {
     return $vals
 }
 
-$passSpecs = @(
-    @{ index = 0; name = 'pass0_prologue' },
-    @{ index = 1; name = 'pass1_save1' },
-    @{ index = 2; name = 'pass2_save2' },
-    @{ index = 3; name = 'pass3_city' }
-)
+$manifestJson = Read-JsonSafe (Join-Path $RunDir 'manifest.json')
+$fairJson    = Read-JsonSafe (Join-Path $RunDir 'fair.json')
+$summaryJson = Read-JsonSafe (Join-Path $RunDir 'run_summary.json')
+
+$Protocol = "$Protocol".Trim().ToLowerInvariant()
+if ($Protocol -eq '') {
+    foreach ($protocolCandidate in @($manifestJson, $summaryJson, $fairJson)) {
+        if ($protocolCandidate -and $protocolCandidate.PSObject.Properties['protocol'] -and "$($protocolCandidate.protocol)".Trim()) {
+            $Protocol = "$($protocolCandidate.protocol)".Trim().ToLowerInvariant()
+            break
+        }
+    }
+}
+if ($Protocol -eq '') { $Protocol = 'fairbench' }
+if ($Protocol -notin @('official', 'fairbench')) { throw "Unknown protocol '$Protocol'. Valid values: official, fairbench, or empty for auto-detect." }
+
+$passSpecs = @()
+if ($manifestJson -and $manifestJson.PSObject.Properties['passSchedule'] -and @($manifestJson.passSchedule).Count -gt 0) {
+    foreach ($scheduleEntry in @($manifestJson.passSchedule)) {
+        $entryMeasured = if ($scheduleEntry.PSObject.Properties['measured']) { [bool]$scheduleEntry.measured } else { $true }
+        $entryRtMode = if ($scheduleEntry.PSObject.Properties['rtMode']) { [string]$scheduleEntry.rtMode } else { 'console' }
+        $entryInputMode = if ($scheduleEntry.PSObject.Properties['inputMode']) { [string]$scheduleEntry.inputMode } else { '' }
+        $passSpecs += [pscustomobject]@{ index = [int]$scheduleEntry.index; name = [string]$scheduleEntry.name; measured = $entryMeasured; rtMode = $entryRtMode; inputMode = $entryInputMode }
+    }
+} elseif ($Protocol -eq 'official') {
+    $passSpecs = @(
+        [pscustomobject]@{ index = 0; name = 'prologue-warm'; measured = $false; rtMode = 'console'; inputMode = 'prologue' },
+        [pscustomobject]@{ index = 1; name = 'openworld-warm'; measured = $false; rtMode = 'console'; inputMode = 'openworld' },
+        [pscustomobject]@{ index = 2; name = 'prologue'; measured = $true; rtMode = 'console'; inputMode = 'prologue' },
+        [pscustomobject]@{ index = 3; name = 'openworld'; measured = $true; rtMode = 'console'; inputMode = 'openworld' },
+        [pscustomobject]@{ index = 4; name = 'openworld-rtoff'; measured = $true; rtMode = 'low'; inputMode = 'openworld' }
+    )
+} else {
+    $passSpecs = @(
+        [pscustomobject]@{ index = 0; name = 'pass0_prologue'; measured = $true; rtMode = 'console'; inputMode = 'prologue_legacy' },
+        [pscustomobject]@{ index = 1; name = 'pass1_save1'; measured = $true; rtMode = 'console'; inputMode = 'cycle' },
+        [pscustomobject]@{ index = 2; name = 'pass2_save2'; measured = $true; rtMode = 'console'; inputMode = 'cycle' },
+        [pscustomobject]@{ index = 3; name = 'pass3_city'; measured = $true; rtMode = 'console'; inputMode = 'city' }
+    )
+}
 
 $logsDir = Join-Path $RunDir 'logs'
 if (-not (Test-Path -LiteralPath $logsDir)) { $logsDir = $RunDir }
-
-$fairJson    = Read-JsonSafe (Join-Path $RunDir 'fair.json')
-$summaryJson = Read-JsonSafe (Join-Path $RunDir 'run_summary.json')
 
 $passData = [ordered]@{}
 $allLogsCombined = New-Object System.Text.StringBuilder
@@ -106,10 +148,40 @@ foreach ($ps in $passSpecs) {
 
 $combinedLog = $allLogsCombined.ToString()
 
+$measuredLogBuilder = New-Object System.Text.StringBuilder
+$consoleRtLogBuilder = New-Object System.Text.StringBuilder
+foreach ($ps in $passSpecs) {
+    $specLogText = $passData[$ps.name].logText
+    if (-not $specLogText) { continue }
+    if ($ps.measured) { [void]$measuredLogBuilder.AppendLine($specLogText) }
+    if ($ps.measured -and $ps.rtMode -ne 'low') { [void]$consoleRtLogBuilder.AppendLine($specLogText) }
+}
+$measuredLog = $measuredLogBuilder.ToString()
+$consoleRtLog = $consoleRtLogBuilder.ToString()
+
 # ==============================================================================
-# G1: Pipelines (Cold Pass 0 window focus + all passes regression check)
+# G1: Pipelines (cold first-scheduled-pass window focus + all passes check)
 # ==============================================================================
-$p0Text = $passData['pass0_prologue'].logText
+$coldSpec = $passSpecs[0]
+$coldScopeName = [string]$coldSpec.name
+$p0Text = $passData[$coldScopeName].logText
+$cacheCleanInfo = if ($fairJson -and $fairJson.PSObject.Properties['cacheClean']) { $fairJson.cacheClean } else { $null }
+$coldWipeApplicable = $true
+$coldWipeNotApplicableReason = ''
+# Official mode only: a skipped wipe or a wipe before a later pass means
+# the being-made counters came from a warm cache and must not PASS G1.
+# Fairbench keeps the legacy audit behaviour byte for byte here. The
+# recorded clancy 4x90 run used -SkipColdCacheWipe and its G1 PASS is the
+# regression anchor, so the legacy path ignores the skipped flag.
+if ($Protocol -eq 'official' -and $cacheCleanInfo) {
+    if ($cacheCleanInfo.PSObject.Properties['skipped'] -and [bool]$cacheCleanInfo.skipped) {
+        $coldWipeApplicable = $false
+        $coldWipeNotApplicableReason = 'the cold cache wipe was skipped for this run'
+    } elseif ($cacheCleanInfo.PSObject.Properties['firstPass'] -and "$($cacheCleanInfo.firstPass)".Trim() -and "$($cacheCleanInfo.firstPass)".Trim() -ne $coldScopeName) {
+        $coldWipeApplicable = $false
+        $coldWipeNotApplicableReason = "the cold wipe happened before $($cacheCleanInfo.firstPass), not before the cold-scope pass $coldScopeName (subset run starting warm)"
+    }
+}
 $g1BeingMadeP0 = Get-IntMatches $p0Text '(?:pipelines\s+being\s+made|(\d+)\s+(?:pipelines\s+)?being\s+made)'
 # Handle both "N pipelines being made" and "(N being made)"
 $g1BeingMadeP0Alt = Get-IntMatches $p0Text '(\d+)\s+(?:pipelines\s+)?being\s+made'
@@ -177,17 +249,22 @@ if ($maxNotReady -gt 0 -or $maxSinceStart -gt 0 -or $maxDrawsNR -gt 0 -or $g1Ski
     if ($maxDropFrame -gt 0 -or $maxDropped -gt 0) { $g1Reasons += "drops tolerated (non-strict zero-drop): dropped_per_frame_max=$maxDropFrame dropped=$maxDropped" }
 } elseif (-not $p0Text -or $g1CounterHits -eq 0) {
     $g1Status = 'HOLD'
-    $g1Reasons += 'no G1 counter receipt emitted in pass0_prologue'
+    $g1Reasons += "no G1 counter receipt emitted in $coldScopeName"
+} elseif (-not $coldWipeApplicable) {
+    $g1Status = 'HOLD'
+    $g1Reasons += "cold window not applicable: $coldWipeNotApplicableReason; being-made counters from a warm cache cannot PASS G1"
 } elseif (-not $p0ColdWindowObserved) {
     $g1Status = 'HOLD'
-    $g1Reasons += 'cold pass0 (N being made > 0) window not observed'
+    $g1Reasons += "cold $coldScopeName (N being made > 0) window not observed"
 } else {
-    $g1Reasons += "cold pass0 being_made_max=$beingMadeMaxP0, not_ready_skips=0, draws_not_run=0, warnings=0, dropped_per_frame_max=$maxDropFrame (tolerated, non-strict zero-drop), dropped=$maxDropped"
+    $g1Reasons += "cold ${coldScopeName} being_made_max=$beingMadeMaxP0, not_ready_skips=0, draws_not_run=0, warnings=0, dropped_per_frame_max=$maxDropFrame (tolerated, non-strict zero-drop), dropped=$maxDropped"
 }
 
 $g1 = [ordered]@{
     status                = $g1Status
     detail                = ($g1Reasons -join '; ')
+    coldScope             = $coldScopeName
+    coldWipeApplicable    = $coldWipeApplicable
     coldPass0Window       = $p0ColdWindowObserved
     coldPass0BeingMadeMax = $beingMadeMaxP0
     dropPolicy            = 'non-strict (drops tolerated per owner ruling 2026-12-19)'
@@ -202,12 +279,13 @@ $g1 = [ordered]@{
         draws_skipped_while_pipeline_made = $g1DrawsSkippedMadeCount
         screen_effects_left_out_lines = $g1ScreenEffectsLeftOutCount
         counter_lines_pass0          = $g1CounterHits
+        counter_lines_cold_scope     = $g1CounterHits
     }
     warningsSample        = @($g1SkipWarnings | Select-Object -First 5)
 }
 
 # ==============================================================================
-# G2: RT Geometry (10s RT lines across Passes 0-3, esp. pass3_city)
+# G2: RT Geometry (10s RT lines across passes, RT memory scoped below)
 # ==============================================================================
 $rtLinesAll = [regex]::Matches($combinedLog, '(?im)^.*\bRT:\s*10\s*s:.*$').Count +
               [regex]::Matches($combinedLog, '(?im)^.*skipped\s+total[=:\s]+.*$').Count
@@ -241,9 +319,15 @@ $g2TitleFailAlloc = Get-IntMatches $combinedLog 'title_failed_allocations[=:\s]+
 $g2UpdNoSrc     = Get-IntMatches $combinedLog 'updates_without_source[=:\s]+(\d+)'
 $g2CopyNoSrc    = Get-IntMatches $combinedLog 'copies_without_source[=:\s]+(\d+)'
 
-# Live RT memory (> 0 MiB), check specifically in pass3_city if present, else combined
-$rtMemScopeText = if ($passData['pass3_city'].logText) { $passData['pass3_city'].logText } else { $combinedLog }
-$rtMemScopeName = if ($passData['pass3_city'].logText) { 'pass3_city' } else { 'all_passes' }
+# Live RT memory (> 0 MiB) is scoped to the measured console-RT passes: the
+# mesh scope pass when present (openworld official, pass3_city fairbench),
+# else the combined measured console logs. The rtoff pass is excluded here
+# because lowest RT may legitimately approach zero RT memory, while its
+# refused and miss counters above still count when present.
+$meshScopeSpecName = if ($passData.Contains('openworld')) { 'openworld' } elseif ($passData.Contains('pass3_city')) { 'pass3_city' } else { [string]$passSpecs[$passSpecs.Count - 1].name }
+$rtMemScopePassText = if ($passData.Contains($meshScopeSpecName)) { $passData[$meshScopeSpecName].logText } else { '' }
+$rtMemScopeText = if ($rtMemScopePassText) { $rtMemScopePassText } elseif ($consoleRtLog) { $consoleRtLog } else { $combinedLog }
+$rtMemScopeName = if ($rtMemScopePassText) { $meshScopeSpecName } elseif ($consoleRtLog) { 'measured_console_passes' } else { 'all_passes' }
 $rtMemMbVals = New-Object System.Collections.Generic.List[double]
 foreach ($pat in @('structures_mb=([\d.]+)', 'slab_mb=([\d.]+)', 'arena=\d+\s*\(([\d.]+)\s*MB\)', 'rt[_ ]?(?:mem|memory)[^\r\n]*?([\d.]+)\s*Mi?B')) {
     foreach ($v in (Get-DoubleMatches $rtMemScopeText $pat)) { $rtMemMbVals.Add($v) }
@@ -357,13 +441,13 @@ $g2 = [ordered]@{
 }
 
 # ==============================================================================
-# G3: Present Sync
+# G3: Present Sync (measured passes only; warm-ups never enter this scope)
 # ==============================================================================
-$g3WaitsUnmet       = Get-IntMatches $combinedLog '(?:waits_passed_unmet|unmet_waits)[=:\s]+(\d+)'
-$g3ForcedSub        = Get-IntMatches $combinedLog 'forced_submissions[=:\s]+(\d+)'
-$g3PresentsUnmet    = Get-IntMatches $combinedLog 'presents_waited_unmet[=:\s]+(\d+)'
-$g3PresentsWaited   = Get-IntMatches $combinedLog 'presents_waited[=:\s]+(\d+)|presents waited[=:\s]+(\d+)'
-$g3BypassLogHits    = [regex]::Matches($combinedLog, '(?im)^.*(a wait on the presenting queue was not met|held submission runs anyway|forced_wait).*$').Count
+$g3WaitsUnmet       = Get-IntMatches $measuredLog '(?:waits_passed_unmet|unmet_waits)[=:\s]+(\d+)'
+$g3ForcedSub        = Get-IntMatches $measuredLog 'forced_submissions[=:\s]+(\d+)'
+$g3PresentsUnmet    = Get-IntMatches $measuredLog 'presents_waited_unmet[=:\s]+(\d+)'
+$g3PresentsWaited   = Get-IntMatches $measuredLog 'presents_waited[=:\s]+(\d+)|presents waited[=:\s]+(\d+)'
+$g3BypassLogHits    = [regex]::Matches($measuredLog, '(?im)^.*(a wait on the presenting queue was not met|held submission runs anyway|forced_wait).*$').Count
 
 $maxWaitsUnmet    = if ($g3WaitsUnmet.Count) { ($g3WaitsUnmet | Measure-Object -Maximum).Maximum } else { 0 }
 $maxForcedSub     = if ($g3ForcedSub.Count) { ($g3ForcedSub | Measure-Object -Maximum).Maximum } else { 0 }
@@ -375,6 +459,7 @@ $pmRatioOk = $true
 $pmAppPctOk = $true
 $pmHasFrames = $false
 foreach ($ps in $passSpecs) {
+    if (-not $ps.measured) { continue }
     $m = $passData[$ps.name].metrics
     if ($m -and $m.presentmon -and $m.presentmon.validFrames -ge 2) {
         $pmHasFrames = $true
@@ -429,7 +514,7 @@ $g3 = [ordered]@{
 }
 
 # ==============================================================================
-# G4: Loops & Mesh (pass3_city DispatchMesh / ExecuteIndirect focus)
+# G4: Loops & Mesh (mesh-scope DispatchMesh / ExecuteIndirect focus)
 # NOTE: the indirect drop counter only matches host lines formatted as
 # "dropped per frame: <n> indirect executions" (strict adjacency). The normal
 # host stats line "dropped per frame: 0 without a host pipeline (..), N indirect
@@ -441,9 +526,9 @@ $g4MeshYzIgnored  = Get-IntMatches $combinedLog 'mesh_yz_ignored[=:\s]+(\d+)'
 $g4IndirectDrop   = Get-IntMatches $combinedLog 'indirect_dropped[=:\s]+(\d+)'
 $g4IndirectFrameDrop = Get-DoubleMatches $combinedLog 'dropped per frame:\s*(\d+(?:\.\d+)?)\s+indirect executions'
 
-$p3Text = $passData['pass3_city'].logText
+$p3Text = if ($passData.Contains($meshScopeSpecName)) { $passData[$meshScopeSpecName].logText } else { '' }
 $meshScopeText = if ($p3Text) { $p3Text } else { $combinedLog }
-$meshScopeName = if ($p3Text) { 'pass3_city' } else { 'all_passes' }
+$meshScopeName = if ($p3Text) { $meshScopeSpecName } else { 'all_passes' }
 
 $g4DispatchMesh    = Get-IntMatches $meshScopeText 'DispatchMesh(?:X)?[=:\s]+(\d+)'
 $g4ExecuteIndirect = Get-IntMatches $meshScopeText 'ExecuteIndirect[=:\s]+(\d+)'
@@ -471,7 +556,7 @@ if ($g4Violations.Count -gt 0) {
     $g4Detail = $g4Violations -join '; '
 } elseif ($g4CounterLines -eq 0 -or -not $p3Text) {
     $g4Status = 'HOLD'
-    $g4Detail = if (-not $p3Text) { 'pass3_city log missing; G4 mesh/indirect city check incomplete' } else { 'no G4 counter receipt emitted (loops_stopped / mesh_yz_ignored / indirect_dropped / DispatchMesh / ExecuteIndirect)' }
+    $g4Detail = if (-not $p3Text) { "$meshScopeSpecName log missing; G4 mesh/indirect check incomplete" } else { 'no G4 counter receipt emitted (loops_stopped / mesh_yz_ignored / indirect_dropped / DispatchMesh / ExecuteIndirect)' }
 } elseif (($dmSum -le 0) -or ($eiSum -le 0)) {
     $g4Status = 'HOLD'
     $g4Detail = "both DispatchMesh and ExecuteIndirect must be non-zero in $meshScopeName (DispatchMesh=$dmSum, ExecuteIndirect=$eiSum)"
@@ -631,6 +716,7 @@ if ($fairJson -and $null -ne $fairJson.PSObject.Properties['consoleValuesHeld'])
 $receipt = [ordered]@{
     schema        = 'activity/gate-receipt'
     schemaVersion = 1
+    protocol      = $Protocol
     generatedUtc  = ([DateTime]::UtcNow.ToString('o'))
     runDir        = $RunDir
     overall       = $overall

@@ -1,8 +1,11 @@
 ﻿<#
 .SYNOPSIS
-  FairBench-Kit unified runner: 4-pass parity benchmark with fail-fast abort,
+  FairBench-Kit unified runner: parity benchmark with fail-fast abort,
   crash-safe unbuffered logging, TDR forensics, 4-Gate + Item 5 audit, and
-  guaranteed atomic zip delivery for Luna Benchmark Studio.
+  guaranteed atomic zip delivery for Luna Benchmark Studio. The default
+  -Protocol official runs the upstream schedule (two non-ranking warm-up
+  passes, then three measured passes); -Protocol fairbench keeps the legacy
+  4-pass schedule.
 #>
 [CmdletBinding()]
 param(
@@ -16,6 +19,7 @@ param(
     [string]$Prefix = '',
     [string[]]$Prefixes = @(),
     [string]$PlayScript = '',
+    [ValidateSet('official', 'fairbench')][string]$Protocol = 'official',
     [int]$PassDurationSec = 90,
     [ValidateRange(1, 3600)][int]$ProbeDurationSec = 120,
     [int]$WorldTimeoutSec = 2400,
@@ -737,11 +741,17 @@ function Write-ResultsScreenArtifacts {
         }
         $metrics += [pscustomobject]@{
             pass = $sm.name; index = $sm.index; status = $st.status; timeSec = $metricTimeSec
+            measured = [bool]$sm.measured
             frames = $frames; avgFps = $avg; minFps = $minF; maxFps = $maxF; low1Fps = $low1; low01Fps = $low01
         }
     }
+    # Headline totals cover ranking (measured) passes only. Warm-up passes
+    # stay recorded in metrics_pass<N>.json but never enter the average.
+    # In fairbench mode every scheduled pass is measured, so this is the
+    # legacy all-passes total.
+    $rankedMetrics = @($metrics | Where-Object { $_.measured })
     $totalFrames = 0; $totalTime = 0.0; $weighted = 0.0
-    foreach ($m in $metrics) {
+    foreach ($m in $rankedMetrics) {
         $totalFrames += [int]$m.frames
         if ($null -ne $m.avgFps -and [double]$m.timeSec -gt 0) {
             $totalTime += [double]$m.timeSec
@@ -749,10 +759,10 @@ function Write-ResultsScreenArtifacts {
         }
     }
     $avgFps = if ($totalTime -gt 0 -and $weighted -gt 0) { [math]::Round($weighted / $totalTime, 2) } elseif ($totalFrames -gt 0 -and $totalTime -gt 0) { [math]::Round($totalFrames / $totalTime, 2) } else { $null }
-    $mins = @($metrics | Where-Object { $_.minFps } | ForEach-Object { [double]$_.minFps })
-    $maxs = @($metrics | Where-Object { $_.maxFps } | ForEach-Object { [double]$_.maxFps })
-    $l1 = @($metrics | Where-Object { $_.low1Fps } | ForEach-Object { [double]$_.low1Fps })
-    $l01 = @($metrics | Where-Object { $_.low01Fps } | ForEach-Object { [double]$_.low01Fps })
+    $mins = @($rankedMetrics | Where-Object { $_.minFps } | ForEach-Object { [double]$_.minFps })
+    $maxs = @($rankedMetrics | Where-Object { $_.maxFps } | ForEach-Object { [double]$_.maxFps })
+    $l1 = @($rankedMetrics | Where-Object { $_.low1Fps } | ForEach-Object { [double]$_.low1Fps })
+    $l01 = @($rankedMetrics | Where-Object { $_.low01Fps } | ForEach-Object { [double]$_.low01Fps })
     $minFps = if ($mins.Count) { [math]::Round(($mins | Measure-Object -Minimum).Minimum, 2) } else { $null }
     $maxFps = if ($maxs.Count) { [math]::Round(($maxs | Measure-Object -Maximum).Maximum, 2) } else { $null }
     $low1Fps = if ($l1.Count) { [math]::Round(($l1 | Measure-Object -Minimum).Minimum, 2) } else { $null }
@@ -810,13 +820,14 @@ function Write-ResultsScreenArtifacts {
     $totalTimeOut = [math]::Round($totalTime, 2)
     $gameVersion = [string]$manifest.commitId
     if ($gameVersion -match '^[vV]+') { $gameVersion = 'v' + ($gameVersion -replace '^[vV]+', '') } elseif ($gameVersion -match '^\d') { $gameVersion = "v$gameVersion" }
-    $perPass = @($metrics | ForEach-Object {
-        [ordered]@{ pass = $_.pass; avgFps = $_.avgFps; minFps = $_.minFps; maxFps = $_.maxFps; low1Fps = $_.low1Fps; low01Fps = $_.low01Fps; frames = $_.frames; timeSec = [math]::Round($_.timeSec, 2); status = $_.status }
+    $perPass = @($rankedMetrics | ForEach-Object {
+        [ordered]@{ pass = $_.pass; avgFps = $_.avgFps; minFps = $_.minFps; maxFps = $_.maxFps; low1Fps = $_.low1Fps; low01Fps = $_.low01Fps; frames = $_.frames; timeSec = [math]::Round($_.timeSec, 2); status = $_.status; measured = $_.measured }
     })
     $screen = [ordered]@{
         schema = 'fairbench_results_screen_v1'
         generatedUtc = ([DateTime]::UtcNow.ToString('o'))
         runId = $manifest.runId
+        protocol = [string]$manifest.protocol
         results = [ordered]@{
             'Average FPS' = $avgFps
             'Min FPS' = $minFps
@@ -1254,8 +1265,14 @@ function Invoke-PassAttempt {
     $stageDataDir = $StageDataDir
     try {
         if ($ColdWipeEligible) {
+            # The cold wipe fires exactly once per run, before the first
+            # executed pass attempt. Clearing the pending flag here, in
+            # both branches, keeps compile retries, crash reruns and
+            # Gap 1 probes from ever wiping again, and keeps the cache
+            # warm between warm-up and measured passes in official mode.
+            $script:CacheWipePending = $false
             if ($SkipColdCacheWipe) {
-                Write-Host "  [Pass 0] Skipping cold cache wipe (-SkipColdCacheWipe dry-run validation only)." -ForegroundColor Yellow
+                Write-Host "  [Pass $passIdx ($passName)] Skipping cold cache wipe (-SkipColdCacheWipe dry-run validation only)." -ForegroundColor Yellow
                 if ($null -eq $script:CacheCleanReport) {
                     $script:CacheCleanReport = New-Object System.Collections.Specialized.OrderedDictionary
                     $script:CacheCleanReport['clearedPaths'] = @()
@@ -1263,8 +1280,13 @@ function Invoke-PassAttempt {
                     $script:CacheCleanReport['skipped'] = $true
                 }
             } else {
-                Write-Host "  [Pass 0] Clearing this build's working cache dir for cold G1 check (no system or other-game caches)..."
+                Write-Host "  [Pass $passIdx ($passName)] Clearing this build's working cache dir for cold G1 check (no system or other-game caches)..."
                 $script:CacheCleanReport = Clear-ColdCaches $exeStem $workCacheDir
+            }
+            if ($null -ne $script:CacheCleanReport) {
+                $script:CacheCleanReport['firstPass'] = $passName
+                $script:CacheCleanReport['firstPassIndex'] = $passIdx
+                $script:CacheCleanReport['coldWipeBeforeWarmup'] = ($passName -eq 'prologue-warm')
             }
         } else {
             Write-Host "  [Pass $passIdx] Preserving warmed shader cache."
@@ -1287,13 +1309,33 @@ function Invoke-PassAttempt {
 
         # Make save slot blobs read-only in staging too, while writing locked settings.ini when enabled
         Get-ChildItem -LiteralPath (Join-Path $stage7952 'saves') -Recurse -File -ErrorAction SilentlyContinue | ForEach-Object { $_.IsReadOnly = $true }
+        $AttemptResult.rtLowIniApplied = $false
+        $AttemptResult.rtEnvApplied = $false
+        $AttemptResult.rtApplyMode = 'settings.ini only'
+        if ($buildInfoHint) {
+            foreach ($rtHintKey in @('rt', 'rayTracing')) {
+                if ($buildInfoHint.PSObject.Properties[$rtHintKey]) { $AttemptResult['buildInfoRtHint'] = $buildInfoHint.$rtHintKey }
+            }
+        }
         if ($UseSettingsIni) {
             $iniPath = Join-Path $stage7952 'settings.ini'
             if (Test-Path -LiteralPath $iniPath) { (Get-Item -LiteralPath $iniPath).IsReadOnly = $false }
-            $iniLines = foreach ($prop in $cfg.settingsIni.PSObject.Properties) { "$($prop.Name)=$($prop.Value)" }
+            $effectiveIniMap = [ordered]@{}
+            foreach ($prop in $cfg.settingsIni.PSObject.Properties) { $effectiveIniMap[$prop.Name] = [string]$prop.Value }
+            if ($sm.rtMode -eq 'low') {
+                $rtLowMap = Get-RtLowIniMap
+                foreach ($rtLowKey in @($rtLowMap.Keys)) { $effectiveIniMap[$rtLowKey] = [string]$rtLowMap[$rtLowKey] }
+                $AttemptResult.rtLowIniApplied = $true
+                Write-Host "  [Pass $passIdx ($passName)] RT lowest applied through settings.ini (bvh_quality, rt_directional_shadows, rt_local_shadows, rt_lod_light_shadows, rt_dynamic_shadows)"
+            }
+            $iniLines = foreach ($iniKey in @($effectiveIniMap.Keys)) { "$($iniKey)=$($effectiveIniMap[$iniKey])" }
             $iniLines | Set-Content -LiteralPath $iniPath -Encoding ascii
             (Get-Item -LiteralPath $iniPath).IsReadOnly = $true
-        } else {
+        } elseif ($sm.rtMode -eq 'low') {
+            $AttemptResult.rtMode = 'low (requested)'
+            Write-Host "  [Pass $passIdx ($passName)] WARNING: RT lowest requested but the settings.ini override is disabled for this attempt, so RT was not lowered (rtLowIniApplied=false)" -ForegroundColor Yellow
+        }
+        if ((-not $UseSettingsIni) -and $sm.rtMode -ne 'low') {
             if ($script:RanOnOwnSettings) {
                 Write-Host "  running on the build's own settings (no console settings.ini injected)" -ForegroundColor DarkGray
             } else {
@@ -1408,9 +1450,14 @@ function Invoke-PassAttempt {
     Disconnect-Director
     $script:DirectorPassTimeline = ''
     $script:DirectorReplayStarted = $false
-    if (-not $NoDirector -and -not $script:DirectorUnsupported) {
+    if (-not $NoDirector -and -not $script:DirectorUnsupported -and -not $sm.timelineFile) {
+        # Official protocol passes carry no timeline (none is proven for the
+        # merged openworld spawn) and run on the scripted input path.
+        $script:DirectorMode = 'input_fallback'
+        $script:DirectorReason = "official protocol: no timeline for $passName; scripted input"
+    } elseif (-not $NoDirector -and -not $script:DirectorUnsupported) {
         if (Connect-Director $rootPid) {
-            $candTimeline = Join-Path $timelineRoot ("${passName}_spline.json")
+            $candTimeline = Join-Path $timelineRoot ([string]$sm.timelineFile)
             if (Test-Path -LiteralPath $candTimeline) {
                 $script:DirectorPassTimeline = $candTimeline
                 $script:DirectorTimelinePath = $candTimeline
@@ -1698,35 +1745,79 @@ function Invoke-PassAttempt {
                 $inputDue = ($nowUtc -ge $nextFocusRetryUtc)
                 if ($inputDue -and $nowUtc -ge $nextFocusRetryUtc) {
                 if (Focus-Window $winProc) {
-                    if ($passIdx -eq 3) {
-                        # Deterministic pass3_city traversal: forward sidewalk sprint/throttle + fixed camera pan pulses.
-                        Send-KeyDown 0x57
-                        if ($CityTraversal -in @('sprint_pan', 'sprint')) { Send-KeyDown 0x10 } else { Send-KeyUp 0x10 }
-                        if ($CityTraversal -in @('sprint_pan', 'throttle_pan')) {
-                            $panPhase = $inWorldSec % 10.0
-                            if ($panPhase -ge 3.0 -and $panPhase -lt 5.0) {
-                                if ($cityPanState -eq 0) { Send-MouseMoveRel 180 0; $cityPanState = 1 }
-                            } elseif ($cityPanState -eq 1) {
-                                Send-MouseMoveRel -180 0; $cityPanState = 0
+                    # Input is keyed by the schedule entry inputMode, never by
+                    # pass index. Fairbench modes keep the legacy branches:
+                    # prologue_legacy is the old pass0 S-tap block, cycle is
+                    # the old shared 30 s cycle, city is the old pass3_city
+                    # traversal. Official prologue follows the upstream rule
+                    # (S held 3 s every 15 s for the first 150 s in world,
+                    # then the shared cycle); official openworld and cycle
+                    # share the default cycle block.
+                    # The 30 s cycle below is inlined in each branch that
+                    # needs it (prologue_legacy past 45 s, prologue past
+                    # 150 s, and the default). A scriptblock helper cannot
+                    # carry the $wDown and $nextMoveNudge mutations back
+                    # into this loop scope, so the copies stay explicit
+                    # and identical.
+                    switch ([string]$sm.inputMode) {
+                        'city' {
+                            # Deterministic pass3_city traversal: forward sidewalk sprint/throttle + fixed camera pan pulses.
+                            Send-KeyDown 0x57
+                            if ($CityTraversal -in @('sprint_pan', 'sprint')) { Send-KeyDown 0x10 } else { Send-KeyUp 0x10 }
+                            if ($CityTraversal -in @('sprint_pan', 'throttle_pan')) {
+                                $panPhase = $inWorldSec % 10.0
+                                if ($panPhase -ge 3.0 -and $panPhase -lt 5.0) {
+                                    if ($cityPanState -eq 0) { Send-MouseMoveRel 180 0; $cityPanState = 1 }
+                                } elseif ($cityPanState -eq 1) {
+                                    Send-MouseMoveRel -180 0; $cityPanState = 0
+                                }
                             }
                         }
-                    } elseif ($passIdx -eq 0 -and $inWorldSec -lt 45) {
-                        if ($inWorldSec -ge $nextMoveNudge) {
-                            Send-KeyTap 0x53 1500
-                            $nextMoveNudge = $inWorldSec + 15
+                        'prologue_legacy' {
+                            if ($inWorldSec -lt 45) {
+                                if ($inWorldSec -ge $nextMoveNudge) {
+                                    Send-KeyTap 0x53 1500
+                                    $nextMoveNudge = $inWorldSec + 15
+                                }
+                            } else {
+                                $cyc = $inWorldSec % 30
+                                if ($cyc -lt 20 -and -not $wDown) { Send-KeyDown 0x57; $wDown = $true }
+                                elseif ($cyc -ge 20 -and $wDown) { Send-KeyUp 0x57; $wDown = $false }
+                                if ($inWorldSec -ge $nextMoveNudge) {
+                                    Send-KeyTap 0x4C 180
+                                    $nextMoveNudge = $inWorldSec + 5
+                                }
+                            }
                         }
-                    } else {
-                        $cyc = $inWorldSec % 30
-                        if ($cyc -lt 20 -and -not $wDown) { Send-KeyDown 0x57; $wDown = $true }
-                        elseif ($cyc -ge 20 -and $wDown) { Send-KeyUp 0x57; $wDown = $false }
-                        if ($inWorldSec -ge $nextMoveNudge) {
-                            Send-KeyTap 0x4C 180
-                            $nextMoveNudge = $inWorldSec + 5
+                        'prologue' {
+                            if ($inWorldSec -lt 150) {
+                                if ($inWorldSec -ge $nextMoveNudge) {
+                                    Send-KeyTap 0x53 3000
+                                    $nextMoveNudge = $inWorldSec + 15
+                                }
+                            } else {
+                                $cyc = $inWorldSec % 30
+                                if ($cyc -lt 20 -and -not $wDown) { Send-KeyDown 0x57; $wDown = $true }
+                                elseif ($cyc -ge 20 -and $wDown) { Send-KeyUp 0x57; $wDown = $false }
+                                if ($inWorldSec -ge $nextMoveNudge) {
+                                    Send-KeyTap 0x4C 180
+                                    $nextMoveNudge = $inWorldSec + 5
+                                }
+                            }
+                        }
+                        default {
+                            $cyc = $inWorldSec % 30
+                            if ($cyc -lt 20 -and -not $wDown) { Send-KeyDown 0x57; $wDown = $true }
+                            elseif ($cyc -ge 20 -and $wDown) { Send-KeyUp 0x57; $wDown = $false }
+                            if ($inWorldSec -ge $nextMoveNudge) {
+                                Send-KeyTap 0x4C 180
+                                $nextMoveNudge = $inWorldSec + 5
+                            }
                         }
                     }
                 } else {
                     $nextFocusRetryUtc = $nowUtc.AddSeconds(2)
-                    if ($passIdx -eq 3) { Send-KeyUp 0x57; Send-KeyUp 0x10 }
+                    if ($sm.inputMode -eq 'city') { Send-KeyUp 0x57; Send-KeyUp 0x10 }
                     elseif ($wDown) { Send-KeyUp 0x57; $wDown = $false }
                 }
                 }
@@ -1740,7 +1831,7 @@ function Invoke-PassAttempt {
                 if (Test-Path -LiteralPath $passLogPath) {
                     $probeText = [IO.File]::ReadAllText($passLogPath)
                     if ($probeText.EndsWith("`n") -and [regex]::IsMatch($probeText, '(?m)readback #\d+:')) {
-                        $probeParity = Test-ConsoleParity $probeText
+                        $probeParity = Test-ConsoleParity $probeText -RtLow:($sm.rtMode -eq 'low')
                         if (-not $probeParity.held -and -not $AttemptResult.parityWarned) {
                             Write-Host ("  PARITY_WARN: console parity mismatch during {0}; continuing (report-only) [{1}]" -f $passName, (Format-ParityMismatch $probeParity)) -ForegroundColor Yellow
                             $AttemptResult.consoleValuesHeld = $false
@@ -1827,7 +1918,7 @@ function Invoke-PassAttempt {
         $finalPassParity = $null
         try {
             $pLogTxt = if (Test-Path -LiteralPath $passLogPath) { [IO.File]::ReadAllText($passLogPath) } else { '' }
-            $finalPassParity = Test-ConsoleParity $pLogTxt
+            $finalPassParity = Test-ConsoleParity $pLogTxt -RtLow:($sm.rtMode -eq 'low')
         } catch { $finalPassParity = $null }
         if ($finalPassParity) {
             $AttemptResult.logCutFindings = @($finalPassParity.findings | Where-Object { $_.kind -eq 'shortcut_or_override' })
@@ -2039,6 +2130,121 @@ function Hash-DirectoryTree([string]$dirPath) {
     return [ordered]@{ treeSha256 = $treeHash; fileCount = $files.Count; files = $entries }
 }
 
+function Get-RtLowIniMap {
+    # Lowest RT settings.ini values for the openworld-rtoff pass (upstream
+    # rt-low profile). Applied over the profile settings.ini only. Builds
+    # that take RT from environment variables are not lowered by this map;
+    # the pass result records rtEnvApplied=false so that stays visible.
+    return [ordered]@{
+        bvh_quality           = 'low'
+        rt_directional_shadows = 'low'
+        rt_local_shadows      = 'low'
+        rt_lod_light_shadows  = 'off'
+        rt_dynamic_shadows    = 'off'
+    }
+}
+
+function Get-PassSchedule {
+    # Single source of truth for both run protocols. Pure function of the
+    # kit root and the fairbench duration so the schedule harness can
+    # assert it without launching the game. Entry fields: index, name,
+    # dir, saveSource, durationSec (in-world), shotEverySec, measured
+    # (ranking), rtMode ('console' or 'low'), inputMode, timelineFile.
+    #
+    # Official dir for the openworld passes is the logical saves\openworld
+    # location. The caller replaces it at runtime with a freshly assembled
+    # union tree (see New-OpenworldUnionDir) because no merged snapshot is
+    # committed to the repo.
+    param(
+        [string]$Protocol = 'official',
+        [string]$KitRoot = '',
+        [int]$PassDurationSec = 90
+    )
+    $proto = $Protocol.ToLowerInvariant()
+    if ($proto -eq 'fairbench') {
+        $legacy = @(
+            @{ index = 0; name = 'pass0_prologue'; save = 'pass0_prologue'; inputMode = 'prologue_legacy' },
+            @{ index = 1; name = 'pass1_save1'; save = 'pass1_save1'; inputMode = 'cycle' },
+            @{ index = 2; name = 'pass2_save2'; save = 'pass2_save2'; inputMode = 'cycle' },
+            @{ index = 3; name = 'pass3_city'; save = 'pass3_city'; inputMode = 'city' }
+        )
+        return @($legacy | ForEach-Object {
+            $legacyDir = Join-Path $KitRoot "saves\$($_.save)"
+            [pscustomobject][ordered]@{
+                index        = [int]$_.index
+                name         = [string]$_.name
+                dir          = $legacyDir
+                saveSource   = $legacyDir
+                durationSec  = [int]$PassDurationSec
+                shotEverySec = 0
+                measured     = $true
+                rtMode       = 'console'
+                inputMode    = [string]$_.inputMode
+                timelineFile = "$($_.name)_spline.json"
+            }
+        })
+    }
+    if ($proto -ne 'official') { throw "Unknown protocol '$Protocol'. Valid values: official, fairbench." }
+    $prologueDir = Join-Path $KitRoot 'saves\pass0_prologue'
+    $openworldDir = Join-Path $KitRoot 'saves\openworld'
+    $openworldSource = 'runtime union of saves\pass1_save1 and saves\pass2_save2 (SARC0015 v49 from pass2)'
+    return @(
+        [pscustomobject][ordered]@{ index = 0; name = 'prologue-warm'; dir = $prologueDir; saveSource = $prologueDir; durationSec = 180; shotEverySec = 60; measured = $false; rtMode = 'console'; inputMode = 'prologue'; timelineFile = '' },
+        [pscustomobject][ordered]@{ index = 1; name = 'openworld-warm'; dir = $openworldDir; saveSource = $openworldSource; durationSec = 180; shotEverySec = 60; measured = $false; rtMode = 'console'; inputMode = 'openworld'; timelineFile = '' },
+        [pscustomobject][ordered]@{ index = 2; name = 'prologue'; dir = $prologueDir; saveSource = $prologueDir; durationSec = 300; shotEverySec = 10; measured = $true; rtMode = 'console'; inputMode = 'prologue'; timelineFile = '' },
+        [pscustomobject][ordered]@{ index = 3; name = 'openworld'; dir = $openworldDir; saveSource = $openworldSource; durationSec = 300; shotEverySec = 10; measured = $true; rtMode = 'console'; inputMode = 'openworld'; timelineFile = '' },
+        [pscustomobject][ordered]@{ index = 4; name = 'openworld-rtoff'; dir = $openworldDir; saveSource = $openworldSource; durationSec = 300; shotEverySec = 30; measured = $true; rtMode = 'low'; inputMode = 'openworld'; timelineFile = '' }
+    )
+}
+
+function New-OpenworldUnionDir([string]$KitRoot, [string]$DestDir) {
+    # Assembles the official openworld save at runtime from the committed
+    # snapshots: every file of pass1_save1, plus the SARC0015 entity tree
+    # from pass2_save2. The overlapping files (Player, settings profile,
+    # settings.xml) are byte-identical between the two sources, so the
+    # union is the 13-file tree. Every assembled file is hash-checked
+    # against its source before the caller may use the tree. Nothing is
+    # committed: DestDir lives in the run directory staging area.
+    $src1 = Join-Path $KitRoot 'saves\pass1_save1'
+    $src2 = Join-Path $KitRoot 'saves\pass2_save2'
+    $profileRel = '7952987A\saves\0009000000000001\00000000-0000-0000-0000-00007952987a'
+    foreach ($srcCheck in @($src1, $src2)) {
+        if (-not (Test-Path -LiteralPath (Join-Path $srcCheck '7952987A'))) { throw "Openworld union source missing: $srcCheck\7952987A" }
+    }
+    $sarc0015Src = @(Get-ChildItem -LiteralPath (Join-Path $src2 $profileRel) -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -like 'SARC0015~*' }) | Select-Object -First 1
+    if (-not $sarc0015Src) { throw "Openworld union: no SARC0015 entity directory found under pass2_save2 profile folder" }
+    if (Test-Path -LiteralPath $DestDir) {
+        Get-ChildItem -LiteralPath $DestDir -Recurse -File -ErrorAction SilentlyContinue | ForEach-Object { try { $_.IsReadOnly = $false } catch { } }
+        Remove-Item -LiteralPath $DestDir -Recurse -Force
+    }
+    $dest7952 = Join-Path $DestDir '7952987A'
+    New-Item -ItemType Directory -Force -Path $dest7952 | Out-Null
+    Copy-Item -Path "$src1\7952987A\*" -Destination $dest7952 -Recurse -Force
+    $sarc0015Dest = Join-Path (Join-Path $DestDir $profileRel) $sarc0015Src.Name
+    Copy-Item -LiteralPath $sarc0015Src.FullName -Destination $sarc0015Dest -Recurse -Force
+    $destFiles = @(Get-ChildItem -LiteralPath $DestDir -Recurse -File)
+    if ($destFiles.Count -ne 13) { throw "Assembled openworld save has $($destFiles.Count) files, expected 13 (pass1_save1 union pass2_save2 SARC0015)" }
+    foreach ($destFile in $destFiles) {
+        $rel = $destFile.FullName.Substring($DestDir.Length).TrimStart('\')
+        $sourceRoot = if ($rel -like "*\$($sarc0015Src.Name)\*") { $src2 } else { $src1 }
+        $sourceFile = Join-Path $sourceRoot $rel
+        if (-not (Test-Path -LiteralPath $sourceFile)) { throw "Assembled openworld file has no source counterpart: $rel" }
+        $destHash = (Get-FileHash -LiteralPath $destFile.FullName -Algorithm SHA256).Hash
+        $sourceHash = (Get-FileHash -LiteralPath $sourceFile -Algorithm SHA256).Hash
+        if ($destHash -ne $sourceHash) { throw "Assembled openworld file hash mismatch for $rel (dest $destHash, source $sourceHash)" }
+    }
+    $assembledTree = Hash-DirectoryTree $DestDir
+    return [pscustomobject][ordered]@{
+        destDir        = $DestDir
+        fileCount      = [int]$destFiles.Count
+        treeSha256     = $assembledTree.treeSha256
+        sourcePass1    = 'saves\pass1_save1'
+        sourcePass2    = 'saves\pass2_save2'
+        sarc0015Entity = $sarc0015Src.Name
+        note           = 'runtime union assembled per run; no merged snapshot is committed to the repo'
+    }
+}
+
 function Clear-ColdCaches([string]$exeStem, [string]$workCacheDir) {
     # Owner ruling 2026-12-19: clear ONLY the bench's own working cache directory
     # (cache\<build>_<profile> or -CacheDir). Never touch the system or vendor
@@ -2141,7 +2347,7 @@ function Format-ParityMismatch($parity) {
     return ($parts -join '; ')
 }
 
-function Test-ConsoleParity([string]$logText) {
+function Test-ConsoleParity([string]$logText, [switch]$RtLow) {
     $held = $true
     $findingsList = New-Object System.Collections.Generic.List[object]
     $wrong = New-Object System.Collections.Specialized.OrderedDictionary
@@ -2166,11 +2372,14 @@ function Test-ConsoleParity([string]$logText) {
                 if ($k) { $got[$k] = $v }
             }
             $missing = New-Object System.Collections.Specialized.OrderedDictionary
+            $rtLowExpectMap = if ($RtLow) { Get-RtLowIniMap } else { $null }
             foreach ($prop in $cfg.expect.PSObject.Properties) {
+                $expectedValue = [string]$prop.Value
+                if ($rtLowExpectMap -and $rtLowExpectMap.Contains($prop.Name)) { $expectedValue = [string]$rtLowExpectMap[$prop.Name] }
                 if (-not $got.ContainsKey($prop.Name)) {
-                    $missing[$prop.Name] = "expected $($prop.Value), missing from readback"
-                } elseif ($got[$prop.Name] -ne [string]$prop.Value) {
-                    $wrong[$prop.Name] = "want $($prop.Value), got $($got[$prop.Name])"
+                    $missing[$prop.Name] = "expected $expectedValue, missing from readback"
+                } elseif ($got[$prop.Name] -ne $expectedValue) {
+                    $wrong[$prop.Name] = "want $expectedValue, got $($got[$prop.Name])"
                 }
             }
             if ($wrong.Count -gt 0 -or $missing.Count -gt 0) {
@@ -2378,6 +2587,31 @@ $runStamp = (Get-Date).ToString('yyyyMMdd_HHmmss')
 $runId = "fairbench_${safeBuild}_${safeCommit}_${Profile}_$runStamp"
 $zipFileName = "fairbench_${safeBuild}_${safeCommit}_${Profile}.zip"
 
+# Protocol schedule (single source: Get-PassSchedule) and its guards. These
+# run before the run directory is created so a rejected invocation leaves
+# nothing behind. Official durations are fixed by the upstream schedule;
+# a silently shortened official run would produce non-comparable numbers,
+# so an explicit -PassDurationSec under official is an error, not a hint.
+$saveMap = @(Get-PassSchedule -Protocol $Protocol -KitRoot $KitRoot -PassDurationSec $PassDurationSec)
+if ($Protocol -eq 'official' -and $PSBoundParameters.ContainsKey('PassDurationSec')) {
+    throw "Official protocol durations are fixed by the upstream schedule (180 s warm-up, 300 s measured); -PassDurationSec cannot shorten an official run. Use -Protocol fairbench for custom durations."
+}
+$validPassIndices = @($saveMap | ForEach-Object { [int]$_.index })
+if (-not $PSBoundParameters.ContainsKey('Passes')) {
+    $Passes = @($validPassIndices)
+}
+foreach ($requestedIdx in @($Passes)) {
+    if ($requestedIdx -notin $validPassIndices) {
+        $scheduleText = (@($saveMap | ForEach-Object { "$($_.index)=$($_.name)" }) -join ', ')
+        throw "Pass index $requestedIdx is not in the $Protocol schedule. Valid indices: $($validPassIndices -join ', ') ($scheduleText)"
+    }
+}
+if (@($Passes).Count -lt $saveMap.Count) {
+    Write-Host "WARNING: -Passes subset ($($Passes -join ',')) of the $Protocol schedule:" -ForegroundColor Yellow
+    foreach ($sm in $saveMap) { Write-Host ("  {0} {1} {2}s measured={3} rtMode={4}" -f $sm.index, $sm.name, $sm.durationSec, $sm.measured, $sm.rtMode) }
+    Write-Host "A subset run ends CANCELLED INCOMPLETE and delivers no result ZIP." -ForegroundColor Yellow
+}
+
 $runDir = Join-Path $KitRoot "logs\$runId"
 $runLogsDir = Join-Path $runDir 'logs'
 $outDir = Join-Path $KitRoot 'out'
@@ -2408,12 +2642,19 @@ $gpuCim = Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | 
 $osCim = Get-CimInstance Win32_OperatingSystem -ErrorAction SilentlyContinue
 $nvHeapState = [FairBenchNvApi]::QueryPolicy($ExePath)
 
-$saveMap = @(
-    @{ index = 0; name = 'pass0_prologue'; dir = (Join-Path $KitRoot 'saves\pass0_prologue') },
-    @{ index = 1; name = 'pass1_save1';    dir = (Join-Path $KitRoot 'saves\pass1_save1') },
-    @{ index = 2; name = 'pass2_save2';    dir = (Join-Path $KitRoot 'saves\pass2_save2') },
-    @{ index = 3; name = 'pass3_city';     dir = (Join-Path $KitRoot 'saves\pass3_city') }
-)
+# Official openworld passes load the runtime-assembled union tree (pass1
+# save plus the pass2 SARC0015 entity). The layout is the title-id tree the
+# staging copy below expects, and every source snapshot stays untouched
+# here because fairbench mode still runs from them directly.
+$openworldAssembly = $null
+if ($Protocol -eq 'official') {
+    $assembledOpenworldDir = Join-Path $runDir 'assembled_openworld'
+    $openworldAssembly = New-OpenworldUnionDir $KitRoot $assembledOpenworldDir
+    foreach ($sm in $saveMap) {
+        if ($sm.name -like 'openworld*') { $sm.dir = $assembledOpenworldDir }
+    }
+    Write-Host "Official openworld save assembled at runtime from saves\pass1_save1 plus pass2_save2 $($openworldAssembly.sarc0015Entity): 13 files, tree $($openworldAssembly.treeSha256)"
+}
 
 $saveHashes = [ordered]@{}
 foreach ($sm in $saveMap) {
@@ -2424,6 +2665,9 @@ foreach ($sm in $saveMap) {
 $manifest = [ordered]@{
     runId           = $runId
     startedUtc      = ([DateTime]::UtcNow.ToString('o'))
+    protocol        = $Protocol
+    passSchedule    = @($saveMap | ForEach-Object { [ordered]@{ index = [int]$_.index; name = $_.name; durationSec = [int]$_.durationSec; shotEverySec = [int]$_.shotEverySec; measured = [bool]$_.measured; rtMode = $_.rtMode; inputMode = $_.inputMode; timelineFile = $_.timelineFile; saveDir = [string]$_.dir; saveSource = [string]$_.saveSource } })
+    openworldAssembly = $openworldAssembly
     profile         = $Profile
     buildName       = $BuildName
     commitId        = $CommitId
@@ -2468,6 +2712,19 @@ foreach ($sm in $saveMap) {
     $passResults[$sm.name] = [ordered]@{
         pass          = $sm.index
         name          = $sm.name
+        protocol      = $Protocol
+        measured      = [bool]$sm.measured
+        warmup        = (-not [bool]$sm.measured)
+        durationSec   = [int]$sm.durationSec
+        shotEverySec  = [int]$sm.shotEverySec
+        rtMode        = [string]$sm.rtMode
+        inputMode     = [string]$sm.inputMode
+        timelineFile  = [string]$sm.timelineFile
+        saveDir       = [string]$sm.dir
+        saveSource    = [string]$sm.saveSource
+        rtLowIniApplied = $false
+        rtEnvApplied  = $false
+        rtApplyMode   = 'settings.ini only'
         status        = if ($sm.index -in $Passes) { 'PENDING' } else { 'SKIPPED' }
         exitCode      = $null
         exitCodeHex   = $null
@@ -2490,6 +2747,8 @@ $stoppedAtPass = $null
 $stopReason = ''
 $inputFinalReleaseReport = @()
 $cacheCleanReport = $null
+$script:CacheCleanReport = $null
+$script:CacheWipePending = $true
 $wipedEnvVars = New-Object System.Collections.Generic.List[string]
 $appliedEnvVars = [ordered]@{}
 
@@ -2530,7 +2789,7 @@ foreach ($stoppedSession in @(Clear-OrphanEtw)) { $script:StaleEtwStopped.Add($s
 
 Write-Host "=== FairBench-Kit Run: $runId ===" -ForegroundColor Cyan
 Write-Host "Exe: $ExePath ($exeSha)"
-Write-Host "Profile: $Profile ($($cfg.resolution)) | Prefix: $detectedPrefix | Prefixes: $($detectedPrefixes -join ',') | Passes: $($Passes -join ',')"
+Write-Host "Profile: $Profile ($($cfg.resolution)) | Protocol: $Protocol | Prefix: $detectedPrefix | Prefixes: $($detectedPrefixes -join ',') | Passes: $($Passes -join ',')"
 
 # ==============================================================================
 # Execution Loop inside try / catch / finally (Fail-Fast + Guaranteed Packaging)
@@ -2562,6 +2821,12 @@ try {
 
         $passStartUtc = [DateTime]::UtcNow
         Write-Host "`n--- Starting Pass $passIdx ($passName) ---" -ForegroundColor Yellow
+        if ([int]$sm.shotEverySec -gt 0) {
+            Write-Host "  Shots every $($sm.shotEverySec)s in world (capture: Gap 3)"
+        }
+        if (-not [bool]$sm.measured) {
+            Write-Host "  Warm-up pass: recorded, not ranked"
+        }
 
         # Attempt/decision loop for this pass. Invoke-PassAttempt runs one
         # attempt through the shared launch path; this loop then decides in
@@ -2581,7 +2846,7 @@ try {
         $script:ProbeSeqForPass = 0
         while ($true) {
             $passAttempt++
-            $attemptOutcome = Invoke-PassAttempt -AttemptResult $passResults[$passName] -passIdx $passIdx -passName $passName -sm $sm -DurationSec $PassDurationSec -RestoreSwitches @($script:RestoredSwitches.ToArray()) -UseSettingsIni ([bool]$script:UseSettingsIniNow) -IsProbe $false -ColdWipeEligible ([bool]($passIdx -eq 0 -and $passAttempt -eq 1)) -AttemptNumber $passAttempt -CompileRetryCount $passCompileRetryCount -CompileRetryReason $passCompileRetryReason -StageDataDir (Join-Path $runDir "data_pass${passIdx}") -passStatusPath $passStatusPath -passLogPath $passLogPath -pmCsvPath $pmCsvPath -pmErrPath $pmErrPath -hwCsvPath $hwCsvPath -metricsPath $metricsPath -activeStopFile $activeStopFile -AppliedEnvVarsTarget $appliedEnvVars
+            $attemptOutcome = Invoke-PassAttempt -AttemptResult $passResults[$passName] -passIdx $passIdx -passName $passName -sm $sm -DurationSec ([int]$sm.durationSec) -RestoreSwitches @($script:RestoredSwitches.ToArray()) -UseSettingsIni ([bool]$script:UseSettingsIniNow) -IsProbe $false -ColdWipeEligible ([bool]($script:CacheWipePending -and $passAttempt -eq 1)) -AttemptNumber $passAttempt -CompileRetryCount $passCompileRetryCount -CompileRetryReason $passCompileRetryReason -StageDataDir (Join-Path $runDir "data_pass${passIdx}") -passStatusPath $passStatusPath -passLogPath $passLogPath -pmCsvPath $pmCsvPath -pmErrPath $pmErrPath -hwCsvPath $hwCsvPath -metricsPath $metricsPath -activeStopFile $activeStopFile -AppliedEnvVarsTarget $appliedEnvVars
             $passResults[$passName].compileRetries = $passCompileRetryCount
             $passResults[$passName].compileRetryReason = $passCompileRetryReason
             $passResults[$passName].attempts = $passAttempt
@@ -2854,7 +3119,22 @@ finally {
     }
 
     # 1b. Final console parity (consoleValuesHeld) + fair.json + final run status gate
-    $allLogText = if (Test-Path -LiteralPath $fullLogPath) { [IO.File]::ReadAllText($fullLogPath) } else { '' }
+    if ($Protocol -eq 'official') {
+        # The global console parity verdict comes from the per-pass logs of
+        # the non-rtoff passes only. The last readback in the full log would
+        # be the RT-lowest one and would fail the console expectation it is
+        # not measured against. The rtoff pass still gets its own per-pass
+        # parity verdict under the low expectation inside Invoke-PassAttempt.
+        $officialParityText = New-Object System.Text.StringBuilder
+        foreach ($sm in $saveMap) {
+            if ($sm.rtMode -eq 'low') { continue }
+            $perPassLogPath = Join-Path $runLogsDir "runtime_pass$($sm.index).log"
+            if (Test-Path -LiteralPath $perPassLogPath) { [void]$officialParityText.AppendLine([IO.File]::ReadAllText($perPassLogPath)) }
+        }
+        $allLogText = $officialParityText.ToString()
+    } else {
+        $allLogText = if (Test-Path -LiteralPath $fullLogPath) { [IO.File]::ReadAllText($fullLogPath) } else { '' }
+    }
     $parityFinal = Test-ConsoleParity $allLogText
     $held = [bool]$parityFinal.held
     $parityUnverifiedOnly = [bool]$parityFinal.noReadback
@@ -2865,6 +3145,7 @@ finally {
     foreach ($f in @($parityFinal.findings)) { $findingsList.Add($f) }
 
     $fairObj = New-Object System.Collections.Specialized.OrderedDictionary
+    $fairObj['protocol'] = $Protocol
     $fairObj['standard'] = [string]$cfg.standard
     $fairObj['profile'] = [string]$Profile
     $fairObj['resolution'] = [string]$cfg.resolution
@@ -2878,7 +3159,14 @@ finally {
     $fairObj['shaderReplacementDetected'] = [bool]$shaderReplacementDetected
     $fairObj['wipedEnvVars'] = @($wipedEnvVars.ToArray())
     $fairObj['playScriptAllowlist'] = @($playAllowlist)
-    $fairObj['cacheClean'] = $cacheCleanReport
+    $fairObj['cacheClean'] = if ($null -ne $script:CacheCleanReport) { $script:CacheCleanReport } else { $cacheCleanReport }
+    $fairObj['measuredPasses'] = @($saveMap | Where-Object { $_.measured } | ForEach-Object { $_.name })
+    $fairObj['warmupPasses'] = @($saveMap | Where-Object { -not $_.measured } | ForEach-Object { $_.name })
+    $fairObj['inputModes'] = [ordered]@{}
+    foreach ($sm in $saveMap) { $fairObj['inputModes'][$sm.name] = [string]$sm.inputMode }
+    $fairObj['rtEnvApplied'] = $false
+    $fairObj['rtApplyMode'] = 'settings.ini only'
+    $fairObj['openworldAssembly'] = $openworldAssembly
     $fairObj['findings'] = @($findingsList.ToArray())
     $fairObj['appliedEnvVars'] = $appliedEnvVars
     $fairObj['memoryWatchdog'] = [ordered]@{
@@ -2910,6 +3198,7 @@ finally {
         activeTimelineSha256 = $script:DirectorTimelineSha
         fallback = ($script:DirectorMode -eq 'input_fallback')
     }
+    if ($Protocol -ne 'official') {
     $fairObj['cityTraversal'] = [pscustomobject]@{
         pass = 'pass3_city'
         mode = $CityTraversal
@@ -2922,6 +3211,7 @@ finally {
         panReturnAtSec = 5
         panDxCounts = 180
         cleanupInFinally = $true
+    }
     }
     Write-AtomicJson $fairObj (Join-Path $runDir 'fair.json') 6
 
@@ -2941,6 +3231,20 @@ finally {
         Write-AtomicJson $oomObj (Join-Path $runDir 'OUT-OF-MEMORY.json') 5
     }
 
+    if ($Protocol -eq 'official') {
+        $officialPassModes = [ordered]@{}
+        foreach ($sm in $saveMap) { $officialPassModes[$sm.name] = [string]$sm.inputMode }
+        $inputInjectorObj = [ordered]@{
+            protocol = $Protocol
+            passes = $officialPassModes
+            deterministic = $true
+            enabled = [bool](-not $NoInput)
+            cleanupInFinally = $true
+            finalReleaseUtc = $inputReleaseUtc
+            keysStillHeldAtFinally = @($inputFinalReleaseReport)
+            heldKeysAfterCleanup = @($script:HeldVks | ForEach-Object { ('0x{0:X2}' -f [int]$_) })
+        }
+    } else {
     $inputInjectorObj = [ordered]@{
         pass = 'pass3_city'
         mode = $CityTraversal
@@ -2959,13 +3263,15 @@ finally {
         keysStillHeldAtFinally = @($inputFinalReleaseReport)
         heldKeysAfterCleanup = @($script:HeldVks | ForEach-Object { ('0x{0:X2}' -f [int]$_) })
     }
+    }
     Write-AtomicJson $inputInjectorObj (Join-Path $runDir 'input_injector.json') 5
 
-    $requiredPasses = @('pass0_prologue', 'pass1_save1', 'pass2_save2', 'pass3_city')
-    $allFourCompleted = $true
+    $requiredPasses = @($saveMap | ForEach-Object { $_.name })
+    $allScheduledCompleted = $true
     foreach ($rn in $requiredPasses) {
-        if (-not $passResults.Contains($rn) -or $passResults[$rn].status -ne 'COMPLETED') { $allFourCompleted = $false }
+        if (-not $passResults.Contains($rn) -or $passResults[$rn].status -ne 'COMPLETED') { $allScheduledCompleted = $false }
     }
+    $measuredCompletedList = @($saveMap | Where-Object { $_.measured } | ForEach-Object { $_.name } | Where-Object { $passResults[$_].status -eq 'COMPLETED' })
     if (-not $held -and $overallStatus -eq 'COMPLETED') {
         if ($parityUnverifiedOnly) {
             Write-Host "  PARITY_UNVERIFIED: no_readback; continuing pass" -ForegroundColor Yellow
@@ -2973,15 +3279,15 @@ finally {
             Write-Host ("  PARITY_WARN: final console parity mismatch; continuing (report-only) [{0}]" -f (Format-ParityMismatch $parityFinal)) -ForegroundColor Yellow
         }
     }
-    if (-not $allFourCompleted -and $overallStatus -eq 'COMPLETED') {
+    if (-not $allScheduledCompleted -and $overallStatus -eq 'COMPLETED') {
         $overallStatus = 'CANCELLED'
         if (-not $failureKind) { $failureKind = 'INCOMPLETE' }
         $firstNotDone = $requiredPasses | Where-Object { $passResults[$_].status -ne 'COMPLETED' } | Select-Object -First 1
         if ($firstNotDone) { $stoppedAtPass = $firstNotDone }
-        if (-not $stopReason) { $stopReason = "Run cancelled: not all 4 passes completed cleanly (pass set: $($Passes -join ','))" }
+        if (-not $stopReason) { $stopReason = "Run cancelled: not all scheduled passes completed cleanly (protocol $Protocol, pass set: $($Passes -join ','))" }
     }
     if ($overallStatus -ne 'COMPLETED' -and -not $failureKind) { $failureKind = 'CANCELLED' }
-    $isPublishable = ($overallStatus -eq 'COMPLETED' -and $allFourCompleted)
+    $isPublishable = ($overallStatus -eq 'COMPLETED' -and $allScheduledCompleted)
     # Owner ruling 2026-12-19: a crash is a result. A CRASHED run (one of the
     # reasons a pass aborts) still becomes a normal result ZIP through the same
     # atomic delivery path (out, zips, temp latest, optional StudioZipDir, .ready).
@@ -3012,6 +3318,7 @@ finally {
 
     $crashReport = [ordered]@{
         generatedUtc       = ([DateTime]::UtcNow.ToString('o'))
+        protocol           = $Protocol
         overallStatus      = $overallStatus
         failureKind        = $failureKind
         outOfMemory        = [bool]$isOomResult
@@ -3033,13 +3340,18 @@ finally {
     }
     Write-AtomicJson $crashReport (Join-Path $runDir 'crash_report.json') 6
 
-    # 3. Write run_summary.json (final status is COMPLETED only when all 4 passes + parity are clean)
+    # 3. Write run_summary.json (final status is COMPLETED only when all scheduled passes + parity are clean)
     $completedList = @($passResults.Values | Where-Object { $_.status -eq 'COMPLETED' } | ForEach-Object { $_.name })
     $skippedList   = @($passResults.Values | Where-Object { $_.status -eq 'SKIPPED' } | ForEach-Object { $_.name })
     $runSummary = [ordered]@{
         runId          = $runId
         startedUtc     = $runStartedUtc.ToString('o')
         finishedUtc    = ([DateTime]::UtcNow.ToString('o'))
+        protocol       = $Protocol
+        scheduledPasses = @($saveMap | ForEach-Object { $_.name })
+        measuredPasses = @($saveMap | Where-Object { $_.measured } | ForEach-Object { $_.name })
+        warmupPasses   = @($saveMap | Where-Object { -not $_.measured } | ForEach-Object { $_.name })
+        measuredCompletedPasses = @($measuredCompletedList)
         overallStatus  = $overallStatus
         failureKind    = $failureKind
         outOfMemory    = [bool]$isOomResult
@@ -3061,7 +3373,7 @@ finally {
     # 5. Run automated 4-Gate + Item 5 parser -> gate_receipt.json
     $auditScript = Join-Path $KitRoot 'audit_gates.ps1'
     try {
-        & $auditScript -RunDir $runDir -OutPath (Join-Path $runDir 'gate_receipt.json')
+        & $auditScript -RunDir $runDir -OutPath (Join-Path $runDir 'gate_receipt.json') -Protocol $Protocol
     } catch {
         Write-Host "WARNING: audit_gates.ps1 failed: $($_.Exception.Message)" -ForegroundColor Yellow
     }
@@ -3077,6 +3389,7 @@ finally {
             $parityDetail = if ($held) { 'console values held' } elseif ($parityUnverifiedOnly) { 'no_readback; console parity unverified from runtime' } else { "console parity mismatch; $(Format-ParityMismatch $parityFinal)" }
             $gr | Add-Member -NotePropertyName schema -NotePropertyValue 'activity/gate-receipt' -Force
             $gr | Add-Member -NotePropertyName schemaVersion -NotePropertyValue 1 -Force
+            $gr | Add-Member -NotePropertyName protocol -NotePropertyValue $Protocol -Force
             $gr | Add-Member -NotePropertyName parity -NotePropertyValue ([ordered]@{ status = $parityStatus; detail = $parityDetail }) -Force
             if (-not $held -and $gr.overall -eq 'PASS') { $gr.overall = 'HOLD' }
             $gr | ConvertTo-Json -Depth 7 | Set-Content -LiteralPath $gateReceiptPath -Encoding utf8
@@ -3143,6 +3456,29 @@ finally {
             Write-AtomicJson $compat (Join-Path $runDir $outJsonName) 4
         } catch { }
     }
+    if ($Protocol -eq 'official') {
+        # Official mapping by pass name. No compat summary is ever sourced
+        # from a warm-up pass, so run.json falls back from openworld to the
+        # measured prologue only.
+        $officialByName = @{}
+        foreach ($sm in $saveMap) { $officialByName[[string]$sm.name] = $sm }
+        if ($officialByName.ContainsKey('prologue')) {
+            $smPro = $officialByName['prologue']
+            Write-StudioCompatSummary ([int]$smPro.index) 'prologue' 'prologue.json'
+        }
+        if ($officialByName.ContainsKey('openworld')) {
+            $smOw = $officialByName['openworld']
+            Write-StudioCompatSummary ([int]$smOw.index) 'openworld' 'openworld.json'
+            Write-StudioCompatSummary ([int]$smOw.index) 'openworld' 'run.json'
+        } elseif ($officialByName.ContainsKey('prologue')) {
+            $smPro = $officialByName['prologue']
+            Write-StudioCompatSummary ([int]$smPro.index) 'prologue' 'run.json'
+        }
+        if ($officialByName.ContainsKey('openworld-rtoff')) {
+            $smRt = $officialByName['openworld-rtoff']
+            Write-StudioCompatSummary ([int]$smRt.index) 'openworld-rtoff' 'openworld-rtoff.json'
+        }
+    } else {
     Write-StudioCompatSummary 0 'pass0_prologue' 'prologue.json'
     if (Test-Path -LiteralPath (Join-Path $runDir 'metrics_pass3.json')) {
         Write-StudioCompatSummary 3 'pass3_city' 'openworld.json'
@@ -3152,6 +3488,7 @@ finally {
         Write-StudioCompatSummary 1 'pass1_save1' 'run.json'
     } else {
         Write-StudioCompatSummary 0 'pass0_prologue' 'run.json'
+    }
     }
 
     # 5c. Write Cyberpunk-style results screen JSON + PNG snapshot (inside zip when publishable)
@@ -3176,7 +3513,7 @@ finally {
     try { Write-ResultsScreenArtifacts } catch { Write-Host "WARNING: results_screen generation failed: $($_.Exception.Message)" -ForegroundColor Yellow }
 
     # 6. Delivery decision:
-    #    COMPLETED (all 4 passes clean + consoleValuesHeld=true) -> atomic zip.tmp -> zip in out/ + mirrors + .ready.
+    #    COMPLETED (all scheduled passes clean + consoleValuesHeld=true) -> atomic zip.tmp -> zip in out/ + mirrors + .ready.
     #    CRASHED run (owner ruling 2026-12-19: a crash is a result) -> the same normal result ZIP delivery.
     #    OUT_OF_MEMORY run (watchdog stopped the build) -> the same normal result ZIP delivery.
     #    Other CANCELLED / broken runs -> archive logs & forensics to failed_runs\<run_id>\, NO zip/.ready in Luna watch dirs.
@@ -3228,6 +3565,8 @@ finally {
             $zipLen = (Get-Item -LiteralPath $finalOutZip).Length
             $readyObj = [ordered]@{
                 runId         = $runId
+                protocol      = $Protocol
+                measuredPasses = @($saveMap | Where-Object { $_.measured } | ForEach-Object { $_.name })
                 zipPath       = $finalOutZip
                 studioZipPath = $finalStudioZip
                 tempZipPath   = $finalTempZip
