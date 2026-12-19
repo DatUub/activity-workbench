@@ -375,7 +375,7 @@ try {
     # ---- Runner integration is additive-only (static, no game launch) -------------------
     Write-Host "`n[runner static integration]"
     $runnerText = Get-Content -LiteralPath $RunnerPath -Raw
-    Assert-True ($runnerText -match '\[void\]\(Copy-BuildInfoToStage \$stageZipDir \$buildInfoPath \$buildInfoHint\)') 'FairBench zip still stages build-info.json unconditionally (Lane K manifest-first counts it)'
+    Assert-True (($runnerText -match '\[void\]\(Copy-BuildInfoToStage \$stageRoot \$BuildInfoPath \$BuildInfoHint\)') -and ($runnerText -match 'Build-FairBenchResultZip -RunDir \$runDir -StageDir \$stageZipDir -ZipPath \$tmpZip -LimitMB 20 -BuildInfoPath \$buildInfoPath -BuildInfoHint \$buildInfoHint')) 'FairBench zip still stages build-info.json unconditionally (helper-based staging, Lane K manifest-first counts it)'
     Assert-True ($runnerText -match 'if \(\$RunCode\) \{\s*\r?\n\s*try \{\s*\r?\n\s*\$packScript') 'official leg guarded by -RunCode'
     Assert-True ($runnerText -match 'officialError.*no_run_code') 'no-code .ready officialError=no_run_code'
     Assert-True ($runnerText -match "Write-Output `"FAIRBENCH_OFFICIAL_ZIP=") 'FAIRBENCH_OFFICIAL_ZIP emitted on success path'

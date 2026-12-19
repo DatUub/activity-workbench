@@ -75,10 +75,11 @@ if ($RunCode) {
 $ErrorActionPreference = 'Continue'
 $KitRoot = $PSScriptRoot
 # Gap 3 screenshot state. EffectiveRunCode mirrors the resolved $RunCode
-# (parameter, else BENCH_RUN_CODE fallback, resolved and validated above) so
-# delivery zip only when this run both captured them and opted in with
-# -IncludeScreenshotsInZip. The scrub default stays off, so delivered zips strip
-# image entries unless the operator asked for pixels to be kept.
+# (parameter, else BENCH_RUN_CODE fallback, resolved and validated above).
+# Screenshots enter the scrubbed delivery zip only when this run both
+# captured them and opted in with -IncludeScreenshotsInZip. The scrub
+# default stays off, so delivered zips strip image entries unless the
+# operator asked for pixels to be kept.
 $script:EffectiveRunCode = [string]$RunCode
 $script:IncludeScreenshotsEffective = [bool]($IncludeScreenshotsInZip -and -not $NoScreenshots)
 $script:ActiveOverlayProc = $null
@@ -2083,16 +2084,16 @@ function Invoke-PassAttempt {
                                 if ($inWorldSec -ge $nextMoveNudge) {
                                     Send-KeyTap 0x53 1500
                                     $nextMoveNudge = $inWorldSec + 15
-                                # Gap 3 turn shot after the camera-swing tap (legacy twin of the
-                                # official 'prologue' branch below). Keyed by inputMode, not passIdx.
-                                if ($captureShots) {
-                                    $turnN++
-                                    $turnShotName = ('turn{0:D2}' -f $turnN)
-                                    if (-not (Take-FairBenchShot $winProc $shotsDir $turnShotName)) {
-                                        $shotSkips++
-                                        if (-not $shotSkipLogged) { $shotSkipLogged = $true; Write-Host "  screenshot skipped: window not foreground" }
+                                    # Gap 3 turn shot after the camera-swing tap (legacy twin of the
+                                    # official 'prologue' branch below). Keyed by inputMode, not passIdx.
+                                    if ($captureShots) {
+                                        $turnN++
+                                        $turnShotName = ('turn{0:D2}' -f $turnN)
+                                        if (-not (Take-FairBenchShot $winProc $shotsDir $turnShotName)) {
+                                            $shotSkips++
+                                            if (-not $shotSkipLogged) { $shotSkipLogged = $true; Write-Host "  screenshot skipped: window not foreground" }
+                                        }
                                     }
-                                }
                                 }
                             } else {
                                 $cyc = $inWorldSec % 30
@@ -2109,17 +2110,17 @@ function Invoke-PassAttempt {
                                 if ($inWorldSec -ge $nextMoveNudge) {
                                     Send-KeyTap 0x53 3000
                                     $nextMoveNudge = $inWorldSec + 15
-                                # Gap 3 turn shot after the camera-swing tap. Official prologue
-                                # passes (warm-up and measured) carry inputMode 'prologue', so
-                                # this replaces the old passIdx==0 gate. Focus-gated capture.
-                                if ($captureShots) {
-                                    $turnN++
-                                    $turnShotName = ('turn{0:D2}' -f $turnN)
-                                    if (-not (Take-FairBenchShot $winProc $shotsDir $turnShotName)) {
-                                        $shotSkips++
-                                        if (-not $shotSkipLogged) { $shotSkipLogged = $true; Write-Host "  screenshot skipped: window not foreground" }
+                                    # Gap 3 turn shot after the camera-swing tap. Official prologue
+                                    # passes (warm-up and measured) carry inputMode 'prologue', so
+                                    # this replaces the old passIdx==0 gate. Focus-gated capture.
+                                    if ($captureShots) {
+                                        $turnN++
+                                        $turnShotName = ('turn{0:D2}' -f $turnN)
+                                        if (-not (Take-FairBenchShot $winProc $shotsDir $turnShotName)) {
+                                            $shotSkips++
+                                            if (-not $shotSkipLogged) { $shotSkipLogged = $true; Write-Host "  screenshot skipped: window not foreground" }
+                                        }
                                     }
-                                }
                                 }
                             } else {
                                 $cyc = $inWorldSec % 30
@@ -3647,11 +3648,13 @@ finally {
         try {
             $sheetScript = Join-Path $KitRoot 'scripts\sheet.ps1'
             if (Test-Path -LiteralPath $sheetScript) {
+                $measuredPassNames = @($saveMap | Where-Object { $_.measured } | ForEach-Object { $_.name })
                 foreach ($shotDirEntry in @(Get-ChildItem -LiteralPath $runDir -Directory -Filter 'shots_*' -ErrorAction SilentlyContinue | Sort-Object Name)) {
                     $sheetTag = $shotDirEntry.Name.Substring(6)
-                    # Measured-pass fallback until Gap 2 descriptors carry isMeasured:
-                    # sheet everything except warm-up, ray-tracing-off and probe tags.
-                    if ($sheetTag -match '-warm$' -or $sheetTag -match '-rtoff$' -or $sheetTag -match '-probe\d*$') { continue }
+                    # Measured passes only (descriptor measured flag): warm-up
+                    # passes and probe attempts sheet nothing; the rtoff pass is
+                    # measured, so it sheets too.
+                    if ($sheetTag -notin $measuredPassNames) { continue }
                     $sheetPngs = @(Get-ChildItem -LiteralPath $shotDirEntry.FullName -Filter *.png -ErrorAction SilentlyContinue)
                     if ($sheetPngs.Count -ge 1) {
                         try { & $sheetScript -Dir $shotDirEntry.FullName -Out (Join-Path $runDir "sheet_$sheetTag.png") } catch { Write-Host "WARNING: contact sheet for $sheetTag failed: $($_.Exception.Message)" -ForegroundColor Yellow }
@@ -3788,12 +3791,14 @@ finally {
     }
     # Gap 4 tolerant imageDetail reader: Gap 3 owns *.shots.json production;
     # when one exists by fair-write time, mirror its median_detail here.
+    # Gap 3 stats (imageDetailMap above) win: this reader only fills
+    # imageDetail when that map came up empty.
     # Sits outside the fairbench-only cityTraversal block above so the
     # official protocol reads imageDetail too.
     foreach ($shotsFile in @(Get-ChildItem -LiteralPath $runDir -Filter '*.shots.json' -File -ErrorAction SilentlyContinue)) {
         try {
             $shotsObj = Get-Content -LiteralPath $shotsFile.FullName -Raw | ConvertFrom-Json
-            if ($shotsObj -and $null -ne $shotsObj.median_detail) {
+            if ($shotsObj -and $null -ne $shotsObj.median_detail -and (-not $fairObj.ContainsKey('imageDetail') -or $fairObj['imageDetail'].Count -eq 0)) {
                 $fairObj['imageDetail'] = [ordered]@{ tag = $shotsObj.median_detail }
                 break
             }
