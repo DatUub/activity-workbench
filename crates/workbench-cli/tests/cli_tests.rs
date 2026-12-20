@@ -214,6 +214,224 @@ fn cli_run_dry_run_prints_plan_and_launches_nothing() {
         .collect();
     assert!(cmd.iter().any(|c| c.contains("run_fairbench.ps1")), "command={cmd:?}");
     assert!(cmd.iter().any(|c| c.contains("game.exe")), "command={cmd:?}");
+    // No pin/manifest inputs: additive verdict fields stay absent.
+    assert!(v.get("build_pin").is_none(), "default plan must not grow build_pin: {v}");
+    assert!(v.get("mod_manifests").is_none(), "default plan must not grow mod_manifests: {v}");
+}
+
+fn write_mod_json(dir: &Path, id: &str, entry: &str, sha256: &str) {
+    let json = format!(
+        "{{\"id\":\"{id}\",\"version\":\"1.0.0\",\"framework\":\"TestFramework\",\
+         \"entry\":\"{entry}\",\"sha256\":\"{sha256}\"}}"
+    );
+    std::fs::write(dir.join("mod.json"), json).unwrap();
+}
+
+fn dummy_kit(tmp: &Path) {
+    let kit = tmp.join("kit");
+    std::fs::create_dir_all(&kit).unwrap();
+    std::fs::write(kit.join("run_fairbench.ps1"), "# dummy kit script (must not run in dry-run)\n").unwrap();
+}
+
+#[test]
+fn cli_run_dry_run_expect_exe_sha256_verified() {
+    let tmp = tempfile::tempdir().unwrap();
+    dummy_kit(tmp.path());
+    let exe = tmp.path().join("game.exe");
+    std::fs::write(&exe, b"dummy exe bytes").unwrap();
+    let sha = workbench_core::claims::sha256_file(&exe).unwrap();
+    let stdout = run_ok(
+        cli()
+            .arg("run")
+            .arg("--exe")
+            .arg(&exe)
+            .arg("--kit")
+            .arg(tmp.path().join("kit"))
+            .arg("--expect-exe-sha256")
+            .arg(&sha)
+            .arg("--dry-run"),
+    );
+    let v: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(v["build_pin"]["status"], "verified", "plan={v}");
+    assert_eq!(v["build_pin"]["actual_sha256"], sha);
+    assert_eq!(v["build_pin"]["expected_sha256"], sha);
+    assert_eq!(v["build_pin"]["source"], "expect-exe-sha256");
+    assert!(v.get("mod_manifests").is_none(), "no manifest inputs: {v}");
+}
+
+#[test]
+fn cli_run_dry_run_build_pin_file_match_and_mismatch() {
+    let tmp = tempfile::tempdir().unwrap();
+    dummy_kit(tmp.path());
+    let exe = tmp.path().join("game.exe");
+    std::fs::write(&exe, b"pinned exe bytes").unwrap();
+    let sha = workbench_core::claims::sha256_file(&exe).unwrap();
+    let pin_path = tmp.path().join("pin.json");
+    let write_pin = |expected: &str| {
+        std::fs::write(
+            &pin_path,
+            format!(
+                "{{\"runtime\":\"test-runtime\",\"download_url\":\"https://example.invalid/r.zip\",\
+                 \"expected_sha256\":\"{expected}\"}}"
+            ),
+        )
+        .unwrap();
+    };
+
+    write_pin(&sha);
+    let stdout = run_ok(
+        cli()
+            .arg("run")
+            .arg("--exe")
+            .arg(&exe)
+            .arg("--kit")
+            .arg(tmp.path().join("kit"))
+            .arg("--build-pin")
+            .arg(&pin_path)
+            .arg("--dry-run"),
+    );
+    let v: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(v["build_pin"]["status"], "verified", "plan={v}");
+    assert_eq!(v["build_pin"]["runtime"], "test-runtime");
+    assert_eq!(v["build_pin"]["source"], "build-pin-file");
+    assert!(
+        v["build_pin"]["path"].as_str().unwrap_or("").ends_with("pin.json"),
+        "plan={v}"
+    );
+
+    // Mismatch stays a dry-run success: the verdict rides in the plan.
+    write_pin(&"00".repeat(32));
+    let stdout = run_ok(
+        cli()
+            .arg("run")
+            .arg("--exe")
+            .arg(&exe)
+            .arg("--kit")
+            .arg(tmp.path().join("kit"))
+            .arg("--build-pin")
+            .arg(&pin_path)
+            .arg("--dry-run"),
+    );
+    let v: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(v["build_pin"]["status"], "mismatch", "plan={v}");
+    assert_eq!(v["build_pin"]["expected_sha256"], "00".repeat(32));
+    assert_eq!(v["build_pin"]["actual_sha256"], sha);
+}
+
+#[test]
+fn cli_run_dry_run_mods_dir_manifest_status() {
+    let tmp = tempfile::tempdir().unwrap();
+    dummy_kit(tmp.path());
+    let exe = tmp.path().join("game.exe");
+    std::fs::write(&exe, b"dummy exe bytes").unwrap();
+    let mods = tmp.path().join("mods");
+    std::fs::create_dir_all(&mods).unwrap();
+    std::fs::write(mods.join("declared.dll"), b"declared bytes").unwrap();
+    std::fs::write(mods.join("mystery.dll"), b"mystery bytes").unwrap();
+    let sha = workbench_core::claims::sha256_file(&mods.join("declared.dll")).unwrap();
+    write_mod_json(&mods, "declared-mod", "declared.dll", &sha);
+
+    let stdout = run_ok(
+        cli()
+            .arg("run")
+            .arg("--exe")
+            .arg(&exe)
+            .arg("--kit")
+            .arg(tmp.path().join("kit"))
+            .arg("--mods-dir")
+            .arg(&mods)
+            .arg("--dry-run"),
+    );
+    let v: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let mm = &v["mod_manifests"];
+    assert_eq!(mm["verified_ids"], serde_json::json!(["declared-mod"]), "plan={v}");
+    assert_eq!(mm["undeclared_dlls"], serde_json::json!(["mystery.dll"]), "plan={v}");
+    assert_eq!(mm["mismatches"].as_array().unwrap().len(), 0, "plan={v}");
+    assert!(v.get("build_pin").is_none(), "no pin inputs: {v}");
+}
+
+#[test]
+fn cli_run_dry_run_mod_manifest_mismatch_and_explicit_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    dummy_kit(tmp.path());
+    let exe = tmp.path().join("game.exe");
+    std::fs::write(&exe, b"dummy exe bytes").unwrap();
+
+    let mods = tmp.path().join("mods");
+    std::fs::create_dir_all(&mods).unwrap();
+    std::fs::write(mods.join("tampered.dll"), b"tampered bytes").unwrap();
+    write_mod_json(&mods, "bad-mod", "tampered.dll", &"ef".repeat(32));
+    let stdout = run_ok(
+        cli()
+            .arg("run")
+            .arg("--exe")
+            .arg(&exe)
+            .arg("--kit")
+            .arg(tmp.path().join("kit"))
+            .arg("--mods-dir")
+            .arg(&mods)
+            .arg("--dry-run"),
+    );
+    let v: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let mismatches = v["mod_manifests"]["mismatches"].as_array().unwrap();
+    assert_eq!(mismatches.len(), 1, "plan={v}");
+    assert_eq!(mismatches[0]["mod_id"], "bad-mod");
+    assert_eq!(mismatches[0]["entry"], "tampered.dll");
+    assert_eq!(mismatches[0]["expected_sha256"], "ef".repeat(32));
+
+    // Explicit --mod-manifest resolves its entry beside the file.
+    let single = tmp.path().join("single");
+    std::fs::create_dir_all(&single).unwrap();
+    std::fs::write(single.join("one.dll"), b"one bytes").unwrap();
+    let sha = workbench_core::claims::sha256_file(&single.join("one.dll")).unwrap();
+    write_mod_json(&single, "one-mod", "one.dll", &sha);
+    let stdout = run_ok(
+        cli()
+            .arg("run")
+            .arg("--exe")
+            .arg(&exe)
+            .arg("--kit")
+            .arg(tmp.path().join("kit"))
+            .arg("--mod-manifest")
+            .arg(single.join("mod.json"))
+            .arg("--dry-run"),
+    );
+    let v: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(
+        v["mod_manifests"]["verified_ids"],
+        serde_json::json!(["one-mod"]),
+        "plan={v}"
+    );
+}
+
+#[test]
+fn cli_run_pin_mismatch_refuses_real_launch() {
+    let tmp = tempfile::tempdir().unwrap();
+    let kit = tmp.path().join("kit");
+    std::fs::create_dir_all(&kit).unwrap();
+    let marker = tmp.path().join("kit-ran.txt");
+    std::fs::write(
+        kit.join("run_fairbench.ps1"),
+        format!("Set-Content -Path '{}' -Value ran\n", marker.display()),
+    )
+    .unwrap();
+    let exe = tmp.path().join("game.exe");
+    std::fs::write(&exe, b"dummy exe bytes").unwrap();
+
+    let out = cli()
+        .arg("run")
+        .arg("--exe")
+        .arg(&exe)
+        .arg("--kit")
+        .arg(&kit)
+        .arg("--expect-exe-sha256")
+        .arg("00".repeat(32))
+        .output()
+        .expect("run cli");
+    assert!(!out.status.success(), "pin mismatch must refuse: {out:?}");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("\"mismatch\""), "plan still printed: {stdout}");
+    assert!(!marker.exists(), "kit script must not spawn on pin mismatch");
 }
 
 /// One-shot loopback mock for `draft send-zip` CLI tests: accepts a

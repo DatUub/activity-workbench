@@ -17,7 +17,12 @@
 //! it appears together with `truekeys`, `vicerpf`, a leftover
 //! `virage.dll`, or any stray mod, those hits block the run as before.
 
+use activity_core::mod_manifest::ModManifest;
 use crate::adapter::ModScanReport;
+use crate::launch_verify::{
+    declared_from_supplied, discover_mod_manifests, evaluate_declared_mod_manifests,
+};
+use std::collections::BTreeSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -223,6 +228,73 @@ pub fn scan_mods_read_only(
         || report.vicerpf_detected
         || report.leftover_virage_dll
         || !report.stray_dlls.is_empty();
+    report.blocking_violation = has_violation && !allow_diagnostic_mods;
+    report
+}
+
+/// [`scan_mods_read_only`] plus `ModManifest` declaration evidence.
+///
+/// Declarations come from the caller-supplied list (based in
+/// `mods_dir`, or `<exe_dir>/mods` when no mods dir is set) and from
+/// any `mod.json` files discovered under `mods_dir`. When at least
+/// one declaration exists (including a `mod.json` that failed to
+/// load), each declared entry is hashed and compared with its pin:
+/// verified ids land in `verified_mod_ids` and their entry files are
+/// removed from `stray_dlls`; failures land in
+/// `mod_manifest_mismatches` and block official runs; top-level
+/// mods-directory DLLs no declaration names land in
+/// `undeclared_dlls` (and stay in `stray_dlls` as before). With no
+/// declarations at all this returns the plain scan report unchanged.
+pub fn scan_mods_with_manifests(
+    game_dir: &Path,
+    exe_dir: &Path,
+    mods_dir: Option<&Path>,
+    allow_diagnostic_mods: bool,
+    supplied_manifests: &[ModManifest],
+) -> ModScanReport {
+    let mut report = scan_mods_read_only(game_dir, exe_dir, mods_dir, allow_diagnostic_mods);
+
+    let mut declarations = declared_from_supplied(mods_dir, exe_dir, supplied_manifests);
+    let mut discovery_mismatches = Vec::new();
+    if let Some(md) = mods_dir {
+        let (found, errors) = discover_mod_manifests(md);
+        declarations.extend(found);
+        discovery_mismatches = errors;
+    }
+    if declarations.is_empty() && discovery_mismatches.is_empty() {
+        return report;
+    }
+
+    let eval = evaluate_declared_mod_manifests(
+        &declarations,
+        discovery_mismatches,
+        mods_dir,
+    );
+    let verified_set: BTreeSet<String> = eval.verified_ids.iter().cloned().collect();
+    let verified_basenames: BTreeSet<String> = declarations
+        .iter()
+        .filter(|d| verified_set.contains(d.manifest.id.trim()))
+        .filter_map(|d| {
+            Path::new(d.manifest.entry.trim())
+                .file_name()
+                .map(|n| n.to_string_lossy().to_ascii_lowercase())
+        })
+        .collect();
+    if !verified_basenames.is_empty() {
+        report.stray_dlls.retain(|name| {
+            !verified_basenames.contains(&name.to_ascii_lowercase())
+        });
+    }
+    let mismatch_lines = eval.mismatch_lines();
+    report.verified_mod_ids = eval.verified_ids;
+    report.mod_manifest_mismatches = mismatch_lines;
+    report.undeclared_dlls = eval.undeclared_dlls;
+
+    let has_violation = report.truekeys_detected
+        || report.vicerpf_detected
+        || report.leftover_virage_dll
+        || !report.stray_dlls.is_empty()
+        || !report.mod_manifest_mismatches.is_empty();
     report.blocking_violation = has_violation && !allow_diagnostic_mods;
     report
 }

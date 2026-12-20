@@ -11,7 +11,7 @@
 //!   status
 //!   hw-probe
 //!   pack-7z <input-dir> -o <out.7z>
-//!   run --exe <path> [--kit <path>] [--console <S|X>] [--profile <series-s|series-x>] [--dry-run]
+//!   run --exe <path> [--kit <path>] [--console <S|X>] [--profile <series-s|series-x>] [--dry-run] [--build-pin <pin.json> | --expect-exe-sha256 <hex>] [--mods-dir <path>] [--mod-manifest <path>]
 
 use clap::{Parser, Subcommand};
 use std::collections::BTreeMap;
@@ -66,7 +66,10 @@ enum Commands {
         output: PathBuf,
     },
     /// Print a JSON FairBench launch plan, or spawn the kit runner.
-    /// With --dry-run nothing is launched and the exit code is 0.
+    /// With --dry-run nothing is launched and the exit code is 0; the
+    /// pin/manifest verdicts ride in the plan JSON either way. A real
+    /// launch refuses to spawn when a supplied build pin does not
+    /// verify against the exe, or a supplied mod declaration fails.
     Run {
         #[arg(long = "exe")]
         exe: PathBuf,
@@ -78,6 +81,18 @@ enum Commands {
         profile: Option<String>,
         #[arg(long = "dry-run")]
         dry_run: bool,
+        /// JSON BuildPin file whose expected SHA-256 must match --exe.
+        #[arg(long = "build-pin")]
+        build_pin: Option<PathBuf>,
+        /// Expected SHA-256 of --exe (shortcut pin; exclusive with --build-pin).
+        #[arg(long = "expect-exe-sha256")]
+        expect_exe_sha256: Option<String>,
+        /// Mods directory scanned for mod.json declarations.
+        #[arg(long = "mods-dir")]
+        mods_dir: Option<PathBuf>,
+        /// Explicit mod.json declaration file (repeatable).
+        #[arg(long = "mod-manifest")]
+        mod_manifest: Vec<PathBuf>,
     },
 }
 
@@ -328,20 +343,31 @@ fn pack_7z_command(input_dir: &Path, output: &Path) -> Result<i32, Box<dyn std::
     Ok(0)
 }
 
-/// `run --exe <path> [--kit <path>] [--console S|X] [--profile series-s] [--dry-run]`.
+/// `run --exe <path> [--kit <path>] [--console S|X] [--profile series-s]
+/// [--dry-run] [--build-pin <pin.json> | --expect-exe-sha256 <hex>]
+/// [--mods-dir <path>] [--mod-manifest <path>...]`.
 ///
 /// Prints a single-line JSON launch plan (with `exe`, `kit`, `profile`,
-/// `console`, `dry_run` and the full `command` vector). Without `--dry-run`
-/// it spawns `<kit>/run_fairbench.ps1` exactly like the GUI launch path
+/// `console`, `dry_run` and the full `command` vector, plus additive
+/// `build_pin` / `mod_manifests` verdict objects when the matching
+/// inputs were supplied). Without `--dry-run` it spawns
+/// `<kit>/run_fairbench.ps1` exactly like the GUI launch path
 /// (`powershell -ExecutionPolicy Bypass -File <script> -ExePath <exe>
-/// -Profile <series-s|series-x>`) and propagates its exit code. `--dry-run`
-/// launches nothing and always exits 0.
+/// -Profile <series-s|series-x>`) and propagates its exit code.
+/// `--dry-run` launches nothing and always exits 0; a failed pin or
+/// manifest verdict is still printed in the plan. On a real launch a
+/// non-verified pin, a manifest mismatch, or an undeclared DLL refuses
+/// the spawn (plan printed first, then exit 1 via error).
 fn run_fairbench_command(
     exe: &Path,
     kit_arg: Option<&Path>,
     console_arg: Option<&str>,
     profile_arg: Option<&str>,
     dry_run: bool,
+    build_pin_arg: Option<&Path>,
+    expect_exe_sha256_arg: Option<&str>,
+    mods_dir_arg: Option<&Path>,
+    mod_manifest_args: &[PathBuf],
 ) -> Result<i32, Box<dyn std::error::Error>> {
     // Validate both selectors when given; an explicit --profile wins.
     let console_from_arg: Option<String> = match console_arg {
@@ -365,6 +391,87 @@ fn run_fairbench_command(
             _ => ("series-s", "S".to_string()),
         },
     };
+    // Resolve the optional build pin. A JSON-syntax-broken pin file or
+    // a non-hex --expect-exe-sha256 is a CLI usage error (no plan);
+    // a well-formed pin that fails verification is plan evidence.
+    let mut pin_source: Option<&'static str> = None;
+    let mut pin_path_str: Option<String> = None;
+    let resolved_pin: Option<activity_core::BuildPin> = match (build_pin_arg, expect_exe_sha256_arg) {
+        (Some(_), Some(_)) => {
+            return Err("--build-pin and --expect-exe-sha256 are mutually exclusive".into())
+        }
+        (Some(path), None) => {
+            pin_source = Some("build-pin-file");
+            pin_path_str = Some(path.display().to_string());
+            let text = std::fs::read_to_string(path)
+                .map_err(|e| format!("cannot read --build-pin {}: {e}", path.display()))?;
+            let parsed: activity_core::BuildPin = serde_json::from_str(&text)
+                .map_err(|e| format!("invalid --build-pin {}: {e}", path.display()))?;
+            Some(parsed)
+        }
+        (None, Some(hex)) => {
+            pin_source = Some("expect-exe-sha256");
+            if !activity_core::is_valid_sha256_hex(hex) {
+                return Err(
+                    format!("invalid --expect-exe-sha256 {hex:?}: expected 64 hex chars").into(),
+                );
+            }
+            Some(activity_core::BuildPin::new(
+                "cli:expect-exe-sha256",
+                "https://invalid.local/exe-sha256",
+                hex.trim().to_ascii_lowercase(),
+                None,
+                activity_core::SaveMigrationState::Unknown,
+            ))
+        }
+        (None, None) => None,
+    };
+    let pin_eval = resolved_pin
+        .as_ref()
+        .map(|pin| scene_runner::evaluate_build_pin(exe, pin));
+
+    // Resolve mod declarations: explicit --mod-manifest files (based
+    // in their own parent dir) plus mod.json discovery under
+    // --mods-dir. Load failures become mismatch records, not exits.
+    let manifest_eval: Option<scene_runner::ModManifestVerification> =
+        if mods_dir_arg.is_some() || !mod_manifest_args.is_empty() {
+            let mut declarations: Vec<scene_runner::DeclaredModManifest> = Vec::new();
+            let mut discovery_mismatches: Vec<scene_runner::ModManifestMismatch> = Vec::new();
+            if let Some(md) = mods_dir_arg {
+                let (found, errors) = scene_runner::discover_mod_manifests(md);
+                declarations.extend(found);
+                discovery_mismatches = errors;
+            }
+            for path in mod_manifest_args {
+                let base_dir = path
+                    .parent()
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| PathBuf::from("."));
+                match activity_core::load_mod_manifest_file(path) {
+                    Ok(manifest) => {
+                        declarations.push(scene_runner::DeclaredModManifest {
+                            base_dir,
+                            manifest,
+                        })
+                    }
+                    Err(e) => discovery_mismatches.push(scene_runner::ModManifestMismatch {
+                        mod_id: path.display().to_string(),
+                        entry: "mod.json".to_string(),
+                        expected_sha256: None,
+                        actual_sha256: None,
+                        detail: format!("mod.json failed to load: {e}"),
+                    }),
+                }
+            }
+            Some(scene_runner::evaluate_declared_mod_manifests(
+                &declarations,
+                discovery_mismatches,
+                mods_dir_arg,
+            ))
+        } else {
+            None
+        };
+
     let kit = effective_kit(kit_arg);
     let script = kit.as_ref().map(|k| k.join("run_fairbench.ps1"));
     let exe_str = exe.display().to_string();
@@ -381,7 +488,7 @@ fn run_fairbench_command(
         "-Profile".to_string(),
         profile.to_string(),
     ];
-    let plan = serde_json::json!({
+    let mut plan = serde_json::json!({
         "exe": exe_str,
         "exe_path": exe_str,
         "kit": kit_str,
@@ -392,9 +499,51 @@ fn run_fairbench_command(
         "dry_run": dry_run,
         "command": command,
     });
+    if let Some(eval) = &pin_eval {
+        let mut obj = serde_json::to_value(eval).unwrap_or(Value::Null);
+        if let Some(map) = obj.as_object_mut() {
+            map.insert("source".to_string(), serde_json::json!(pin_source.unwrap_or_default()));
+            if let Some(p) = &pin_path_str {
+                map.insert("path".to_string(), serde_json::json!(p));
+            }
+        }
+        plan["build_pin"] = obj;
+    }
+    if let Some(eval) = &manifest_eval {
+        let mut obj = serde_json::to_value(eval).unwrap_or(Value::Null);
+        if let Some(md) = mods_dir_arg {
+            if let Some(map) = obj.as_object_mut() {
+                map.insert("mods_dir".to_string(), serde_json::json!(md.display().to_string()));
+            }
+        }
+        plan["mod_manifests"] = obj;
+    }
     if dry_run {
         println!("{plan}");
         return Ok(0);
+    }
+    // Real launch: the plan (with verdicts) is the record of what was
+    // refused and why, so print it before the refusal checks.
+    println!("{plan}");
+    if let Some(eval) = &pin_eval {
+        if eval.status != scene_runner::BuildPinVerificationStatus::Verified {
+            return Err(format!(
+                "build pin verification failed ({}): {}; refusing to launch",
+                eval.status.as_str(),
+                eval.detail
+            )
+            .into());
+        }
+    }
+    if let Some(eval) = &manifest_eval {
+        if !eval.is_clean() {
+            return Err(format!(
+                "mod manifest verification failed: {} mismatch(es), undeclared_dlls={:?}; refusing to launch",
+                eval.mismatches.len(),
+                eval.undeclared_dlls
+            )
+            .into());
+        }
     }
     if !exe.exists() {
         return Err(format!("executable not found: {}", exe.display()).into());
@@ -409,7 +558,6 @@ fn run_fairbench_command(
             .into())
         }
     };
-    println!("{plan}");
     let status = std::process::Command::new("powershell")
         .arg("-ExecutionPolicy")
         .arg("Bypass")
@@ -685,8 +833,18 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
             Ok(0)
         }
         Commands::Pack7z { input_dir, output } => pack_7z_command(&input_dir, &output),
-        Commands::Run { exe, kit, console, profile, dry_run } => {
-            run_fairbench_command(&exe, kit.as_deref(), console.as_deref(), profile.as_deref(), dry_run)
+        Commands::Run { exe, kit, console, profile, dry_run, build_pin, expect_exe_sha256, mods_dir, mod_manifest } => {
+            run_fairbench_command(
+                &exe,
+                kit.as_deref(),
+                console.as_deref(),
+                profile.as_deref(),
+                dry_run,
+                build_pin.as_deref(),
+                expect_exe_sha256.as_deref(),
+                mods_dir.as_deref(),
+                &mod_manifest,
+            )
         }
     }
 }

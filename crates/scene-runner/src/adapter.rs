@@ -3,7 +3,10 @@
 //! MIT boundary: invokes external GPL-3.0 `VIrage` (`virage.dll` /
 //! `BenchFlightRunner.exe`) strictly across process/env/CLI boundaries.
 
+use activity_core::build_pin::BuildPin;
+use activity_core::mod_manifest::ModManifest;
 use activity_core::port_manifest::PortSettings;
+use crate::launch_verify::BuildPinVerification;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -132,6 +135,17 @@ pub struct RunContext {
     pub rdna4_host: bool,
     pub has_pr3699_fix: bool,
     pub inherited_env: Vec<(String, String)>,
+    /// Optional pinned build. When supplied, launch-plan building
+    /// hashes `exe_path` from disk and refuses the plan unless the
+    /// expected SHA-256 matches. Absent means no pin check, exactly
+    /// as before this field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_pin: Option<BuildPin>,
+    /// Caller-supplied mod declarations. Combined with any `mod.json`
+    /// files discovered under `mods_dir` during the mod scan. Empty
+    /// means no manifest verification beyond on-disk discovery.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mod_manifests: Vec<ModManifest>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -148,6 +162,11 @@ pub struct LaunchPlan {
     pub cache_profile_dir: Option<PathBuf>,
     pub enable_present_stall_watch: bool,
     pub preflight_issues: Vec<PreFlightIssue>,
+    /// Present only when the run context supplied a `BuildPin` and
+    /// verification passed (a failed pin refuses the plan instead).
+    /// Skipped when absent so the default plan shape is unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_pin_verification: Option<BuildPinVerification>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -172,6 +191,20 @@ pub struct ModScanReport {
     pub or_loader_detected: bool,
     #[serde(default)]
     pub or_loader_markers: Vec<String>,
+    /// Mod ids whose declared entry SHA-256 matched the file on disk.
+    /// Empty when no manifest declarations were supplied or found.
+    #[serde(default)]
+    pub verified_mod_ids: Vec<String>,
+    /// One line per failed manifest declaration: id, entry, and the
+    /// expected-versus-actual detail. Any entry here blocks official
+    /// runs exactly like a stray mod.
+    #[serde(default)]
+    pub mod_manifest_mismatches: Vec<String>,
+    /// Top-level mods-directory DLLs that no manifest declaration
+    /// names. These stay in `stray_dlls` as before; this list is the
+    /// declaration-relative view of the same evidence.
+    #[serde(default)]
+    pub undeclared_dlls: Vec<String>,
 }
 
 /// Privacy-safe foreground sample: strictly ZERO window titles recorded.
@@ -236,6 +269,13 @@ pub enum RunnerError {
     Process(String),
     VerifyFailed(String),
     Json(String),
+    /// A supplied `BuildPin` did not verify against the exe on disk:
+    /// invalid pin shape, unreadable exe, or hash mismatch. The
+    /// launch plan is refused.
+    BuildPinMismatch(String),
+    /// A declared `ModManifest` entry hash did not match the file on
+    /// disk, or a declaration could not be verified.
+    ModManifestMismatch(String),
 }
 
 impl std::fmt::Display for RunnerError {
@@ -249,6 +289,8 @@ impl std::fmt::Display for RunnerError {
             Self::Process(m) => write!(f, "process error: {m}"),
             Self::VerifyFailed(m) => write!(f, "verify failed: {m}"),
             Self::Json(m) => write!(f, "JSON error: {m}"),
+            Self::BuildPinMismatch(m) => write!(f, "build pin verification failed: {m}"),
+            Self::ModManifestMismatch(m) => write!(f, "mod manifest verification failed: {m}"),
         }
     }
 }

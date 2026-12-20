@@ -16,6 +16,7 @@ use crate::adapter::{
     clean_inherited_env, is_gui_launcher_exe, FamilyAdapter, IssueSeverity, PortFamily,
     PreFlightIssue, RunContext, RunnerError,
 };
+use crate::launch_verify::{verify_build_pin, BuildPinVerification};
 use std::path::PathBuf;
 
 pub(crate) fn exe_dir_of(ctx: &RunContext) -> PathBuf {
@@ -32,14 +33,23 @@ pub(crate) fn game_dir_of(ctx: &RunContext) -> PathBuf {
         .unwrap_or_default()
 }
 
-pub(crate) fn ensure_runtime_exe(ctx: &RunContext) -> Result<(), RunnerError> {
+/// Shared launch-plan precondition for every family: reject GUI
+/// launchers, then verify a supplied `BuildPin` against the exe on
+/// disk. Returns the pin verification to record on the plan, or
+/// `None` when the context supplied no pin (default behavior).
+pub(crate) fn ensure_runtime_exe(
+    ctx: &RunContext,
+) -> Result<Option<BuildPinVerification>, RunnerError> {
     if is_gui_launcher_exe(&ctx.exe_path) {
         return Err(RunnerError::GuiLauncherRejected(format!(
             "refusing to drive GUI launcher {}; pass the runtime executable directly",
             ctx.exe_path.display()
         )));
     }
-    Ok(())
+    match ctx.build_pin.as_ref() {
+        Some(pin) => Ok(Some(verify_build_pin(&ctx.exe_path, pin)?)),
+        None => Ok(None),
+    }
 }
 
 pub(crate) fn base_env(ctx: &RunContext) -> Vec<(String, String)> {

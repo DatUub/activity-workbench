@@ -4,7 +4,7 @@ use super::{
 use crate::adapter::{
     AttachStrategy, FamilyAdapter, LaunchPlan, ModScanReport, PortFamily, RunContext, RunnerError,
 };
-use crate::mod_scan::scan_mods_read_only;
+use crate::mod_scan::scan_mods_with_manifests;
 
 pub struct LegendAdapter;
 
@@ -18,7 +18,7 @@ impl FamilyAdapter for LegendAdapter {
     }
 
     fn build_launch_plan(&self, ctx: &RunContext) -> Result<LaunchPlan, RunnerError> {
-        ensure_runtime_exe(ctx)?;
+        let build_pin_verification = ensure_runtime_exe(ctx)?;
         let exe_dir = exe_dir_of(ctx);
         let mut env = base_env(ctx);
         env.push((
@@ -42,15 +42,17 @@ impl FamilyAdapter for LegendAdapter {
             cache_profile_dir: ctx.cache_profile_dir.clone(),
             enable_present_stall_watch: false,
             preflight_issues: issues,
+            build_pin_verification,
         })
     }
 
     fn scan_mods(&self, ctx: &RunContext) -> ModScanReport {
-        scan_mods_read_only(
+        scan_mods_with_manifests(
             &game_dir_of(ctx),
             &exe_dir_of(ctx),
             ctx.mods_dir.as_deref(),
             ctx.allow_diagnostic_mods,
+            &ctx.mod_manifests,
         )
     }
 }

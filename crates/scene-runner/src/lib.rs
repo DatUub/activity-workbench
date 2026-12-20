@@ -3,6 +3,7 @@
 
 pub mod adapter;
 pub mod families;
+pub mod launch_verify;
 pub mod mod_scan;
 pub mod presentmon;
 pub mod process_tree;
@@ -16,7 +17,13 @@ pub use adapter::{
     RunPhase, RunnerError, ShutdownReport,
 };
 pub use families::adapter_for_family;
-pub use mod_scan::scan_mods_read_only;
+pub use launch_verify::{
+    declared_from_supplied, discover_mod_manifests, evaluate_build_pin,
+    evaluate_declared_mod_manifests, sha256_file, verify_build_pin,
+    verify_declared_mod_manifests, BuildPinVerification, BuildPinVerificationStatus,
+    DeclaredModManifest, ModManifestMismatch, ModManifestVerification,
+};
+pub use mod_scan::{scan_mods_read_only, scan_mods_with_manifests};
 pub use presentmon::{build_presentmon_args, parse_presentmon_csv, MetricSummary, PresentMonCapture};
 pub use process_tree::{
     check_stray_processes, child_pids_of, compute_effective_fg_ratio, filter_stray_names,

@@ -26,6 +26,8 @@ fn sample_ctx(exe: PathBuf, run_dir: PathBuf, phase: RunPhase) -> RunContext {
         allow_diagnostic_mods: false,
         rdna4_host: false,
         has_pr3699_fix: false,
+        build_pin: None,
+        mod_manifests: Vec::new(),
         inherited_env: vec![
             ("BENCHMARK_STALE".into(), "1".into()),
             ("BENCHFLIGHT_OLD".into(), "foo".into()),
