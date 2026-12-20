@@ -102,7 +102,8 @@ pub fn list_gate_runs(logs_dir: &Path) -> Vec<GateRunListing> {
 
 fn read_json_value(path: &Path) -> Option<Value> {
     let text = std::fs::read_to_string(path).ok()?;
-    serde_json::from_str(&text).ok()
+    // The same Windows PowerShell writer produces both sidecars and the receipt.
+    serde_json::from_str(text.strip_prefix('\u{feff}').unwrap_or(&text)).ok()
 }
 
 fn json_bool(value: Option<&Value>) -> Option<bool> {
@@ -248,6 +249,33 @@ mod tests {
         let loaded = load_gate_run(&run).expect("load succeeds");
         assert!(loaded.receipt.is_v1());
         assert_eq!(loaded.receipt.overall().as_deref(), Some("PASS"));
+        assert_eq!(loaded.console_values_held, Some(true));
+        assert_eq!(loaded.parity_status.as_deref(), Some("PASS"));
+        assert_eq!(loaded.run_summary_overall.as_deref(), Some("COMPLETED"));
+    }
+
+    #[test]
+    fn powershell_utf8_bom_preserves_hold_and_independent_parity_status() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let receipt = V1_JSON.replace(r#""overall": "PASS""#, r#""overall": "HOLD""#);
+        let run = write_run(tmp.path(), "fairbench_ps", &format!("\u{feff}{receipt}"));
+        fs::write(
+            run.join("fair.json"),
+            "\u{feff}{\"consoleValuesHeld\":true,\"parityStatus\":\"PASS\"}",
+        )
+        .unwrap();
+        fs::write(
+            run.join("run_summary.json"),
+            "\u{feff}{\"overallStatus\":\"COMPLETED\"}",
+        )
+        .unwrap();
+
+        let rows = list_gate_runs(tmp.path());
+        assert_eq!(rows[0].overall.as_deref(), Some("HOLD"));
+        assert_eq!(rows[0].run_status.as_deref(), Some("COMPLETED"));
+        let loaded = load_gate_run(&run).expect("PowerShell receipt should load");
+        assert!(loaded.receipt.is_v1());
+        assert_eq!(loaded.receipt.overall().as_deref(), Some("HOLD"));
         assert_eq!(loaded.console_values_held, Some(true));
         assert_eq!(loaded.parity_status.as_deref(), Some("PASS"));
         assert_eq!(loaded.run_summary_overall.as_deref(), Some("COMPLETED"));

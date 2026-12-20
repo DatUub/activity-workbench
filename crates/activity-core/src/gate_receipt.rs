@@ -211,6 +211,8 @@ fn normalize_status(raw: &str) -> String {
 /// unversioned, unknown-version, or mistyped-v1 payloads fall back to
 /// [`GateReceipt::Legacy`] without error. Malformed JSON returns `Err`.
 pub fn decode_gate_receipt(json: &str) -> Result<GateReceipt, String> {
+    // Windows PowerShell 5.1 writes a UTF-8 BOM with -Encoding UTF8.
+    let json = json.strip_prefix('\u{feff}').unwrap_or(json);
     let value: Value =
         serde_json::from_str(json).map_err(|e| format!("invalid gate receipt JSON: {e}"))?;
     if schema_version_of(&value) == Some(GATE_RECEIPT_SCHEMA_VERSION as u64) {

@@ -3711,7 +3711,9 @@ impl AppState {
             self.build_status.clone()
         };
         let can_clone_build = has_build_selection && !self.runner_busy() && !build_running;
-        col = col.push(exe_row);
+        col = col
+            .push(exe_row)
+            .push(text(workspace::RUN_PLAN).size(14).color(appearance::MUTED));
         let mut actions = row![button("Launch FairBench")
             .style(appearance::primary)
             .padding([10, 18])

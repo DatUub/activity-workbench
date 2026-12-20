@@ -9,7 +9,7 @@ gate receipts use schema v1 (`schemas/gate_receipt.schema.json`, fixtures in
 
 ## Windows build
 
-The v0.8.0 portable bundle includes `activity-workbench.exe` and the
+The v0.8.1 portable bundle includes `activity-workbench.exe` and the
 `fairbench-kit/` folder with its scripts, saves, PresentMon and scrubber.
 Keep them together in a writable folder. Published builds are listed on
 [GitHub Releases](https://github.com/DatUub/activity-workbench/releases).
@@ -37,6 +37,16 @@ Keep them together in a writable folder. Published builds are listed on
    default. If upload fails, review the saved draft before resuming. If
    preparation or the benchmark fails, open **Activity log** for details.
    **Results** shows local gate receipts.
+
+The bundled official schedule uses scripted player movement for two warmups
+and three measured passes. It starts in the prison yard and can repeat that
+save during crash recovery. The four Director camera paths belong to the
+legacy FairBench schedule and require a build with camera support. The
+separate VIrage camera flight is available in source as a `scene-runner`
+integration. Neither **Launch FairBench** nor **Start queue** starts VIrage.
+
+Check **Results** for the gate verdict. A completed benchmark can still be
+on hold when the build omits diagnostic counters.
 
 For a local benchmark, select **Single run**, leave the code blank and
 choose both executables. The resulting ZIP stays local. You can also

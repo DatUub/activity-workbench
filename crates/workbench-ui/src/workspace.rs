@@ -9,6 +9,9 @@ use appearance::{
     self, primary, secondary, Accent, AMBER, DANGER, DISPLAY, EDGE, LABEL, MUTED, RAISED, SUCCESS,
     SURFACE, TEXT, UI,
 };
+pub(super) const RUN_PLAN: &str =
+    "The standard run starts in the prison yard with scripted movement. Freecam off \u{00b7} 2 warmups \u{00b7} 3 measured passes";
+
 fn eyebrow<'a>(label: &'static str, c: Color) -> iced::widget::Text<'a> {
     text(label).font(LABEL).size(11).color(c)
 }
@@ -565,6 +568,9 @@ impl AppState {
             ));
         }
         let mut list = stack();
+        if n > 0 || count > 0 {
+            list = list.push(note(RUN_PLAN));
+        }
         if let Phase::Paused(msg) = &self.runner.phase {
             list = list.push(note(truncate_status_line(msg, 210)).color(AMBER))
         } else if !busy && (n > 0 || count > 0) {
