@@ -9,7 +9,7 @@ gate receipts use schema v1 (`schemas/gate_receipt.schema.json`, fixtures in
 
 ## Windows build
 
-The v0.9.3 portable bundle includes `activity-workbench.exe` and the
+The v0.9.4 portable bundle includes `activity-workbench.exe` and the
 `fairbench-kit/` folder with its scripts, saves, PresentMon and scrubber.
 Keep them together in a writable folder. Published builds are listed on
 [GitHub Releases](https://github.com/DatUub/activity-workbench/releases).

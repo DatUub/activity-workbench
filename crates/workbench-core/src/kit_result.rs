@@ -79,9 +79,9 @@ pub(crate) fn inspect(
             .as_str()
             .is_some_and(|s| s.eq_ignore_ascii_case("out_of_memory"))
         || ["overallStatus", "failureKind"].iter().any(|key| {
-            summary[*key]
-                .as_str()
-                .is_some_and(|s| s.eq_ignore_ascii_case("crashed"))
+            summary[*key].as_str().is_some_and(|s| {
+                s.eq_ignore_ascii_case("crashed") || s.eq_ignore_ascii_case("out_of_memory")
+            })
         });
     // Only passN_status.json is a final receipt. passN_probeM_status.json
     // records attempts during crash recovery.
@@ -93,9 +93,9 @@ pub(crate) fn inspect(
         {
             let value = read(name)?;
             crashed |= value["crashed"] == true
-                || value["status"]
-                    .as_str()
-                    .is_some_and(|s| s.eq_ignore_ascii_case("crashed"));
+                || value["status"].as_str().is_some_and(|s| {
+                    s.eq_ignore_ascii_case("crashed") || s.eq_ignore_ascii_case("out_of_memory")
+                });
         }
     }
     let mut stats = FrameStats::default();
@@ -185,4 +185,41 @@ pub(crate) fn reviewed_zip(files: &[DraftFile]) -> Result<Vec<u8>, DraftError> {
     }
     entries_to_zip_bytes(&entries)
         .map_err(|e| DraftError::Message(format!("Could not compress reviewed draft. {e}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn file(name: &str, text: &str) -> DraftFile {
+        DraftFile {
+            name: name.into(),
+            counts: Default::default(),
+            text: text.into(),
+            preview: String::new(),
+        }
+    }
+
+    #[test]
+    fn out_of_memory_pass_or_summary_marks_crashed_and_zeros_stats() {
+        let files = vec![
+            file("manifest.json", r#"{"profile":"series-s"}"#),
+            file("run_summary.json", r#"{"overallStatus":""}"#),
+            file("pass1_status.json", r#"{"status":"OUT_OF_MEMORY"}"#),
+            file("openworld-rtoff.json", r#"{"avg_fps":42.5,"reached_world":true}"#),
+        ];
+        let result = inspect(&files, "S").unwrap().unwrap();
+        assert!(result.crashed);
+        assert_eq!(result.stats.avg_fps, 0.0);
+        assert_eq!(result.stats.total_frames, 0);
+
+        let summary_oom = vec![
+            file("manifest.json", r#"{"profile":"series-s"}"#),
+            file("run_summary.json", r#"{"overallStatus":"OUT_OF_MEMORY"}"#),
+            file("openworld-rtoff.json", r#"{"avg_fps":42.5,"reached_world":true}"#),
+        ];
+        let result = inspect(&summary_oom, "S").unwrap().unwrap();
+        assert!(result.crashed);
+        assert_eq!(result.stats.avg_fps, 0.0);
+    }
 }
