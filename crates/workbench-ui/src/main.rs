@@ -122,7 +122,7 @@ enum Message {
     BatchSent(String),
     DraftDeleted(String, Result<bool, String>),
     DirtySendResult(Result<String, String>),
-    FairBenchFinished(bool, String, Option<String>),
+    FairBenchFinished(bool, String, Option<String>, FairBenchRunTail),
     FairBenchAutoSendResult(Result<(String, ToastKind), String>),
     RunAbortResult(Result<String, String>),
     ExternalLinkResult(Result<String, String>),
@@ -348,6 +348,184 @@ fn parse_fairbench_zip_line(line: &str) -> Option<String> {
 /// line is authoritative when a runner prints more than one).
 fn scan_fairbench_zip<'a>(lines: impl Iterator<Item = &'a str>) -> Option<String> {
     lines.filter_map(parse_fairbench_zip_line).last()
+}
+
+/// One live telemetry sample parsed from a runner stdout line. Fields are
+/// optional because the kit emits partial lines: `Telemetry fps=N` (no
+/// vram yet), `Telemetry fps=N vram=N MB`, and
+/// `In world after Xs (draws=N, fps=N)` (no vram).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct LiveTelemetrySample {
+    fps: Option<f64>,
+    vram_mb: Option<f64>,
+    draws: Option<u64>,
+    in_world_secs: Option<f64>,
+}
+
+impl LiveTelemetrySample {
+    fn has_any(&self) -> bool {
+        self.fps.is_some()
+            || self.vram_mb.is_some()
+            || self.draws.is_some()
+            || self.in_world_secs.is_some()
+    }
+
+    /// Merge a newer partial sample: fields present in `other` overwrite,
+    /// fields absent in `other` keep their last known value.
+    fn merge(&mut self, other: LiveTelemetrySample) {
+        if other.fps.is_some() {
+            self.fps = other.fps;
+        }
+        if other.vram_mb.is_some() {
+            self.vram_mb = other.vram_mb;
+        }
+        if other.draws.is_some() {
+            self.draws = other.draws;
+        }
+        if other.in_world_secs.is_some() {
+            self.in_world_secs = other.in_world_secs;
+        }
+    }
+}
+
+fn fmt_telemetry_number(v: f64) -> String {
+    if v.is_finite() && v.fract() == 0.0 && v.abs() < 9.0e15 {
+        format!("{}", v as i64)
+    } else {
+        format!("{v:.2}")
+            .trim_end_matches('0')
+            .trim_end_matches('.')
+            .to_string()
+    }
+}
+
+/// Compact status text for the runner card, e.g.
+/// `fps=144 vram=8123 MB draws=4521`. Absent fields are omitted, so an
+/// empty sample formats to an empty string (callers check `has_any`).
+fn live_telemetry_line(sample: &LiveTelemetrySample) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(fps) = sample.fps {
+        parts.push(format!("fps={}", fmt_telemetry_number(fps)));
+    }
+    if let Some(vram_mb) = sample.vram_mb {
+        parts.push(format!("vram={} MB", fmt_telemetry_number(vram_mb)));
+    }
+    if let Some(draws) = sample.draws {
+        parts.push(format!("draws={draws}"));
+    }
+    parts.join(" ")
+}
+
+/// Terminal/live markers accumulated from the runner stdout loop and
+/// delivered with `FairBenchFinished` (the same authoritative-tail
+/// pattern as `FAIRBENCH_ZIP=`): the last telemetry sample merged over
+/// the whole run, plus the last scrub-failed / cancelled marker values.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct FairBenchRunTail {
+    telemetry: LiveTelemetrySample,
+    scrub_failed: Option<String>,
+    cancelled: Option<String>,
+}
+
+impl FairBenchRunTail {
+    fn apply(&mut self, event: FairBenchLineEvent) {
+        match event {
+            FairBenchLineEvent::Telemetry(sample) => self.telemetry.merge(sample),
+            FairBenchLineEvent::ScrubFailed(run_id) => self.scrub_failed = Some(run_id),
+            FairBenchLineEvent::Cancelled(dir) => self.cancelled = Some(dir),
+        }
+    }
+}
+
+/// Value after a `MARKER=` prefix on one runner line. Mirrors the
+/// `FAIRBENCH_ZIP=` trimming: joined-tail separators (`" | "`) and
+/// surrounding quotes are stripped. With `first_token` the value ends
+/// at the first whitespace (run ids); otherwise the whole rest is kept
+/// because directory paths may contain spaces.
+fn parse_marker_value(line: &str, marker: &str, first_token: bool) -> Option<String> {
+    let pos = line.find(marker)?;
+    let rest = &line[pos + marker.len()..];
+    let rest = rest.split(" | ").next().unwrap_or(rest).trim();
+    let rest = if first_token {
+        rest.split_whitespace().next().unwrap_or("")
+    } else {
+        rest
+    };
+    let rest = rest.trim_matches(|c| c == '"' || c == '\'').trim();
+    if rest.is_empty() {
+        None
+    } else {
+        Some(rest.to_string())
+    }
+}
+
+/// Numeric value following `key=` at a token boundary (start of line or
+/// preceded by whitespace, `(` or `,`), so substrings like `xfps=` do
+/// not count. Thousands separators (`,`) in the value are ignored.
+/// Returns `None` when the key is absent or its value is not numeric.
+fn parse_number_after_key(line: &str, key: &str) -> Option<f64> {
+    let bytes = line.as_bytes();
+    let mut search_from = 0usize;
+    while let Some(rel) = line[search_from..].find(key) {
+        let pos = search_from + rel;
+        let boundary = pos == 0 || matches!(bytes[pos - 1], b' ' | b'\t' | b'(' | b',');
+        if boundary {
+            let rest = &line[pos + key.len()..];
+            let token: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_digit() || *c == '.' || *c == '-' || *c == ',')
+                .filter(|c| *c != ',')
+                .collect();
+            return token.parse::<f64>().ok().filter(|v| v.is_finite());
+        }
+        search_from = pos + key.len();
+    }
+    None
+}
+
+fn parse_in_world_secs(line: &str) -> Option<f64> {
+    let pos = line.find("In world after ")?;
+    let rest = &line[pos + "In world after ".len()..];
+    let token: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '.' || *c == ',')
+        .filter(|c| *c != ',')
+        .collect();
+    token.parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum FairBenchLineEvent {
+    Telemetry(LiveTelemetrySample),
+    ScrubFailed(String),
+    Cancelled(String),
+}
+
+/// Parse one runner stdout line into a live/terminal event, if any.
+/// Terminal markers (`FAIRBENCH_SCRUB_FAILED=<runId>`,
+/// `FAIRBENCH_CANCELLED=<dir>`) win over telemetry on the same line.
+/// A telemetry event requires an `fps=` or `vram=` value; the
+/// `In world after Xs (draws=N, fps=N)` line qualifies via its `fps=`.
+fn parse_fairbench_line(line: &str) -> Option<FairBenchLineEvent> {
+    if let Some(run_id) = parse_marker_value(line, "FAIRBENCH_SCRUB_FAILED=", true) {
+        return Some(FairBenchLineEvent::ScrubFailed(run_id));
+    }
+    if let Some(dir) = parse_marker_value(line, "FAIRBENCH_CANCELLED=", false) {
+        return Some(FairBenchLineEvent::Cancelled(dir));
+    }
+    let sample = LiveTelemetrySample {
+        fps: parse_number_after_key(line, "fps="),
+        vram_mb: parse_number_after_key(line, "vram="),
+        draws: parse_number_after_key(line, "draws=")
+            .filter(|v| *v >= 0.0)
+            .map(|v| v as u64),
+        in_world_secs: parse_in_world_secs(line),
+    };
+    if sample.fps.is_some() || sample.vram_mb.is_some() {
+        Some(FairBenchLineEvent::Telemetry(sample))
+    } else {
+        None
+    }
 }
 
 /// Console letter for a FairBench launch profile (`series-s`/`series-x`).
@@ -753,6 +931,9 @@ struct AppState {
     selected_file: Option<String>,
     active_ops: BTreeSet<String>,
     active_run: Option<ActiveRunState>,
+    /// Last merged FairBench telemetry sample (live while a run is
+    /// active, kept afterwards as the last observed sample).
+    fairbench_live_telemetry: Option<LiveTelemetrySample>,
     fairbench_pid: Arc<Mutex<Option<u32>>>,
     fairbench_log_buffer: Arc<Mutex<VecDeque<String>>>,
     log_lines: VecDeque<String>,
@@ -810,6 +991,7 @@ impl AppState {
             selected_file: None,
             active_ops: BTreeSet::new(),
             active_run: None,
+            fairbench_live_telemetry: None,
             fairbench_pid: Arc::new(Mutex::new(None)),
             fairbench_log_buffer: Arc::new(Mutex::new(VecDeque::new())),
             log_lines: VecDeque::new(),
@@ -883,6 +1065,15 @@ impl AppState {
             Err(_) => Vec::new(),
         };
         for line in lines {
+            // Live telemetry updates UI state as lines drain (the 1s
+            // tick while a run is active). Terminal markers are handled
+            // authoritatively from the launch task's tail at finish
+            // (same pattern as FAIRBENCH_ZIP=), not toasted here.
+            if let Some(FairBenchLineEvent::Telemetry(sample)) = parse_fairbench_line(&line) {
+                self.fairbench_live_telemetry
+                    .get_or_insert_with(Default::default)
+                    .merge(sample);
+            }
             self.push_log_line(format!("{} {line}", now_hms()));
         }
         if let Some(run) = &mut self.active_run {
@@ -1121,6 +1312,7 @@ impl AppState {
         if let Ok(mut buf) = self.fairbench_log_buffer.lock() {
             buf.clear();
         }
+        self.fairbench_live_telemetry = None;
         self.active_ops.insert("fairbench".to_string());
         self.active_run = Some(ActiveRunState {
             exe: exe.clone(),
@@ -1133,7 +1325,7 @@ impl AppState {
         let log_buffer = self.fairbench_log_buffer.clone();
         let pid_slot = self.fairbench_pid.clone();
         Task::perform(
-            blocking(move || -> Result<(bool, String, Option<String>), String> {
+            blocking(move || -> Result<(bool, String, Option<String>, FairBenchRunTail), String> {
                 let spawned = Command::new("powershell")
                     .args(&launch_args)
                     .stdout(Stdio::piped())
@@ -1142,7 +1334,12 @@ impl AppState {
                 let mut child = match spawned {
                     Ok(c) => c,
                     Err(e) => {
-                        return Ok((false, format!("FairBench launch failed: {e}"), None))
+                        return Ok((
+                            false,
+                            format!("FairBench launch failed: {e}"),
+                            None,
+                            FairBenchRunTail::default(),
+                        ))
                     }
                 };
                 if let Ok(mut slot) = pid_slot.lock() {
@@ -1158,12 +1355,16 @@ impl AppState {
                 }
                 let mut tail: Vec<String> = Vec::new();
                 let mut fairbench_zip: Option<String> = None;
+                let mut run_tail = FairBenchRunTail::default();
                 if let Some(stdout) = child.stdout.take() {
                     for line in BufReader::new(stdout).lines() {
                         match line {
                             Ok(l) => {
                                 if let Some(zip) = parse_fairbench_zip_line(&l) {
                                     fairbench_zip = Some(zip);
+                                }
+                                if let Some(event) = parse_fairbench_line(&l) {
+                                    run_tail.apply(event);
                                 }
                                 if !l.trim().is_empty() {
                                     tail.push(l.clone());
@@ -1186,13 +1387,21 @@ impl AppState {
                             tail.join(" | ")
                         ),
                         fairbench_zip,
+                        run_tail,
                     )),
-                    Err(e) => Ok((false, format!("FairBench wait failed: {e}"), fairbench_zip)),
+                    Err(e) => Ok((
+                        false,
+                        format!("FairBench wait failed: {e}"),
+                        fairbench_zip,
+                        run_tail,
+                    )),
                 }
             }),
-            |r: Result<(bool, String, Option<String>), String>| match r {
-                Ok((ok, text, zip)) => Message::FairBenchFinished(ok, text, zip),
-                Err(e) => Message::FairBenchFinished(false, e, None),
+            |r: Result<(bool, String, Option<String>, FairBenchRunTail), String>| match r {
+                Ok((ok, text, zip, run_tail)) => {
+                    Message::FairBenchFinished(ok, text, zip, run_tail)
+                }
+                Err(e) => Message::FairBenchFinished(false, e, None, FairBenchRunTail::default()),
             },
         )
     }
@@ -1721,7 +1930,7 @@ impl AppState {
                     }
                 }
             }
-            Message::FairBenchFinished(ok, text, zip_hint) => {
+            Message::FairBenchFinished(ok, text, zip_hint, run_tail) => {
                 self.active_ops.remove("fairbench");
                 // Console for the finished run comes from its launch
                 // profile (series-s/series-x); fall back to the runner
@@ -1742,6 +1951,13 @@ impl AppState {
                     *slot = None;
                 }
                 self.drain_fairbench_log();
+                // Final merged telemetry from the stdout loop wins over
+                // anything the (capped) drained buffer still held.
+                if run_tail.telemetry.has_any() {
+                    self.fairbench_live_telemetry
+                        .get_or_insert_with(Default::default)
+                        .merge(run_tail.telemetry);
+                }
                 let kind = if ok {
                     ToastKind::Success
                 } else {
@@ -1754,7 +1970,7 @@ impl AppState {
                     .filter(|z| !z.trim().is_empty())
                     .or_else(|| scan_fairbench_zip(self.log_lines.iter().map(|s| s.as_str())))
                     .or_else(|| scan_fairbench_zip(text.split(" | ")));
-                match zip {
+                let follow_up = match zip {
                     Some(zip_path) => {
                         self.input_path = zip_path.clone();
                         if let Some(c) = &profile_console {
@@ -1799,7 +2015,25 @@ impl AppState {
                         }
                     }
                     None => Task::none(),
+                };
+                // Terminal kit markers surface as toasts last, so they
+                // are not overwritten by the finish / zip-loaded lines.
+                if let Some(run_id) = &run_tail.scrub_failed {
+                    self.log(
+                        ToastKind::Error,
+                        format!(
+                            "FairBench scrub failed: FAIRBENCH_SCRUB_FAILED={run_id} \
+                             (unscrubbed zip removed, no delivery made)"
+                        ),
+                    );
                 }
+                if let Some(dir) = &run_tail.cancelled {
+                    self.log(
+                        ToastKind::Warning,
+                        format!("FairBench run cancelled: FAIRBENCH_CANCELLED={dir}"),
+                    );
+                }
+                follow_up
             }
             Message::FairBenchAutoSendResult(result) => {
                 self.active_ops.remove("fairbench-auto-send");
@@ -2319,6 +2553,19 @@ impl AppState {
             .spacing(8),
         ]
         .spacing(8);
+        if let Some(sample) = self
+            .fairbench_live_telemetry
+            .as_ref()
+            .filter(|s| s.has_any())
+        {
+            let label = if self.active_run.is_some() {
+                "live telemetry"
+            } else {
+                "last telemetry"
+            };
+            runner = runner
+                .push(text(format!("{label}: {}", live_telemetry_line(sample))).size(12));
+        }
         if let Some(run) = &self.active_run {
             runner = runner.push(text(format!(
                 "FairBench running since {}: {} [{}]{}",
@@ -3283,6 +3530,142 @@ mod tests {
             scan_fairbench_zip(tail.split(" | ")).as_deref(),
             Some(r"C:\runs\tail.zip")
         );
+    }
+
+    #[test]
+    fn parse_fairbench_line_extracts_telemetry_samples() {
+        assert_eq!(
+            parse_fairbench_line("  Telemetry fps=144 vram=8123 MB"),
+            Some(FairBenchLineEvent::Telemetry(LiveTelemetrySample {
+                fps: Some(144.0),
+                vram_mb: Some(8123.0),
+                draws: None,
+                in_world_secs: None,
+            }))
+        );
+        // vram is absent until the collector reports it.
+        assert_eq!(
+            parse_fairbench_line("  Telemetry fps=60"),
+            Some(FairBenchLineEvent::Telemetry(LiveTelemetrySample {
+                fps: Some(60.0),
+                vram_mb: None,
+                draws: None,
+                in_world_secs: None,
+            }))
+        );
+        // Fractional fps and a timestamp prefix are accepted.
+        match parse_fairbench_line("12:00:01 Telemetry fps=59.94 vram=8123.5 MB") {
+            Some(FairBenchLineEvent::Telemetry(s)) => {
+                assert_eq!(s.fps, Some(59.94));
+                assert_eq!(s.vram_mb, Some(8123.5));
+            }
+            other => panic!("expected telemetry, got {other:?}"),
+        }
+        // The world-entry line carries draws and elapsed seconds.
+        assert_eq!(
+            parse_fairbench_line("  In world after 12.5s (draws=4521, fps=60)"),
+            Some(FairBenchLineEvent::Telemetry(LiveTelemetrySample {
+                fps: Some(60.0),
+                vram_mb: None,
+                draws: Some(4521),
+                in_world_secs: Some(12.5),
+            }))
+        );
+    }
+
+    #[test]
+    fn parse_fairbench_line_extracts_terminal_markers() {
+        assert_eq!(
+            parse_fairbench_line("FAIRBENCH_SCRUB_FAILED=run-2026-001"),
+            Some(FairBenchLineEvent::ScrubFailed("run-2026-001".to_string()))
+        );
+        // Prefixed / joined-tail scrub markers stop at the run id token.
+        assert_eq!(
+            parse_fairbench_line("12:00:01 FAIRBENCH_SCRUB_FAILED=run1 | tail"),
+            Some(FairBenchLineEvent::ScrubFailed("run1".to_string()))
+        );
+        // Cancelled directories may contain spaces and stay whole.
+        assert_eq!(
+            parse_fairbench_line(r"FAIRBENCH_CANCELLED=C:\Users\A\failed runs\run1"),
+            Some(FairBenchLineEvent::Cancelled(
+                r"C:\Users\A\failed runs\run1".to_string()
+            ))
+        );
+        assert_eq!(
+            parse_fairbench_line(r#"FAIRBENCH_CANCELLED="C:\runs\a""#),
+            Some(FairBenchLineEvent::Cancelled(r"C:\runs\a".to_string()))
+        );
+        assert_eq!(parse_fairbench_line("FAIRBENCH_SCRUB_FAILED="), None);
+        assert_eq!(parse_fairbench_line("FAIRBENCH_CANCELLED=  "), None);
+    }
+
+    #[test]
+    fn parse_fairbench_line_ignores_non_telemetry_lines() {
+        assert_eq!(parse_fairbench_line("no marker here"), None);
+        assert_eq!(
+            parse_fairbench_line(r"FAIRBENCH_ZIP=C:\runs\a.zip"),
+            None
+        );
+        // Non-numeric fps and non-boundary `xfps=` do not count.
+        assert_eq!(parse_fairbench_line("Telemetry fps=abc"), None);
+        assert_eq!(parse_fairbench_line("xfps=60"), None);
+        // draws without fps/vram is not a telemetry event on its own.
+        assert_eq!(parse_fairbench_line("draws=4521"), None);
+    }
+
+    #[test]
+    fn live_telemetry_merge_keeps_last_values_and_formats() {
+        let mut sample = LiveTelemetrySample::default();
+        assert!(!sample.has_any());
+        assert_eq!(live_telemetry_line(&sample), "");
+        sample.merge(LiveTelemetrySample {
+            fps: Some(144.0),
+            vram_mb: Some(8123.0),
+            draws: None,
+            in_world_secs: None,
+        });
+        assert_eq!(live_telemetry_line(&sample), "fps=144 vram=8123 MB");
+        // A partial in-world sample overwrites fps and adds draws but
+        // keeps the last vram.
+        sample.merge(LiveTelemetrySample {
+            fps: Some(60.0),
+            vram_mb: None,
+            draws: Some(4521),
+            in_world_secs: Some(12.5),
+        });
+        assert_eq!(sample.in_world_secs, Some(12.5));
+        assert_eq!(
+            live_telemetry_line(&sample),
+            "fps=60 vram=8123 MB draws=4521"
+        );
+        // Fractional values drop trailing zeros.
+        let fractional = LiveTelemetrySample {
+            fps: Some(59.9),
+            vram_mb: None,
+            draws: None,
+            in_world_secs: None,
+        };
+        assert_eq!(live_telemetry_line(&fractional), "fps=59.9");
+    }
+
+    #[test]
+    fn fairbench_run_tail_applies_events_last_marker_wins() {
+        let mut tail = FairBenchRunTail::default();
+        tail.apply(FairBenchLineEvent::Telemetry(LiveTelemetrySample {
+            fps: Some(144.0),
+            vram_mb: Some(8123.0),
+            draws: None,
+            in_world_secs: None,
+        }));
+        tail.apply(FairBenchLineEvent::ScrubFailed("run1".to_string()));
+        tail.apply(FairBenchLineEvent::ScrubFailed("run2".to_string()));
+        tail.apply(FairBenchLineEvent::Cancelled(
+            r"C:\runs\cancelled".to_string(),
+        ));
+        assert_eq!(tail.telemetry.fps, Some(144.0));
+        assert_eq!(tail.telemetry.vram_mb, Some(8123.0));
+        assert_eq!(tail.scrub_failed.as_deref(), Some("run2"));
+        assert_eq!(tail.cancelled.as_deref(), Some(r"C:\runs\cancelled"));
     }
 
     #[test]
