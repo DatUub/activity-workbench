@@ -268,6 +268,9 @@ impl AppState {
                     *pid = None
                 }
                 let _ = errors.join();
+                if let Err(reason) = flight.cleanup_after_exit() {
+                    push_shared_line(&log, reason);
+                }
                 if cancel.load(Ordering::SeqCst) {
                     return Err("Cancelled".into());
                 }

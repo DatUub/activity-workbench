@@ -21,6 +21,7 @@ fn native_camera_flight() {
     let mut flight = Flight::prepare(&home, &exe, &settings, "series-s", &mut |s| println!("{s}"))
         .expect("flight preparation");
     let status = flight.command.status().expect("start camera flight");
+    flight.cleanup_after_exit().expect("remove temporary plugin");
     let result = flight.finish(status.success()).expect("read flight");
     println!("{} {}", result.dir.display(), result.label());
     assert!(!result.envelope.ranking_eligible);

@@ -109,6 +109,9 @@ pub struct FlightResult {
     pub console: String,
     pub build: String,
     pub envelope: ScoredEnvelope,
+    /// Diagnostic from the local build log only. Never part of a receipt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_error: Option<String>,
     #[serde(default)]
     pub claim: Option<(i64, i64)>,
     #[serde(default)]
@@ -174,7 +177,11 @@ impl FlightResult {
                 .as_ref()
                 .and_then(|f| f.reason.clone().or(f.code.clone()))
                 .unwrap_or_default();
-            if reason.contains("Windows load counters") {
+            if let Some(code) = &self.gpu_error {
+                format!(
+                    "The build lost its GPU device ({code}). See victory.log in the flight folder."
+                )
+            } else if reason.contains("Windows load counters") {
                 "Windows CPU/GPU counters are unavailable. Check Windows performance counters before retrying.".into()
             } else {
                 reason
@@ -205,6 +212,48 @@ pub fn flights(home: &Path) -> Vec<FlightResult> {
     }
     out.sort_by(|a, b| b.dir.cmp(&a.dir));
     out
+}
+
+fn gpu_device_error(log: &Path) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = fs::File::open(log).ok()?;
+    let start = file.metadata().ok()?.len().saturating_sub(1024 * 1024);
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut tail = Vec::new();
+    file.take(1024 * 1024).read_to_end(&mut tail).ok()?;
+    let text = String::from_utf8_lossy(&tail).to_ascii_uppercase();
+    ["0x887A0006", "0x887A0007", "0x887A0005"]
+        .into_iter()
+        .find(|code| text.contains(&code.to_ascii_uppercase()))
+        .map(str::to_owned)
+}
+
+// VIrage 0.7.2 attempts to remove its temporary mod before stopping the
+// game. Windows can still have it open. After the runner exits, retry
+// only the exact file added by this launch, using the trusted command
+// path rather than a path supplied by the report.
+fn cleanup_loader(mods: &Path, report: &serde_json::Value, pin: &str) -> std::io::Result<()> {
+    let history = &report["launch"]["mods_dir"];
+    let Some(recorded) = history["path"].as_str() else {
+        return Ok(());
+    };
+    let Some(before) = history["present"].as_array() else {
+        return Ok(());
+    };
+    if Path::new(recorded) != mods
+        || before.iter().any(|name| {
+            name.as_str()
+                .is_some_and(|s| s.eq_ignore_ascii_case("virage.dll"))
+        })
+        || history["added"] != serde_json::json!(["virage.dll"])
+    {
+        return Ok(());
+    }
+    let file = mods.join("virage.dll");
+    if file.is_symlink() || !file.is_file() || sha256_file(&file)? != pin {
+        return Ok(());
+    }
+    fs::remove_file(file)
 }
 
 impl Flight {
@@ -327,6 +376,38 @@ impl Flight {
         })
     }
 
+    pub fn cleanup_after_exit(&self) -> Result<(), String> {
+        let mut args = self.command.get_args();
+        let Some(mods) = args
+            .find(|arg| *arg == "--mods-dir")
+            .and_then(|_| args.next())
+        else {
+            return Ok(());
+        };
+        let mods = Path::new(mods);
+        if !mods.join("virage.dll").is_file() {
+            return Ok(());
+        }
+        const PIN: &str = "d056ef20bbcfb06b089aa4f17c70968a00d643c44bde067cbc28a6250576cca5";
+        for folder in fs::read_dir(&self.dir)
+            .map_err(|e| e.to_string())?
+            .flatten()
+        {
+            let Ok(data) = fs::read(folder.path().join("run.json")) else {
+                continue;
+            };
+            if let Ok(report) = serde_json::from_slice(&data) {
+                cleanup_loader(mods, &report, PIN).map_err(|e| {
+                    format!(
+                        "Could not remove the temporary camera plugin in {}. {e}",
+                        mods.display()
+                    )
+                })?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn finish(&self, success: bool) -> Result<FlightResult, String> {
         let roots: Vec<_> = fs::read_dir(&self.dir)
             .map_err(|e| e.to_string())?
@@ -364,10 +445,73 @@ impl Flight {
             build: self.build.clone(),
             claim: None,
             sent: false,
+            gpu_error: if run.status == Virage072Status::Complete {
+                None
+            } else {
+                gpu_device_error(&roots[0].join("victory.log"))
+            },
             envelope: convert_virage072_run(&run, &virage_0_7_2_pin(), None)
                 .map_err(|e| e.to_string())?,
         };
         result.save()?;
         Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cleanup_is_scoped_to_the_known_plugin_and_this_launch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("virage.dll");
+        fs::write(&path, b"verified plugin fixture").unwrap();
+        let hash = sha256_file(&path).unwrap();
+        let mut report = serde_json::json!({"launch":{"mods_dir":{
+            "path":tmp.path(), "present":[], "added":["virage.dll"]
+        }}});
+        cleanup_loader(tmp.path(), &report, "different").unwrap();
+        assert!(path.exists());
+        report["launch"]["mods_dir"]["present"] = serde_json::json!(["Virage.DLL"]);
+        cleanup_loader(tmp.path(), &report, &hash).unwrap();
+        assert!(path.exists());
+        report["launch"]["mods_dir"]["present"] = serde_json::json!(["unrelated.dll"]);
+        cleanup_loader(tmp.path(), &report, &hash).unwrap();
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn device_hang_takes_precedence_over_secondary_counter_timeout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("raw");
+        fs::create_dir(&dir).unwrap();
+        fs::write(
+            dir.join("run.json"),
+            serde_json::json!({
+                "status":"failed","track_sha256":VIRAGE_0_7_2_TRACK_SHA256,
+                "reason":"Windows load counters stopped responding","failure":{"code":"tooling"}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let flight = Flight {
+            command: Command::new("unused"),
+            dir: tmp.path().to_owned(),
+            build: "mothercore".into(),
+            console: "S".into(),
+        };
+        assert!(flight.finish(false).unwrap().label().contains("counters"));
+        fs::write(
+            dir.join("victory.log"),
+            b"0x887A0005 device removed: 0x887A0006",
+        )
+        .unwrap();
+        let result = flight.finish(false).unwrap();
+        assert!(result.label().contains("0x887A0006"));
+        assert_eq!(
+            result.envelope.failure.unwrap().reason.as_deref(),
+            Some("Windows load counters stopped responding")
+        );
     }
 }
