@@ -10,10 +10,10 @@
 //! and gated again before any UI task is spawned).
 
 use std::collections::{BTreeSet, VecDeque};
-use std::io::{BufRead, BufReader, Cursor, Read};
+use std::io::{BufRead, BufReader, Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Once, OnceLock};
 
 use iced::widget::{
     button, checkbox, column, container, pick_list, row, scrollable, space, text, text_input,
@@ -48,6 +48,15 @@ enum ToastKind {
     Success,
     Warning,
     Error,
+}
+
+fn toast_kind_label(kind: ToastKind) -> &'static str {
+    match kind {
+        ToastKind::Info => "info",
+        ToastKind::Success => "success",
+        ToastKind::Warning => "warn",
+        ToastKind::Error => "error",
+    }
 }
 
 fn toast_colors(kind: ToastKind) -> (Color, Color) {
@@ -146,6 +155,7 @@ enum Message {
     ToggleSetting(SettingToggle, bool),
     ToggleAdvanced,
     ToggleActivityLog,
+    OpenLogFolder,
     PairCodeChanged(String),
     ApiBaseUrlChanged(String),
     DeviceLabelChanged(String),
@@ -283,7 +293,170 @@ fn now_hms() -> String {
     chrono::Local::now().format("%H:%M:%S").to_string()
 }
 
-/// Parity-auditor writes dirty bundles to `<app_data_dir>/dirty/`.
+/// Maximum size of `workbench.log` before it rotates to `workbench.log.1`.
+const LOG_MAX_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Resolve the directory holding `workbench.log` (pure, for tests).
+/// A non-empty override wins; otherwise `logs/` under the portable
+/// base directory (see `Settings::app_data_dir`).
+fn resolve_workbench_log_dir(override_dir: Option<&str>, base_dir: &Path) -> PathBuf {
+    if let Some(dir) = override_dir {
+        let dir = dir.trim();
+        if !dir.is_empty() {
+            return PathBuf::from(dir);
+        }
+    }
+    base_dir.join("logs")
+}
+
+/// Directory for the persistent Workbench log:
+/// `$ACTIVITY_WORKBENCH_LOG_DIR` when set, else `<portable base>/logs`.
+fn workbench_log_dir() -> PathBuf {
+    let override_dir = std::env::var("ACTIVITY_WORKBENCH_LOG_DIR").ok();
+    resolve_workbench_log_dir(override_dir.as_deref(), &Settings::app_data_dir())
+}
+
+fn workbench_log_path_under(log_dir: &Path) -> PathBuf {
+    log_dir.join("workbench.log")
+}
+
+fn workbench_log_path() -> PathBuf {
+    workbench_log_path_under(&workbench_log_dir())
+}
+
+fn rotated_log_path(path: &Path) -> PathBuf {
+    let mut rotated = path.as_os_str().to_owned();
+    rotated.push(".1");
+    PathBuf::from(rotated)
+}
+
+/// Rotate `path` to `path.1` (replacing any previous `.1`) when it is
+/// larger than `max_bytes`. Errors are returned for the caller to
+/// swallow/record, never panicked on.
+fn rotate_log_if_needed(path: &Path, max_bytes: u64) -> Result<(), String> {
+    match std::fs::metadata(path) {
+        Ok(meta) if meta.len() > max_bytes => {
+            let rotated = rotated_log_path(path);
+            match std::fs::remove_file(&rotated) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(format!("remove old rotated log {}: {e}", rotated.display()))
+                }
+            }
+            std::fs::rename(path, &rotated).map_err(|e| {
+                format!(
+                    "rotate log {} -> {}: {e}",
+                    path.display(),
+                    rotated.display()
+                )
+            })
+        }
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("stat log {}: {e}", path.display())),
+    }
+}
+
+/// Append one UTF-8 line (plus a trailing newline when absent) to
+/// `path`, creating parent directories and rotating first when the
+/// existing file exceeds `max_bytes`.
+fn append_log_line_to_file_with_limit(
+    path: &Path,
+    line: &str,
+    max_bytes: u64,
+) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("create log dir {}: {e}", parent.display()))?;
+        }
+    }
+    rotate_log_if_needed(path, max_bytes)?;
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .map_err(|e| format!("open log {}: {e}", path.display()))?;
+    file.write_all(line.as_bytes())
+        .map_err(|e| format!("write log {}: {e}", path.display()))?;
+    if !line.ends_with('\n') {
+        file.write_all(b"\n")
+            .map_err(|e| format!("write log {}: {e}", path.display()))?;
+    }
+    Ok(())
+}
+
+fn append_log_line_to_file(path: &Path, line: &str) -> Result<(), String> {
+    append_log_line_to_file_with_limit(path, line, LOG_MAX_BYTES)
+}
+
+/// `workbench.latest.log` beside a history log path: same directory,
+/// truncated fresh on each launch and appended for that session.
+fn latest_log_path_for(log_path: &Path) -> PathBuf {
+    match log_path.parent() {
+        Some(parent) => parent.join("workbench.latest.log"),
+        None => PathBuf::from("workbench.latest.log"),
+    }
+}
+
+/// Append without rotation (the latest-session file).
+fn append_latest_log_line(path: &Path, line: &str) -> Result<(), String> {
+    append_log_line_to_file_with_limit(path, line, u64::MAX)
+}
+
+/// Start the latest-session file fresh: create parent directories and
+/// truncate any previous session's lines.
+fn truncate_latest_log_file(path: &Path) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("create log dir {}: {e}", parent.display()))?;
+        }
+    }
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(path)
+        .map_err(|e| format!("truncate latest log {}: {e}", path.display()))?;
+    Ok(())
+}
+
+static PANIC_HOOK_ONCE: Once = Once::new();
+static PANIC_LOG_PATH: OnceLock<PathBuf> = OnceLock::new();
+
+/// Install the panic hook once: append `PANIC <payload>` + location to
+/// the log file, then chain to the previously installed hook. All I/O
+/// failures are swallowed so a panic can never cascade into a second one.
+fn install_panic_hook(log_path: PathBuf) {
+    PANIC_HOOK_ONCE.call_once(|| {
+        let _ = PANIC_LOG_PATH.set(log_path);
+        let previous_hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
+                s.to_string()
+            } else if let Some(s) = info.payload().downcast_ref::<String>() {
+                s.clone()
+            } else {
+                "unknown panic payload".to_string()
+            };
+            let location = info
+                .location()
+                .map(|loc| format!("{}:{}:{}", loc.file(), loc.line(), loc.column()))
+                .unwrap_or_else(|| "unknown location".to_string());
+            let line = format!("{} [error] PANIC {payload} at {location}", now_hms());
+            if let Some(path) = PANIC_LOG_PATH.get() {
+                let _ = append_log_line_to_file(path, &line);
+                let latest = latest_log_path_for(path);
+                let _ = append_latest_log_line(&latest, &line);
+            }
+            previous_hook(info);
+        }));
+    });
+}
+
+/// Parity-auditor writes dirty bundles to `<portable base>/dirty/`.
 fn dirty_dir() -> PathBuf {
     Settings::app_data_dir().join("dirty")
 }
@@ -881,6 +1054,31 @@ fn open_source_file(rel: &str) -> Result<String, String> {
     Ok(format!("opened {rel}"))
 }
 
+/// Folder containing `log_path` (its parent), falling back to the
+/// resolved log directory when the path has no usable parent.
+fn log_folder_for(log_path: &Path) -> PathBuf {
+    match log_path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+        _ => workbench_log_dir(),
+    }
+}
+
+/// Open the logs folder with the platform file manager. Create-dir
+/// and spawn failures become `Err` strings for a warning toast; this
+/// never panics.
+fn open_log_folder(dir: &Path) -> Result<String, String> {
+    std::fs::create_dir_all(dir)
+        .map_err(|e| format!("create log folder {}: {e}", dir.display()))?;
+    #[cfg(windows)]
+    let spawned = Command::new("explorer.exe").arg(dir).spawn();
+    #[cfg(target_os = "macos")]
+    let spawned = Command::new("open").arg(dir).spawn();
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    let spawned = Command::new("xdg-open").arg(dir).spawn();
+    spawned.map_err(|e| format!("failed to open log folder {}: {e}", dir.display()))?;
+    Ok(format!("opened log folder {}", dir.display()))
+}
+
 fn file_drop_filter(
     event: iced::Event,
     _status: iced::event::Status,
@@ -937,6 +1135,9 @@ struct AppState {
     fairbench_pid: Arc<Mutex<Option<u32>>>,
     fairbench_log_buffer: Arc<Mutex<VecDeque<String>>>,
     log_lines: VecDeque<String>,
+    log_path: PathBuf,
+    latest_log_path: PathBuf,
+    log_write_warned: bool,
     toast: Option<(ToastKind, String)>,
     now_unix: i64,
     kit_path_override_text: String,
@@ -947,6 +1148,12 @@ struct AppState {
 
 impl AppState {
     fn boot() -> (Self, Task<Message>) {
+        Self::boot_with_log_path(workbench_log_path())
+    }
+
+    fn boot_with_log_path(log_path: PathBuf) -> (Self, Task<Message>) {
+        install_panic_hook(log_path.clone());
+        let latest_log_path = latest_log_path_for(&log_path);
         let settings_path = Settings::default_path();
         let (settings, settings_warning) = Settings::load_from_with_warning(&settings_path);
         let queue = DraftQueue::new(DraftQueue::default_dir());
@@ -995,6 +1202,9 @@ impl AppState {
             fairbench_pid: Arc::new(Mutex::new(None)),
             fairbench_log_buffer: Arc::new(Mutex::new(VecDeque::new())),
             log_lines: VecDeque::new(),
+            log_path: log_path.clone(),
+            latest_log_path,
+            log_write_warned: false,
             toast: None,
             now_unix: chrono::Utc::now().timestamp(),
             kit_path_override_text: kit_override_text,
@@ -1002,6 +1212,16 @@ impl AppState {
             idle_gpu_text,
             idle_timeout_text,
         };
+        // Fresh latest-session file for this launch; a failure here
+        // surfaces through the warn-once path on the startup append.
+        let _ = truncate_latest_log_file(&state.latest_log_path);
+        let startup_line = format!(
+            "{} [info] workbench started, settings={}, log={}",
+            now_hms(),
+            state.settings_path.display(),
+            state.log_path.display()
+        );
+        state.push_log_line(startup_line);
         if let Some(w) = state.settings_warning.clone() {
             state.log(ToastKind::Warning, w);
         }
@@ -1049,13 +1269,50 @@ impl AppState {
     fn log(&mut self, kind: ToastKind, msg: impl Into<String>) {
         let m = msg.into();
         self.toast = Some((kind, m.clone()));
-        self.push_log_line(format!("{} {m}", now_hms()));
+        self.push_log_line(format!(
+            "{} [{}] {m}",
+            now_hms(),
+            toast_kind_label(kind)
+        ));
+    }
+
+    fn trim_log_lines(&mut self) {
+        while self.log_lines.len() > 100 {
+            self.log_lines.pop_front();
+        }
     }
 
     fn push_log_line(&mut self, line: String) {
-        self.log_lines.push_back(line);
-        while self.log_lines.len() > 100 {
-            self.log_lines.pop_front();
+        self.log_lines.push_back(line.clone());
+        self.trim_log_lines();
+        // Persistent copies are best-effort and prompt: each append
+        // opens, writes, and closes the file, so lines land on disk
+        // immediately (useful even if the app later crashes). The
+        // history file rotates at 2 MiB; the latest-session file
+        // never rotates. Failures are swallowed (never crash the UI)
+        // and surfaced once in the in-memory panel only.
+        let history_result = append_log_line_to_file(&self.log_path, &line);
+        let latest_result = append_latest_log_line(&self.latest_log_path, &line);
+        let failure = match (history_result, latest_result) {
+            (Ok(()), Ok(())) => None,
+            (Err(e), Ok(())) => Some(format!("history log {}: {e}", self.log_path.display())),
+            (Ok(()), Err(e)) => {
+                Some(format!("latest log {}: {e}", self.latest_log_path.display()))
+            }
+            (Err(history_err), Err(latest_err)) => Some(format!(
+                "history log {}: {history_err}; latest log {}: {latest_err}",
+                self.log_path.display(),
+                self.latest_log_path.display()
+            )),
+        };
+        if let Some(detail) = failure {
+            if !self.log_write_warned {
+                self.log_write_warned = true;
+                let warning =
+                    format!("{} [warn] persistent log write failed: {detail}", now_hms());
+                self.log_lines.push_back(warning);
+                self.trim_log_lines();
+            }
         }
     }
 
@@ -2129,6 +2386,15 @@ impl AppState {
                 self.activity_log_open = !self.activity_log_open;
                 Task::none()
             }
+            Message::OpenLogFolder => {
+                let dir = log_folder_for(&self.log_path);
+                // Spawn failures land in ExternalLinkResult as a
+                // warning toast; the UI never crashes on them.
+                Task::perform(
+                    blocking(move || open_log_folder(&dir)),
+                    Message::ExternalLinkResult,
+                )
+            }
             Message::PairCodeChanged(v) => {
                 self.pair_code = v;
                 Task::none()
@@ -2377,8 +2643,15 @@ impl AppState {
         } else {
             "Activity Log [+]".to_string()
         };
-        main = main.push(button(text(log_button_label)).on_press(Message::ToggleActivityLog));
+        main = main.push(
+            row![
+                button(text(log_button_label)).on_press(Message::ToggleActivityLog),
+                button(text("Open log folder")).on_press(Message::OpenLogFolder),
+            ]
+            .spacing(8),
+        );
         if self.activity_log_open {
+            main = main.push(text(format!("log file: {}", self.log_path.display())).size(11));
             let mut log_col = column![].spacing(2).width(Length::Fill);
             if self.log_lines.is_empty() {
                 log_col = log_col.push(text("No activity yet."));
@@ -2929,7 +3202,7 @@ impl AppState {
         if self.dirty_runs.is_empty() {
             list = list.push(text(
                 "No dirty parity bundles or failed runs found. Dirty bundles are written to \
-                 <app-data>/dirty/*_DIRTY-PARITY.7z by parity-auditor (no .ready marker); \
+                 <program folder>/dirty/*_DIRTY-PARITY.7z by parity-auditor (no .ready marker); \
                  failed runs are listed from local failed_runs folders when present.",
             ));
         }
@@ -3285,6 +3558,7 @@ impl AppState {
             );
         }
         col = col.push(text(format!("settings file: {}", self.settings_path.display())).size(12));
+        col = col.push(text(format!("log file: {}", self.log_path.display())).size(12));
         scrollable(col.width(Length::Fill).padding(4))
             .height(Length::Fill)
             .width(Length::Fill)
@@ -3850,9 +4124,220 @@ mod tests {
         assert_eq!(parse_idle_timeout_sec("abc"), None);
         assert_eq!(parse_idle_timeout_sec("-5"), None);
     }
+
+    fn temp_log_test_dir(label: &str) -> PathBuf {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "activity-workbench-log-test-{label}-{}-{nanos}-{n}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn workbench_log_dir_resolution_prefers_override_then_portable_base() {
+        let base = Path::new("/opt/activity-workbench");
+        assert_eq!(
+            resolve_workbench_log_dir(Some("/portable/logs"), base),
+            PathBuf::from("/portable/logs")
+        );
+        // Blank overrides are ignored; the log dir is `<base>/logs`,
+        // the same portable base `Settings::app_data_dir` resolves.
+        assert_eq!(
+            resolve_workbench_log_dir(Some("  "), base),
+            base.join("logs")
+        );
+        assert_eq!(resolve_workbench_log_dir(None, base), base.join("logs"));
+        assert_eq!(
+            workbench_log_path_under(Path::new("/opt/activity-workbench/logs")),
+            PathBuf::from("/opt/activity-workbench/logs/workbench.log")
+        );
+        assert_eq!(
+            log_folder_for(Path::new("/opt/activity-workbench/logs/workbench.log")),
+            PathBuf::from("/opt/activity-workbench/logs")
+        );
+        assert_eq!(LOG_MAX_BYTES, 2 * 1024 * 1024);
+        assert_eq!(
+            rotated_log_path(Path::new("/x/logs/workbench.log")),
+            PathBuf::from("/x/logs/workbench.log.1")
+        );
+    }
+
+    #[test]
+    fn append_log_line_creates_parent_dirs_and_appends() {
+        let dir = temp_log_test_dir("append");
+        let path = dir.join("nested").join("logs").join("workbench.log");
+        append_log_line_to_file(&path, "first line").unwrap();
+        append_log_line_to_file(&path, "second ünïcode").unwrap();
+        append_log_line_to_file(&path, "third\n").unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text, "first line\nsecond ünïcode\nthird\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn append_log_line_rotates_over_limit_replacing_old_rotated() {
+        let dir = temp_log_test_dir("rotate");
+        let path = dir.join("logs").join("workbench.log");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        // Exactly at the limit does not rotate (rotation is size > limit).
+        std::fs::write(&path, "12345").unwrap();
+        append_log_line_to_file_with_limit(&path, "at-limit", 5).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "12345at-limit\n");
+        assert!(!rotated_log_path(&path).exists());
+
+        // Over the limit: previous `.1` is replaced by the rotated file.
+        std::fs::write(&path, "0123456789ABCDEF").unwrap();
+        std::fs::write(rotated_log_path(&path), "stale rotated").unwrap();
+        append_log_line_to_file_with_limit(&path, "fresh", 5).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "fresh\n");
+        assert_eq!(
+            std::fs::read_to_string(rotated_log_path(&path)).unwrap(),
+            "0123456789ABCDEF"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_log_folder_create_failure_is_an_error_not_a_panic() {
+        // A regular file where the logs directory must be created
+        // fails before any file-manager spawn is attempted.
+        let dir = temp_log_test_dir("openfolder");
+        let blocker = dir.join("blocker");
+        std::fs::write(&blocker, "not a directory").unwrap();
+        let result = open_log_folder(&blocker.join("logs"));
+        let err = result.expect_err("creating the folder under a file must fail");
+        assert!(err.contains("create log folder"), "err={err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn app_state_log_writes_startup_toast_and_raw_lines_to_temp_log() {
+        let dir = temp_log_test_dir("appstate");
+        let log_path = dir.join("logs").join("workbench.log");
+        let (mut state, _task) = AppState::boot_with_log_path(log_path.clone());
+        state.log(ToastKind::Warning, "hello toast");
+        state.push_log_line("12:00:00 raw runner stdout".to_string());
+
+        assert!(
+            state
+                .log_lines
+                .iter()
+                .any(|l| l.contains("[warn] hello toast")),
+            "log_lines={:?}",
+            state.log_lines
+        );
+        assert!(
+            state.log_lines.iter().any(|l| l.contains("raw runner stdout")),
+            "log_lines={:?}",
+            state.log_lines
+        );
+
+        let text = std::fs::read_to_string(&log_path).unwrap();
+        assert!(text.contains("workbench started, settings="), "log={text}");
+        assert!(
+            text.contains(&format!("log={}", log_path.display())),
+            "log={text}"
+        );
+        assert!(text.contains("[warn] hello toast"), "log={text}");
+        assert!(text.contains("12:00:00 raw runner stdout"), "log={text}");
+
+        // The latest-session file receives the same lines.
+        let latest_path = latest_log_path_for(&log_path);
+        let latest = std::fs::read_to_string(&latest_path).unwrap();
+        assert!(
+            latest.contains("workbench started, settings="),
+            "latest={latest}"
+        );
+        assert!(latest.contains("[warn] hello toast"), "latest={latest}");
+        assert!(
+            latest.contains("12:00:00 raw runner stdout"),
+            "latest={latest}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn latest_log_path_and_truncate_start_fresh() {
+        assert_eq!(
+            latest_log_path_for(Path::new("/opt/activity-workbench/logs/workbench.log")),
+            PathBuf::from("/opt/activity-workbench/logs/workbench.latest.log")
+        );
+        assert_eq!(
+            latest_log_path_for(Path::new("workbench.log")),
+            PathBuf::from("workbench.latest.log")
+        );
+        let dir = temp_log_test_dir("latesttruncate");
+        let path = dir.join("logs").join("workbench.latest.log");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "old session\n").unwrap();
+        truncate_latest_log_file(&path).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
+        append_latest_log_line(&path, "new session").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new session\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn latest_log_truncates_on_each_launch_while_history_keeps_all_sessions() {
+        let dir = temp_log_test_dir("latestlaunch");
+        let log_path = dir.join("logs").join("workbench.log");
+        let latest_path = latest_log_path_for(&log_path);
+        let (mut first, _task1) = AppState::boot_with_log_path(log_path.clone());
+        first.log(ToastKind::Info, "session one");
+        let latest1 = std::fs::read_to_string(&latest_path).unwrap();
+        assert!(latest1.contains("session one"), "latest={latest1}");
+
+        let (mut second, _task2) = AppState::boot_with_log_path(log_path.clone());
+        second.push_log_line("session two raw".to_string());
+        let latest2 = std::fs::read_to_string(&latest_path).unwrap();
+        assert!(latest2.contains("session two raw"), "latest={latest2}");
+        assert!(!latest2.contains("session one"), "latest={latest2}");
+
+        let history = std::fs::read_to_string(&log_path).unwrap();
+        assert!(history.contains("session one"), "history={history}");
+        assert!(history.contains("session two raw"), "history={history}");
+        assert_eq!(history.matches("workbench started").count(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn app_state_log_write_failure_warns_once_in_memory_only() {
+        let dir = temp_log_test_dir("warnonce");
+        // A regular file where the logs directory must be created makes
+        // every append fail without panicking.
+        let blocker = dir.join("blocker");
+        std::fs::write(&blocker, "not a directory").unwrap();
+        let log_path = blocker.join("logs").join("workbench.log");
+        let (mut state, _task) = AppState::boot_with_log_path(log_path);
+        state.log(ToastKind::Error, "after failure");
+        state.push_log_line("raw after failure".to_string());
+        let warnings = state
+            .log_lines
+            .iter()
+            .filter(|l| l.contains("persistent log write failed"))
+            .count();
+        assert_eq!(warnings, 1, "log_lines={:?}", state.log_lines);
+        assert!(
+            state
+                .log_lines
+                .iter()
+                .any(|l| l.contains("[error] after failure")),
+            "log_lines={:?}",
+            state.log_lines
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 fn main() -> iced::Result {
+    install_panic_hook(workbench_log_path());
     iced::application(AppState::boot, AppState::update, AppState::view)
         .title("actiVIty Workbench")
         .theme(Theme::Dark)

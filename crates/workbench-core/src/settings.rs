@@ -1,11 +1,15 @@
 //! Persistent opt-in settings.
 //!
-//! All four opt-in switches default `false`. Location:
-//! `%APPDATA%\activity-workbench\settings.json` on Windows,
-//! `~/.config/activity-workbench/settings.json` on Linux(xdg config).
+//! All four opt-in switches default `false`. Portable layout: the
+//! settings file and every other runtime artifact (`logs/`,
+//! `drafts/`, `dirty/`, `failed_runs/`) live in the program folder —
+//! the directory of the running executable, falling back to the
+//! current working directory. `ACTIVITY_WORKBENCH_HOME` overrides
+//! that base directory and `ACTIVITY_WORKBENCH_SETTINGS` overrides
+//! the settings file path directly.
 
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub const DEFAULT_API_BASE_URL: &str = "http://127.0.0.1:8765";
 
@@ -96,47 +100,70 @@ impl Default for Settings {
 }
 
 impl Settings {
-    /// Default settings path. Honours `ACTIVITY_WORKBENCH_SETTINGS` override
-    /// (used by tests and the CLI sandbox), otherwise the platform config dir.
-    pub fn default_path() -> PathBuf {
-        if let Ok(p) = std::env::var("ACTIVITY_WORKBENCH_SETTINGS") {
-            if !p.trim().is_empty() {
-                return PathBuf::from(p);
+    /// Resolve the portable base directory (pure, for tests): a
+    /// non-empty override (`ACTIVITY_WORKBENCH_HOME`) wins, then the
+    /// executable directory, then `cwd` (the caller passes `"."` when
+    /// no current directory is available).
+    pub fn portable_base_dir(
+        override_home: Option<&str>,
+        exe_dir: Option<&Path>,
+        cwd: &Path,
+    ) -> PathBuf {
+        if let Some(dir) = override_home {
+            let dir = dir.trim();
+            if !dir.is_empty() {
+                return PathBuf::from(dir);
             }
         }
-        if let Some(home) = std::env::var_os("ACTIVITY_WORKBENCH_HOME") {
-            return PathBuf::from(home).join("settings.json");
+        if let Some(dir) = exe_dir {
+            if !dir.as_os_str().is_empty() {
+                return dir.to_path_buf();
+            }
         }
-        let base = dirs::config_dir().unwrap_or_else(|| {
-            dirs::home_dir()
-                .unwrap_or_else(|| PathBuf::from("."))
-                .join(".config")
-        });
-        base.join("activity-workbench").join("settings.json")
+        cwd.to_path_buf()
+    }
+
+    /// Resolve the settings file path (pure, for tests): a non-empty
+    /// `ACTIVITY_WORKBENCH_SETTINGS` override wins, otherwise
+    /// `<base_dir>/settings.json`.
+    pub fn settings_path_with_overrides(
+        settings_override: Option<&str>,
+        base_dir: &Path,
+    ) -> PathBuf {
+        if let Some(path) = settings_override {
+            let path = path.trim();
+            if !path.is_empty() {
+                return PathBuf::from(path);
+            }
+        }
+        base_dir.join("settings.json")
+    }
+
+    /// Portable base directory for all Workbench runtime files
+    /// (`settings.json`, `logs/`, `drafts/`, `dirty/`,
+    /// `failed_runs/`): `$ACTIVITY_WORKBENCH_HOME` when set, else the
+    /// directory of the running executable, else the current working
+    /// directory (`"."` when that is unavailable too).
+    pub fn app_data_dir() -> PathBuf {
+        let override_home = std::env::var("ACTIVITY_WORKBENCH_HOME").ok();
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(|p| p.to_path_buf()));
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        Self::portable_base_dir(override_home.as_deref(), exe_dir.as_deref(), &cwd)
+    }
+
+    /// Default settings path: `$ACTIVITY_WORKBENCH_SETTINGS` when set,
+    /// otherwise `<portable base>/settings.json` (which honours
+    /// `$ACTIVITY_WORKBENCH_HOME` through `app_data_dir`).
+    pub fn default_path() -> PathBuf {
+        let settings_override = std::env::var("ACTIVITY_WORKBENCH_SETTINGS").ok();
+        Self::settings_path_with_overrides(settings_override.as_deref(), &Self::app_data_dir())
     }
 
     /// Explicit path override helper for tests.
     pub fn path_with_override(override_path: Option<PathBuf>) -> PathBuf {
         override_path.unwrap_or_else(Self::default_path)
-    }
-
-    pub fn app_data_dir() -> PathBuf {
-        if let Ok(p) = std::env::var("ACTIVITY_WORKBENCH_HOME") {
-            if !p.trim().is_empty() {
-                return PathBuf::from(p);
-            }
-        }
-        if let Some(settings_path) = std::env::var_os("ACTIVITY_WORKBENCH_SETTINGS") {
-            if let Some(parent) = PathBuf::from(settings_path).parent().map(|p| p.to_path_buf()) {
-                return parent;
-            }
-        }
-        let base = dirs::config_dir().unwrap_or_else(|| {
-            dirs::home_dir()
-                .unwrap_or_else(|| PathBuf::from("."))
-                .join(".config")
-        });
-        base.join("activity-workbench")
     }
 
     pub fn load() -> Self {
@@ -207,5 +234,83 @@ impl Settings {
 
     pub fn base_url_trimmed(&self) -> String {
         self.api_base_url.trim().trim_end_matches('/').to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn portable_base_dir_prefers_override_then_exe_dir_then_cwd() {
+        let exe_dir = Path::new("/opt/activity-workbench");
+        let cwd = Path::new("/home/tester/work");
+        assert_eq!(
+            Settings::portable_base_dir(Some("/portable/home"), Some(exe_dir), cwd),
+            PathBuf::from("/portable/home")
+        );
+        // Blank overrides are ignored.
+        assert_eq!(
+            Settings::portable_base_dir(Some("  "), Some(exe_dir), cwd),
+            exe_dir.to_path_buf()
+        );
+        assert_eq!(
+            Settings::portable_base_dir(None, Some(exe_dir), cwd),
+            exe_dir.to_path_buf()
+        );
+        assert_eq!(
+            Settings::portable_base_dir(None, None, cwd),
+            cwd.to_path_buf()
+        );
+        assert_eq!(
+            Settings::portable_base_dir(None, Some(Path::new("")), cwd),
+            cwd.to_path_buf()
+        );
+        assert_eq!(
+            Settings::portable_base_dir(None, None, Path::new(".")),
+            PathBuf::from(".")
+        );
+    }
+
+    #[test]
+    fn settings_path_prefers_override_then_base_settings_json() {
+        let base = Path::new("/opt/activity-workbench");
+        assert_eq!(
+            Settings::settings_path_with_overrides(Some("/tmp/tester/settings.json"), base),
+            PathBuf::from("/tmp/tester/settings.json")
+        );
+        assert_eq!(
+            Settings::settings_path_with_overrides(Some("  "), base),
+            base.join("settings.json")
+        );
+        assert_eq!(
+            Settings::settings_path_with_overrides(None, base),
+            base.join("settings.json")
+        );
+    }
+
+    #[test]
+    fn portable_runtime_layout_lives_under_the_base_dir() {
+        // A temp dir stands in for the program folder: every runtime
+        // artifact joins directly under the base, with no config-dir
+        // nesting in between.
+        let tmp = tempfile::tempdir().unwrap();
+        let base = Settings::portable_base_dir(tmp.path().to_str(), None, Path::new("/elsewhere"));
+        assert_eq!(base, tmp.path().to_path_buf());
+        assert_eq!(
+            base.join("settings.json"),
+            tmp.path().join("settings.json")
+        );
+        assert_eq!(
+            base.join("logs").join("workbench.log"),
+            tmp.path().join("logs").join("workbench.log")
+        );
+        assert_eq!(
+            base.join("logs").join("workbench.latest.log"),
+            tmp.path().join("logs").join("workbench.latest.log")
+        );
+        assert_eq!(base.join("dirty"), tmp.path().join("dirty"));
+        assert_eq!(base.join("failed_runs"), tmp.path().join("failed_runs"));
+        assert_eq!(base.join("drafts"), tmp.path().join("drafts"));
     }
 }

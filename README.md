@@ -31,8 +31,8 @@ cargo run --release -p workbench-cli -- draft build --input <run-dir-or-zip> --c
 ```
 
 Privacy defaults are opt-in, never opt-out. All four switches in
-`%APPDATA%\activity-workbench\settings.json` (Windows) /
-`~/.config/activity-workbench/settings.json` (Linux) default OFF:
+`settings.json` in the program folder (see **Logs & portable layout**
+below) default OFF:
 `connect_activity` (master switch; OFF means no socket is ever opened),
 `send_screenshots`, `auto_send_runs`, `check_github_updates`. Pairing
 additionally requires explicitly accepting the Transparency Screen.
@@ -57,3 +57,39 @@ scrubbed ZIP) by locating `activity-workbench-cli` in `target/release`,
 `-NoScrub` to opt out explicitly. Without `-NoScrub` the runner fails
 closed: if the CLI is missing or scrubbing fails, an unscrubbed ZIP is
 never mirrored and no `.ready` marker is written.
+
+## Logs & portable layout
+
+The Workbench is portable: all runtime files live in the program
+folder (the directory of the running executable, falling back to the
+current working directory when the executable path is unavailable):
+
+- `settings.json` — opt-in switches, pairing token, and UI settings
+- `logs/workbench.log` — the GUI's persistent Activity Log (full history)
+- `logs/workbench.latest.log` — the same lines for the current session only (truncated on each launch)
+- `drafts/` — the scrubbed draft queue
+- `dirty/` — dirty-parity bundles written by parity-auditor
+- `failed_runs/` — local failed-run folders listed in the Dirty tab
+
+Set `ACTIVITY_WORKBENCH_HOME` to relocate that whole layout,
+`ACTIVITY_WORKBENCH_SETTINGS` to override the settings file path
+directly, and `ACTIVITY_WORKBENCH_LOG_DIR` to redirect only the log
+directory (all three are also handy for tests). Parent directories
+are created automatically.
+
+The GUI automatically appends every Activity Log line to both
+`logs/workbench.log` and `logs/workbench.latest.log` under the
+program folder — no manual action needed. The history file rotates
+at 2 MiB; the latest file is truncated fresh on each launch and
+appended line-by-line (promptly flushed), so it stays useful even if
+the app crashes. The **Open log folder** button next to the
+Activity Log toggle opens that folder in the OS file manager, and
+the expanded Activity Log panel (and the Settings tab) shows the
+full log file path. Toast lines carry a timestamp and a level tag
+(`[info]`/`[warn]`/`[error]`/`[success]`); FairBench runner stdout
+lines keep their timestamp and raw text. Startup and panic lines
+(`PANIC <payload>` plus location) are recorded in both files too.
+When the history file exceeds 2 MiB it rotates to
+`workbench.log.1` (replacing the previous rotated file) before the
+next append. Log write failures never crash
+the UI; the first failure is shown once in the Activity Log panel.
