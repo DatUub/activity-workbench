@@ -27,7 +27,10 @@ use workbench_core::drafts::{
 };
 use workbench_core::gate_receipt::{display_status, GateEntryView, GATE_MANUAL_REVIEW_NOTE};
 use workbench_core::runs::{list_gate_runs, load_gate_run, GateRunListing, LoadedGateRun};
-use workbench_core::settings::Settings;
+use workbench_core::settings::{
+    Settings, DEFAULT_IDLE_TIMEOUT_SEC, DEFAULT_MAX_BACKGROUND_CPU_PCT,
+    DEFAULT_MAX_BACKGROUND_GPU_PCT,
+};
 use workbench_core::telemetry::HwProbeSnapshot;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,6 +70,7 @@ enum SettingToggle {
     Screenshots,
     AutoSend,
     GithubUpdates,
+    IdlePreflight,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -146,6 +150,9 @@ enum Message {
     ApiBaseUrlChanged(String),
     DeviceLabelChanged(String),
     KitPathOverrideChanged(String),
+    MaxBackgroundCpuPctChanged(String),
+    MaxBackgroundGpuPctChanged(String),
+    IdleTimeoutSecChanged(String),
     BrowseKitPath,
     FairbenchExeChanged(String),
     FairbenchConsoleChanged(String),
@@ -375,6 +382,104 @@ fn assignment_for_fairbench_run(
         .find(|a| a.console == console)
         .cloned()
         .or_else(|| assignments.first().cloned())
+}
+
+/// Upper bounds mirroring the kit script's `ValidateRange` attributes
+/// (`-MaxBackgroundCpuPct`/`-MaxBackgroundGpuPct` 0-100,
+/// `-IdleTimeoutSec` 0-3600).
+const MAX_IDLE_PCT: f64 = 100.0;
+const MAX_IDLE_TIMEOUT_SEC: u32 = 3600;
+
+/// Format a background-load percent for a text field or a launch arg
+/// (`15.0` -> `"15"`, `12.5` -> `"12.5"`).
+fn format_idle_pct(value: f64) -> String {
+    value.to_string()
+}
+
+/// Clamp a background-load percent into the kit script's 0-100 range.
+/// Non-finite values (only reachable via a hand-edited settings file)
+/// fall back to the supplied kit default.
+fn clamp_idle_pct(value: f64, default: f64) -> f64 {
+    if value.is_finite() {
+        value.clamp(0.0, MAX_IDLE_PCT)
+    } else {
+        default
+    }
+}
+
+/// Parse a percent text field; `None` keeps the last valid setting.
+fn parse_idle_pct(text: &str) -> Option<f64> {
+    let value: f64 = text.trim().parse().ok()?;
+    if value.is_finite() {
+        Some(value.clamp(0.0, MAX_IDLE_PCT))
+    } else {
+        None
+    }
+}
+
+/// Parse the idle-timeout seconds text field (clamped to the kit
+/// script's 0-3600 range); `None` keeps the last valid setting.
+fn parse_idle_timeout_sec(text: &str) -> Option<u32> {
+    let value: u32 = text.trim().parse().ok()?;
+    Some(value.min(MAX_IDLE_TIMEOUT_SEC))
+}
+
+/// Idle-preflight arguments for `run_fairbench.ps1`. Following the
+/// existing always-explicit `-ExePath`/`-Profile` style only for the
+/// mandatory pair, the optional idle settings are passed only when
+/// they differ from the kit defaults (on, CPU 15%, GPU 20%, 120s), so
+/// a default launch stays byte-identical for older kit copies.
+/// Disabling passes the canonical `-NoIdlePreflight` opt-out.
+fn idle_preflight_launch_args(settings: &Settings) -> Vec<String> {
+    let mut args = Vec::new();
+    if !settings.idle_preflight {
+        args.push("-NoIdlePreflight".to_string());
+    }
+    let cpu_pct = clamp_idle_pct(
+        settings.max_background_cpu_pct,
+        DEFAULT_MAX_BACKGROUND_CPU_PCT,
+    );
+    if cpu_pct != DEFAULT_MAX_BACKGROUND_CPU_PCT {
+        args.push("-MaxBackgroundCpuPct".to_string());
+        args.push(format_idle_pct(cpu_pct));
+    }
+    let gpu_pct = clamp_idle_pct(
+        settings.max_background_gpu_pct,
+        DEFAULT_MAX_BACKGROUND_GPU_PCT,
+    );
+    if gpu_pct != DEFAULT_MAX_BACKGROUND_GPU_PCT {
+        args.push("-MaxBackgroundGpuPct".to_string());
+        args.push(format_idle_pct(gpu_pct));
+    }
+    let timeout_sec = settings.idle_timeout_sec.min(MAX_IDLE_TIMEOUT_SEC);
+    if timeout_sec != DEFAULT_IDLE_TIMEOUT_SEC {
+        args.push("-IdleTimeoutSec".to_string());
+        args.push(timeout_sec.to_string());
+    }
+    args
+}
+
+/// Full PowerShell argument tail for a FairBench launch:
+/// `-ExecutionPolicy Bypass -File <script> -ExePath <exe>
+/// -Profile <profile>` plus any non-default idle-preflight args.
+fn fairbench_launch_args(
+    script: &Path,
+    exe: &str,
+    profile: &str,
+    settings: &Settings,
+) -> Vec<String> {
+    let mut args = vec![
+        "-ExecutionPolicy".to_string(),
+        "Bypass".to_string(),
+        "-File".to_string(),
+        script.display().to_string(),
+        "-ExePath".to_string(),
+        exe.to_string(),
+        "-Profile".to_string(),
+        profile.to_string(),
+    ];
+    args.extend(idle_preflight_launch_args(settings));
+    args
 }
 
 /// List dirty-parity bundles plus failed-run folders from local sources.
@@ -654,6 +759,9 @@ struct AppState {
     toast: Option<(ToastKind, String)>,
     now_unix: i64,
     kit_path_override_text: String,
+    idle_cpu_text: String,
+    idle_gpu_text: String,
+    idle_timeout_text: String,
 }
 
 impl AppState {
@@ -662,6 +770,9 @@ impl AppState {
         let (settings, settings_warning) = Settings::load_from_with_warning(&settings_path);
         let queue = DraftQueue::new(DraftQueue::default_dir());
         let kit_override_text = settings.kit_path_override.clone().unwrap_or_default();
+        let idle_cpu_text = format_idle_pct(settings.max_background_cpu_pct);
+        let idle_gpu_text = format_idle_pct(settings.max_background_gpu_pct);
+        let idle_timeout_text = settings.idle_timeout_sec.to_string();
         let mut state = Self {
             active_tab: Tab::AssignmentsRun,
             settings,
@@ -705,6 +816,9 @@ impl AppState {
             toast: None,
             now_unix: chrono::Utc::now().timestamp(),
             kit_path_override_text: kit_override_text,
+            idle_cpu_text,
+            idle_gpu_text,
+            idle_timeout_text,
         };
         if let Some(w) = state.settings_warning.clone() {
             state.log(ToastKind::Warning, w);
@@ -1015,19 +1129,13 @@ impl AppState {
             pid: None,
         });
         let script = kit_path.join("run_fairbench.ps1");
+        let launch_args = fairbench_launch_args(&script, &exe, profile, &self.settings);
         let log_buffer = self.fairbench_log_buffer.clone();
         let pid_slot = self.fairbench_pid.clone();
         Task::perform(
             blocking(move || -> Result<(bool, String, Option<String>), String> {
                 let spawned = Command::new("powershell")
-                    .arg("-ExecutionPolicy")
-                    .arg("Bypass")
-                    .arg("-File")
-                    .arg(&script)
-                    .arg("-ExePath")
-                    .arg(&exe)
-                    .arg("-Profile")
-                    .arg(profile)
+                    .args(&launch_args)
                     .stdout(Stdio::piped())
                     .stderr(Stdio::piped())
                     .spawn();
@@ -1774,6 +1882,7 @@ impl AppState {
                     SettingToggle::Screenshots => self.settings.send_screenshots = v,
                     SettingToggle::AutoSend => self.settings.auto_send_runs = v,
                     SettingToggle::GithubUpdates => self.settings.check_github_updates = v,
+                    SettingToggle::IdlePreflight => self.settings.idle_preflight = v,
                 }
                 self.save_settings();
                 Task::none()
@@ -1806,6 +1915,30 @@ impl AppState {
                 self.kit_path_override_text = v.clone();
                 self.settings.kit_path_override = Some(v);
                 self.save_settings();
+                Task::none()
+            }
+            Message::MaxBackgroundCpuPctChanged(v) => {
+                self.idle_cpu_text = v.clone();
+                if let Some(pct) = parse_idle_pct(&v) {
+                    self.settings.max_background_cpu_pct = pct;
+                    self.save_settings();
+                }
+                Task::none()
+            }
+            Message::MaxBackgroundGpuPctChanged(v) => {
+                self.idle_gpu_text = v.clone();
+                if let Some(pct) = parse_idle_pct(&v) {
+                    self.settings.max_background_gpu_pct = pct;
+                    self.save_settings();
+                }
+                Task::none()
+            }
+            Message::IdleTimeoutSecChanged(v) => {
+                self.idle_timeout_text = v.clone();
+                if let Some(secs) = parse_idle_timeout_sec(&v) {
+                    self.settings.idle_timeout_sec = secs;
+                    self.save_settings();
+                }
                 Task::none()
             }
             Message::BrowseKitPath => {
@@ -2153,6 +2286,24 @@ impl AppState {
             ]
             .spacing(8)
             .width(Length::Fill),
+            row![
+                checkbox(self.settings.idle_preflight)
+                    .label("Idle preflight")
+                    .on_toggle(|v| Message::ToggleSetting(SettingToggle::IdlePreflight, v)),
+                text("max bg CPU %:").size(12),
+                text_input("15", &self.idle_cpu_text)
+                    .on_input(Message::MaxBackgroundCpuPctChanged)
+                    .width(Length::Fixed(70.0)),
+                text("GPU %:").size(12),
+                text_input("20", &self.idle_gpu_text)
+                    .on_input(Message::MaxBackgroundGpuPctChanged)
+                    .width(Length::Fixed(70.0)),
+                text("timeout sec:").size(12),
+                text_input("120", &self.idle_timeout_text)
+                    .on_input(Message::IdleTimeoutSecChanged)
+                    .width(Length::Fixed(70.0)),
+            ]
+            .spacing(8),
             row![
                 button("Launch FairBench").on_press_maybe(if launch_enabled {
                     Some(Message::LaunchFairBench)
@@ -2714,6 +2865,34 @@ impl AppState {
                 .on_toggle(|v| Message::ToggleSetting(SettingToggle::GithubUpdates, v)),
         );
         col = col.push(hrule());
+        col = col.push(text("FairBench idle preflight").size(16));
+        col = col.push(
+            toggler(self.settings.idle_preflight)
+                .label("Idle preflight (default ON; wait for a quiet machine before the first pass, kit -IdlePreflight / -NoIdlePreflight)")
+                .on_toggle(|v| Message::ToggleSetting(SettingToggle::IdlePreflight, v)),
+        );
+        col = col.push(
+            row![
+                text("Max background CPU %:"),
+                text_input("15", &self.idle_cpu_text)
+                    .on_input(Message::MaxBackgroundCpuPctChanged)
+                    .width(Length::Fixed(90.0)),
+                text("Max background GPU %:"),
+                text_input("20", &self.idle_gpu_text)
+                    .on_input(Message::MaxBackgroundGpuPctChanged)
+                    .width(Length::Fixed(90.0)),
+                text("Idle timeout sec:"),
+                text_input("120", &self.idle_timeout_text)
+                    .on_input(Message::IdleTimeoutSecChanged)
+                    .width(Length::Fixed(90.0)),
+            ]
+            .spacing(8),
+        );
+        col = col.push(
+            text("Kit defaults: CPU 15%, GPU 20%, timeout 120s. Non-default values are passed to run_fairbench.ps1 on launch and saved in settings.json.")
+                .size(12),
+        );
+        col = col.push(hrule());
         col = col.push(text("Pairing").size(16));
         col = col.push(
             row![
@@ -3143,6 +3322,150 @@ mod tests {
         assert_eq!(display_status(&entry), "MANUAL");
         assert_eq!(entry.status, "HOLD");
         assert_eq!(gate_status_color(&display_status(&entry)), gate_status_color("MANUAL"));
+    }
+
+    #[test]
+    fn idle_preflight_settings_default_to_kit_defaults() {
+        let s = Settings::default();
+        assert!(s.idle_preflight);
+        assert_eq!(s.max_background_cpu_pct, 15.0);
+        assert_eq!(s.max_background_gpu_pct, 20.0);
+        assert_eq!(s.idle_timeout_sec, 120);
+    }
+
+    #[test]
+    fn idle_preflight_settings_roundtrip_and_partial_json_defaults() {
+        let mut s = Settings::default();
+        s.idle_preflight = false;
+        s.max_background_cpu_pct = 12.5;
+        s.max_background_gpu_pct = 33.0;
+        s.idle_timeout_sec = 45;
+        let text = serde_json::to_string(&s).unwrap();
+        let loaded: Settings = serde_json::from_str(&text).unwrap();
+        assert!(!loaded.idle_preflight);
+        assert_eq!(loaded.max_background_cpu_pct, 12.5);
+        assert_eq!(loaded.max_background_gpu_pct, 33.0);
+        assert_eq!(loaded.idle_timeout_sec, 45);
+
+        // Old settings files without the idle keys load the kit defaults.
+        let partial: Settings = serde_json::from_str(r#"{"connect_activity":true}"#).unwrap();
+        assert!(partial.connect_activity);
+        assert!(partial.idle_preflight);
+        assert_eq!(partial.max_background_cpu_pct, 15.0);
+        assert_eq!(partial.max_background_gpu_pct, 20.0);
+        assert_eq!(partial.idle_timeout_sec, 120);
+        let empty: Settings = serde_json::from_str("{}").unwrap();
+        assert!(empty.idle_preflight);
+        assert_eq!(empty.idle_timeout_sec, 120);
+    }
+
+    #[test]
+    fn fairbench_launch_args_default_settings_add_no_idle_args() {
+        let args = fairbench_launch_args(
+            Path::new(r"C:\kit\run_fairbench.ps1"),
+            r"C:\game\app.exe",
+            "series-s",
+            &Settings::default(),
+        );
+        assert_eq!(
+            args,
+            vec![
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                r"C:\kit\run_fairbench.ps1",
+                "-ExePath",
+                r"C:\game\app.exe",
+                "-Profile",
+                "series-s",
+            ]
+        );
+    }
+
+    #[test]
+    fn fairbench_launch_args_disabled_passes_no_idle_preflight() {
+        let mut s = Settings::default();
+        s.idle_preflight = false;
+        let args = fairbench_launch_args(
+            Path::new(r"C:\kit\run_fairbench.ps1"),
+            r"C:\game\app.exe",
+            "series-x",
+            &s,
+        );
+        assert!(args.iter().any(|a| a == "-NoIdlePreflight"), "args={args:?}");
+        assert!(!args.iter().any(|a| a == "-IdlePreflight"), "args={args:?}");
+        assert!(!args.iter().any(|a| a == "-MaxBackgroundCpuPct"), "args={args:?}");
+        assert!(!args.iter().any(|a| a == "-MaxBackgroundGpuPct"), "args={args:?}");
+        assert!(!args.iter().any(|a| a == "-IdleTimeoutSec"), "args={args:?}");
+    }
+
+    #[test]
+    fn fairbench_launch_args_nondefault_thresholds_pass_clamped_values() {
+        let mut s = Settings::default();
+        s.max_background_cpu_pct = 12.5;
+        s.max_background_gpu_pct = 33.0;
+        s.idle_timeout_sec = 45;
+        let args = fairbench_launch_args(
+            Path::new(r"C:\kit\run_fairbench.ps1"),
+            r"C:\game\app.exe",
+            "series-s",
+            &s,
+        );
+        assert!(
+            args.windows(2).any(|w| w == ["-MaxBackgroundCpuPct", "12.5"]),
+            "args={args:?}"
+        );
+        assert!(
+            args.windows(2).any(|w| w == ["-MaxBackgroundGpuPct", "33"]),
+            "args={args:?}"
+        );
+        assert!(
+            args.windows(2).any(|w| w == ["-IdleTimeoutSec", "45"]),
+            "args={args:?}"
+        );
+        assert!(!args.iter().any(|a| a == "-NoIdlePreflight"), "args={args:?}");
+
+        // Out-of-range stored values clamp into the kit ValidateRange.
+        let mut s2 = Settings::default();
+        s2.max_background_cpu_pct = 150.0;
+        s2.max_background_gpu_pct = -5.0;
+        s2.idle_timeout_sec = 99999;
+        let args2 = fairbench_launch_args(
+            Path::new(r"C:\kit\run_fairbench.ps1"),
+            r"C:\game\app.exe",
+            "series-s",
+            &s2,
+        );
+        assert!(
+            args2.windows(2).any(|w| w == ["-MaxBackgroundCpuPct", "100"]),
+            "args={args2:?}"
+        );
+        assert!(
+            args2.windows(2).any(|w| w == ["-MaxBackgroundGpuPct", "0"]),
+            "args={args2:?}"
+        );
+        assert!(
+            args2.windows(2).any(|w| w == ["-IdleTimeoutSec", "3600"]),
+            "args={args2:?}"
+        );
+    }
+
+    #[test]
+    fn idle_pct_and_timeout_text_parsing_clamps_and_rejects_garbage() {
+        assert_eq!(format_idle_pct(15.0), "15");
+        assert_eq!(format_idle_pct(12.5), "12.5");
+        assert_eq!(parse_idle_pct(" 12.5 "), Some(12.5));
+        assert_eq!(parse_idle_pct("150"), Some(100.0));
+        assert_eq!(parse_idle_pct("-1"), Some(0.0));
+        assert_eq!(parse_idle_pct(""), None);
+        assert_eq!(parse_idle_pct("abc"), None);
+        assert_eq!(parse_idle_pct("NaN"), None);
+        assert_eq!(parse_idle_timeout_sec("120"), Some(120));
+        assert_eq!(parse_idle_timeout_sec(" 45 "), Some(45));
+        assert_eq!(parse_idle_timeout_sec("99999"), Some(MAX_IDLE_TIMEOUT_SEC));
+        assert_eq!(parse_idle_timeout_sec(""), None);
+        assert_eq!(parse_idle_timeout_sec("abc"), None);
+        assert_eq!(parse_idle_timeout_sec("-5"), None);
     }
 }
 

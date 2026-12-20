@@ -9,11 +9,31 @@ use std::path::PathBuf;
 
 pub const DEFAULT_API_BASE_URL: &str = "http://127.0.0.1:8765";
 
+/// Idle-preflight defaults, mirroring `run_fairbench.ps1` in the FairBench
+/// kit (`-IdlePreflight` on, `-MaxBackgroundCpuPct 15`,
+/// `-MaxBackgroundGpuPct 20`, `-IdleTimeoutSec 120`).
+pub const DEFAULT_IDLE_PREFLIGHT: bool = true;
+pub const DEFAULT_MAX_BACKGROUND_CPU_PCT: f64 = 15.0;
+pub const DEFAULT_MAX_BACKGROUND_GPU_PCT: f64 = 20.0;
+pub const DEFAULT_IDLE_TIMEOUT_SEC: u32 = 120;
+
 fn default_api_base_url() -> String {
     DEFAULT_API_BASE_URL.to_string()
 }
 fn default_device_label() -> String {
     "activity-workbench".to_string()
+}
+fn default_idle_preflight() -> bool {
+    DEFAULT_IDLE_PREFLIGHT
+}
+fn default_max_background_cpu_pct() -> f64 {
+    DEFAULT_MAX_BACKGROUND_CPU_PCT
+}
+fn default_max_background_gpu_pct() -> f64 {
+    DEFAULT_MAX_BACKGROUND_GPU_PCT
+}
+fn default_idle_timeout_sec() -> u32 {
+    DEFAULT_IDLE_TIMEOUT_SEC
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -39,6 +59,19 @@ pub struct Settings {
     /// Optional override for the FairBench kit folder (UI Advanced picker).
     #[serde(default)]
     pub kit_path_override: Option<String>,
+    /// Idle preflight before a FairBench launch (default on, kit script
+    /// `-IdlePreflight`; off passes `-NoIdlePreflight`).
+    #[serde(default = "default_idle_preflight")]
+    pub idle_preflight: bool,
+    /// Background CPU limit (percent) for the idle preflight samples.
+    #[serde(default = "default_max_background_cpu_pct")]
+    pub max_background_cpu_pct: f64,
+    /// Background GPU limit (percent) for the idle preflight samples.
+    #[serde(default = "default_max_background_gpu_pct")]
+    pub max_background_gpu_pct: f64,
+    /// Idle-preflight wait budget in seconds before proceeding anyway.
+    #[serde(default = "default_idle_timeout_sec")]
+    pub idle_timeout_sec: u32,
 }
 
 impl Default for Settings {
@@ -54,6 +87,10 @@ impl Default for Settings {
             transparency_accepted: false,
             device_label: default_device_label(),
             kit_path_override: None,
+            idle_preflight: DEFAULT_IDLE_PREFLIGHT,
+            max_background_cpu_pct: DEFAULT_MAX_BACKGROUND_CPU_PCT,
+            max_background_gpu_pct: DEFAULT_MAX_BACKGROUND_GPU_PCT,
+            idle_timeout_sec: DEFAULT_IDLE_TIMEOUT_SEC,
         }
     }
 }
