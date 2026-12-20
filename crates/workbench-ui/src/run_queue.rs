@@ -68,30 +68,13 @@ pub(super) fn same_run(a: &RunSpec, b: &RunSpec) -> bool {
         && a.console == b.console
         && a.run_code == b.run_code
 }
-fn same_revision(a: &RunSpec, b: &RunSpec) -> bool {
+pub(super) fn same_revision(a: &RunSpec, b: &RunSpec) -> bool {
     same_run(a, b)
         && a.repo_url == b.repo_url
         && a.snapshot_commit == b.snapshot_commit
         && a.snapshot_tag == b.snapshot_tag
 }
-pub(super) fn valid_code(code: &str) -> bool {
-    let code = code.trim().to_ascii_uppercase();
-    if matches!(code.as_str(), "AV-XXXX-XXXX" | "AV-7K3Q-9M2P") {
-        return false;
-    }
-    let Some(body) = code.strip_prefix("AV-") else {
-        return false;
-    };
-    (body.len() == 16 && body.bytes().all(|b| b.is_ascii_hexdigit()))
-        || (body.len() == 9
-            && body.split_once('-').is_some_and(|(a, b)| {
-                a.len() == 4
-                    && b.len() == 4
-                    && a.bytes()
-                        .chain(b.bytes())
-                        .all(|c| c.is_ascii_alphanumeric())
-            }))
-}
+pub(super) use workbench_core::claims::valid_code;
 impl AppState {
     pub(super) fn linked(&self) -> bool {
         self.settings.connect_activity

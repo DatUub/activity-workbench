@@ -9,7 +9,7 @@ gate receipts use schema v1 (`schemas/gate_receipt.schema.json`, fixtures in
 
 ## Windows build
 
-The v0.9.1 portable bundle includes `activity-workbench.exe` and the
+The v0.9.2 portable bundle includes `activity-workbench.exe` and the
 `fairbench-kit/` folder with its scripts, saves, PresentMon and scrubber.
 Keep them together in a writable folder. Published builds are listed on
 [GitHub Releases](https://github.com/DatUub/activity-workbench/releases).
@@ -37,6 +37,21 @@ Keep them together in a writable folder. Published builds are listed on
    default. If upload fails, review the saved draft before resuming. If
    preparation or the benchmark fails, open **Activity log** for details.
    **Results** shows local gate receipts.
+
+### Check a review or extension
+
+For a new held upload, **Drafts** shows the bot draft number. Select **Check
+decision** to refresh it. A matching approval changes the draft to `sent`.
+A rejected diagnostic becomes `not_counted` and you can submit a clean run.
+The bot returns up to 256 recent decisions for the paired account. An older
+upload without a receipt, or a decision outside that history, needs a Tester
+Lead to confirm the outcome. A missing claim alone never marks a draft sent.
+
+Use `/claims list` in Discord to find the claim ID and `/claims request-extension`
+to ask for another 24 hours. After approval, refresh the Run queue. Workbench
+updates the matching deadline and restores an expired pending draft if it was
+eligible to send before expiry. Check the saved draft before starting a new run.
+Quarantined and mismatched results still require correction.
 
 ## Choose a benchmark
 

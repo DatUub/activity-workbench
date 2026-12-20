@@ -306,3 +306,90 @@ fn batch_send_pending_sends_all_pending() {
     assert!(queue.list().iter().all(|d| d.status == DraftStatus::Sent));
     server.finish();
 }
+
+#[test]
+fn only_an_explicit_matching_decision_can_settle_a_review() {
+    let tmp = tempfile::tempdir().unwrap();
+    let run = tmp.path().join("run");
+    write_run_dir(&run, "fps=60");
+    let queue = DraftQueue::new(tmp.path().join("queue"));
+    for (held, decision, counted, expected) in [
+        ("contamination_pending", "contamination_rejected", false, DraftStatus::NotCounted),
+        ("contamination_pending", "clean", true, DraftStatus::Sent),
+        ("late", "late_approved", true, DraftStatus::Sent),
+    ] {
+        let server = MockServer::start(vec![
+            (202, serde_json::json!({"draft_id":12, (held):true}).to_string()),
+            (200, serde_json::json!({"discord_id":"42","reviews":[
+                {"draft_id":12,"console":"S","status":decision,"counted":counted}
+            ]}).to_string()),
+        ]);
+        let mut s = settings_for(&server.base_url);
+        s.discord_id = Some("42".into());
+        let client = ActivityClient::new(s.clone());
+        let mut draft = build_in(&queue, &run, "AV-0123456789ABCDEF", "S", false, None);
+        let original = send_draft(&queue, &client, &mut draft).unwrap();
+        let manifest = std::fs::read_to_string(queue.manifest_path(&draft.id)).unwrap();
+        assert!(!manifest.contains("tok-123") && !manifest.contains(&server.base_url));
+        let mut draft = queue.load(&draft.id).unwrap();
+        assert_eq!(draft.review.as_ref().unwrap().draft_id, 12);
+        let resp = client.assignments().unwrap();
+        server.finish();
+        for i in 0..10 {
+            let mut wrong = resp.clone();
+            let mut cfg = s.clone();
+            match i {
+                0 => wrong.discord_id = "99".into(),
+                1 => wrong.reviews[0].draft_id += 1,
+                2 => wrong.reviews[0].console = "X".into(),
+                3 => wrong.reviews.clear(),
+                4 => wrong.reviews[0].counted = !counted,
+                5 => cfg.api_base_url.push_str("/other"),
+                6 => cfg.discord_id = None,
+                7 => cfg.connect_activity = false,
+                8 => cfg.transparency_accepted = false,
+                _ => { cfg.discord_id = Some("99".into()); wrong.discord_id = "99".into(); }
+            }
+            assert!(!draft.reconcile(&cfg, &wrong, 1));
+            assert_eq!(draft.status, original);
+        }
+        assert!(draft.reconcile(&s, &resp, 1));
+        assert_eq!(draft.status, expected);
+        assert!(!draft.reconcile(&s, &resp, 1));
+        queue.save(&draft).unwrap();
+        assert_eq!(queue.load(&draft.id).unwrap().status, expected);
+    }
+}
+
+#[test]
+fn an_extension_restores_only_pending_drafts_for_the_correct_console() {
+    let tmp = tempfile::tempdir().unwrap();
+    let run = tmp.path().join("run");
+    write_run_dir(&run, "fps=60");
+    let queue = DraftQueue::new(tmp.path().join("queue"));
+    let mut s = settings_for("http://127.0.0.1");
+    s.discord_id = Some("42".into());
+    let code = "AV-0123456789ABCDEF";
+    let now = chrono::Utc::now().timestamp();
+    let mut resp: workbench_core::client::AssignmentsResponse = serde_json::from_value(
+        serde_json::json!({"discord_id":"42","assignments":[{"console":"X","run_code":code,
+            "claim_id":1,"build_id":2,"owner":"test","repo":"app","expires_at":now+3600}]})
+    ).unwrap();
+    let mut draft = build_in(&queue, &run, code, "S", false, None);
+    draft.expires_at = Some(now - 5);
+    queue.save(&draft).unwrap();
+    let mut expired = queue.load(&draft.id).unwrap();
+    assert_eq!(expired.status, DraftStatus::DeadExpired);
+    assert!(!expired.reconcile(&s, &resp, now));
+    resp.assignments[0].console = "BOTH".into();
+    for status in [DraftStatus::HardwareMismatch, DraftStatus::QuarantinedPii, DraftStatus::DeadExpired] {
+        let mut blocked = draft.clone();
+        blocked.status = status;
+        blocked.refresh_expiry(now);
+        assert!(!blocked.reconcile(&s, &resp, now));
+    }
+    assert!(expired.reconcile(&s, &resp, now));
+    assert_eq!(expired.status, DraftStatus::Pending);
+    assert_eq!(expired.expires_at, Some(now + 3600));
+    assert!(!expired.reconcile(&s, &resp, now));
+}

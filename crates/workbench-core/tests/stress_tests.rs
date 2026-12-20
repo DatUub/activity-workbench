@@ -161,6 +161,8 @@ fn bare_draft(id: &str, status: DraftStatus, expires_at: Option<i64>) -> Draft {
         console: "S".to_string(),
         crashed: false,
         status,
+        review: None,
+        pending_before_expiry: false,
         created_at: 100,
         expires_at,
         mismatch_field: None,

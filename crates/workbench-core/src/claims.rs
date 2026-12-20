@@ -190,3 +190,22 @@ pub fn scan_file_malware(path: &Path) -> MalwareScanResult {
         }
     }
 }
+
+pub fn valid_code(code: &str) -> bool {
+    let code = code.trim().to_ascii_uppercase();
+    if matches!(code.as_str(), "AV-XXXX-XXXX" | "AV-7K3Q-9M2P") {
+        return false;
+    }
+    let Some(body) = code.strip_prefix("AV-") else {
+        return false;
+    };
+    (body.len() == 16 && body.bytes().all(|b| b.is_ascii_hexdigit()))
+        || (body.len() == 9
+            && body.split_once('-').is_some_and(|(a, b)| {
+                a.len() == 4
+                    && b.len() == 4
+                    && a.bytes()
+                        .chain(b.bytes())
+                        .all(|c| c.is_ascii_alphanumeric())
+            }))
+}

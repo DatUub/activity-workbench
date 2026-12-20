@@ -6,7 +6,7 @@
 //! (`dead_expired`), and maps server outcomes to draft statuses
 //! (`sent`, `late_accepted`, `quarantined_pii`, `hardware_mismatch`).
 
-use crate::client::{ActivityClient, ClientError, DraftSendOutcome};
+use crate::client::{ActivityClient, AssignmentsResponse, ClientError, DraftSendOutcome};
 use crate::scrub::{
     decode_text_bytes, extension_of, is_binary_ext, is_stripped_entry, is_text_ext,
     sanitize_zip_member_name, scan_payload_for_pii, scrub_pc_info, scrub_payload, scrub_text,
@@ -68,7 +68,33 @@ pub struct DraftFile {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReviewRef {
+    pub draft_id: i64,
+    pub discord_id: String,
+    pub server_hash: String,
+}
+
+impl ReviewRef {
+    fn new(settings: &Settings, draft_id: i64) -> Option<Self> {
+        let discord_id = settings.discord_id.as_ref()?.trim();
+        let server = settings.base_url_trimmed();
+        if discord_id.is_empty() || server.is_empty() || draft_id <= 0 {
+            return None;
+        }
+        Some(Self {
+            draft_id,
+            discord_id: discord_id.to_owned(),
+            server_hash: format!("{:x}", Sha256::digest(server.as_bytes())),
+        })
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Draft {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review: Option<ReviewRef>,
+    #[serde(default)]
+    pub pending_before_expiry: bool,
     pub id: String,
     pub run_code: String,
     pub console: String,
@@ -120,9 +146,58 @@ impl Draft {
         if self.is_expired(now_unix)
             && matches!(self.status, DraftStatus::Pending | DraftStatus::QuarantinedPii | DraftStatus::HardwareMismatch)
         {
+            self.pending_before_expiry = self.status == DraftStatus::Pending;
             self.status = DraftStatus::DeadExpired;
         }
     }
+    /// Only explicit decisions and extensions can change a local draft.
+    /// An absent claim can also mean expiry, release or a truncated history.
+    pub fn reconcile(&mut self, settings: &Settings, resp: &AssignmentsResponse, now: i64) -> bool {
+        if !settings.connect_activity
+            || !settings.transparency_accepted
+            || resp.discord_id.trim().is_empty()
+            || settings.discord_id.as_deref() != Some(resp.discord_id.as_str())
+        {
+            return false;
+        }
+        if matches!(self.status, DraftStatus::PendingReview | DraftStatus::LateAccepted) {
+            let Some(reference) = &self.review else { return false };
+            if reference.discord_id != resp.discord_id
+                || !ReviewRef::new(settings, reference.draft_id)
+                    .is_some_and(|r| r.server_hash == reference.server_hash)
+            {
+                return false;
+            }
+            let Some(result) = resp.reviews.iter().find(|result| {
+                reference.draft_id == result.draft_id && self.console == result.console
+            }) else { return false };
+            self.status = match (result.status.as_str(), result.counted) {
+                ("clean" | "late_approved", true) => DraftStatus::Sent,
+                ("contamination_rejected", false) if self.status == DraftStatus::PendingReview => {
+                    DraftStatus::NotCounted
+                }
+                _ => return false,
+            };
+            return true;
+        }
+        if !(self.status == DraftStatus::Pending
+            || (self.status == DraftStatus::DeadExpired && self.pending_before_expiry))
+            || !crate::claims::valid_code(&self.run_code)
+        {
+            return false;
+        }
+        let Some(assignment) = resp.assignments.iter().find(|a| {
+            a.run_code.eq_ignore_ascii_case(&self.run_code)
+                && (a.console == self.console || a.console == "BOTH")
+                && a.expires_at > now
+                && self.expires_at.is_some_and(|expiry| expiry < a.expires_at)
+        }) else { return false };
+        self.expires_at = Some(assignment.expires_at);
+        self.pending_before_expiry = false;
+        self.status = DraftStatus::Pending;
+        true
+    }
+
     pub fn countdown_secs(&self, now_unix: i64) -> Option<i64> {
         self.expires_at.map(|exp| (exp - now_unix).max(0))
     }
@@ -239,7 +314,11 @@ impl DraftQueue {
             std::fs::create_dir_all(parent)?;
         }
         let text = serde_json::to_string_pretty(draft).map_err(|e| DraftError::Json(e.to_string()))?;
-        std::fs::write(&path, text)?;
+        // Preserve the last usable manifest if a save is interrupted.
+        use std::io::Write;
+        let mut tmp = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
+        tmp.write_all(text.as_bytes())?;
+        tmp.persist(&path).map_err(|e| e.error)?;
         Ok(())
     }
     pub fn load(&self, id: &str) -> Result<Draft, DraftError> {
@@ -742,6 +821,8 @@ pub fn build_draft(
         console: console.to_string(),
         crashed,
         status: DraftStatus::Pending,
+        review: None,
+        pending_before_expiry: false,
         created_at: now,
         expires_at: options.expires_at,
         mismatch_field: None,
@@ -848,6 +929,11 @@ pub fn send_draft(queue: &DraftQueue, client: &ActivityClient, draft: &mut Draft
                     draft.status = DraftStatus::HardwareMismatch;
                     draft.mismatch_field = Some(field);
                 }
+            }
+            if matches!(draft.status, DraftStatus::PendingReview | DraftStatus::LateAccepted) {
+                draft.review = resp.raw["draft_id"]
+                    .as_i64()
+                    .and_then(|id| ReviewRef::new(&client.settings, id));
             }
             draft.last_error = None;
             queue.save(draft)?;

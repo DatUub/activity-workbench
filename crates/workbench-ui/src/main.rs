@@ -141,6 +141,7 @@ enum Message {
     HwProbeReady(Result<HwProbeSnapshot, String>),
     HealthChecked(Result<HealthResponse, String>),
     AssignmentsLoaded(Result<AssignmentsResponse, String>),
+    Reconciled(Result<(), String>),
     SiteBuildsLoaded(Result<Vec<SiteBuild>, String>),
     BuildFetchFinished(Result<PathBuf, String>),
     PairResult(Result<PairResponse, String>),
@@ -1645,11 +1646,10 @@ impl AppState {
         (
             state,
             Task::batch([
-                drafts_task,
+                drafts_task.chain(assignments),
                 dirty_task,
                 probe_task,
                 site_builds_task,
-                assignments,
                 update_task,
             ]),
         )
@@ -1952,6 +1952,61 @@ impl AppState {
             blocking(move || client.health().map_err(|e| e.to_string())),
             Message::HealthChecked,
         )
+    }
+
+    fn reconcile_claims(&mut self, resp: AssignmentsResponse) -> Option<Task<Message>> {
+        if !self.linked()
+            || resp.discord_id.is_empty()
+            || self.settings.discord_id.as_deref() != Some(resp.discord_id.as_str())
+        {
+            return None;
+        }
+        let mut changed = false;
+        for job in &mut self.settings.run_queue {
+            if let Some(fresh) = self.assignments.iter().find(|a| run_queue::same_revision(a, job)) {
+                if fresh.expires_at != job.expires_at {
+                    job.expires_at = fresh.expires_at;
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.save_settings();
+        }
+        if let Some(spec) = self.assignments.iter().find(|a| {
+            a.run_code.eq_ignore_ascii_case(self.run_code.trim()) && a.console == self.console_choice
+        }) {
+            self.build_expires_at = Some(spec.expires_at);
+        }
+        if self.draft_busy() {
+            return None;
+        }
+        let now = chrono::Utc::now().timestamp();
+        let mut ids = Vec::new();
+        for draft in &mut self.drafts {
+            if draft.reconcile(&self.settings, &resp, now) {
+                ids.push(draft.id.clone());
+            }
+        }
+        if ids.is_empty() {
+            return None;
+        }
+        self.active_ops.insert("sync-drafts".into());
+        let settings = self.settings.clone();
+        let dir = self.queue.dir.clone();
+        Some(Task::perform(
+            blocking(move || {
+                let queue = DraftQueue::new(dir);
+                for id in ids {
+                    let mut draft = queue.load(&id).map_err(|e| e.to_string())?;
+                    if draft.reconcile(&settings, &resp, now) {
+                        queue.save(&draft).map_err(|e| e.to_string())?;
+                    }
+                }
+                Ok::<(), String>(())
+            }),
+            Message::Reconciled,
+        ))
     }
 
     fn assignments_task(&mut self) -> Task<Message> {
@@ -2700,6 +2755,7 @@ impl AppState {
     fn draft_busy(&self) -> bool {
         [
             "list-drafts",
+            "sync-drafts",
             "send-draft",
             "batch-send",
             "delete-draft",
@@ -2903,6 +2959,14 @@ impl AppState {
                 }
                 Task::none()
             }
+            Message::Reconciled(result) => {
+                self.active_ops.remove("sync-drafts");
+                if let Err(e) = result {
+                    let paused = self.pause_run(format!("Could not save draft updates. {e}"));
+                    return Task::batch([paused, self.refresh_drafts_task()]);
+                }
+                self.prepare_front()
+            }
             Message::AssignmentsLoaded(result) => {
                 self.active_ops.remove("assignments");
                 match result {
@@ -2919,6 +2983,7 @@ impl AppState {
                         }
                         self.assignments_discord = resp.discord_id.clone();
                         self.assignments = expand_assignments(&resp.assignments);
+                        let sync = self.reconcile_claims(resp);
                         self.assignments
                             .retain(|s| !run_queue::submitted(&self.drafts, s));
                         // A run code pasted before Fetch now matches its
@@ -2937,6 +3002,9 @@ impl AppState {
                             ToastKind::Success,
                             format!("Loaded {} console assignments", self.assignments.len()),
                         );
+                        if let Some(task) = sync {
+                            return task;
+                        }
                     }
                     Err(e) if self.runner.phase == Phase::Checking => {
                         return self.pause_run(format!("Cannot verify assignment. {e}"))
@@ -4100,6 +4168,20 @@ impl AppState {
             )));
             if let Some(summary) = &draft.crash_summary {
                 list = list.push(text(format!("crash_summary: {summary}")));
+            }
+            if matches!(draft.status, DraftStatus::LateAccepted | DraftStatus::PendingReview) {
+                if let Some(review) = &draft.review {
+                    list = list.push(row![
+                        text(format!("Bot draft #{}", review.draft_id)),
+                        button("Check decision").on_press_maybe(
+                            (available && self.linked() && !self.runner_busy()
+                                && !self.active_ops.contains("assignments"))
+                                .then_some(Message::RefreshAssignments)
+                        )
+                    ].spacing(10));
+                } else {
+                    list = list.push(text("This upload has no review ID. Ask a Tester Lead for the decision."));
+                }
             }
             if draft.status == DraftStatus::LateAccepted {
                 list = list.push(text("Received after the deadline. A lead must approve this run before it counts."));

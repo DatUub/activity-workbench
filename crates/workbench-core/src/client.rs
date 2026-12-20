@@ -114,6 +114,16 @@ pub struct AssignmentsResponse {
     pub discord_id: String,
     #[serde(default)]
     pub assignments: Vec<Assignment>,
+    #[serde(default)]
+    pub reviews: Vec<ReviewResult>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ReviewResult {
+    pub draft_id: i64,
+    pub console: String,
+    pub status: String,
+    pub counted: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]

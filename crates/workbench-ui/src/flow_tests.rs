@@ -12,6 +12,7 @@ const CODE: &str = "AV-0123456789ABCDEF";
 fn claims() -> AssignmentsResponse {
     AssignmentsResponse {
         discord_id: "40001".into(),
+        reviews: vec![],
         assignments: vec![Assignment {
             claim_id: 1,
             build_id: 1,
@@ -777,5 +778,42 @@ fn full_camera_to_results() {
         assert_eq!(app.active_tab, Tab::Gates);
         let _ = app.view();
         assert!(delivered && app.camera.history[0].complete());
+    });
+}
+
+#[cfg(windows)]
+#[test]
+fn refresh_saves_an_extension_and_does_not_repeat_a_saved_run() {
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = state(dir.path());
+        linked(&mut app);
+        queue(&mut app, Q::AddAll);
+        let code = app.settings.run_queue[0].run_code.clone();
+        let console = app.settings.run_queue[0].console.clone();
+        let mut draft = build_draft(
+            &app.queue, &dir.path().join("fixture.zip"), &code, &console,
+            &BuildOptions::default(),
+        ).unwrap();
+        draft.expires_at = Some(1);
+        app.queue.save(&draft).unwrap();
+        app.drafts = app.queue.list();
+        assert_eq!(app.drafts[0].status, DraftStatus::DeadExpired);
+        app.settings.run_queue[1].snapshot_commit = "abcdef2".into();
+        let second = app.settings.run_queue[1].clone();
+        let mut resp = claims();
+        resp.assignments[0].expires_at += 86400;
+        let deadline = resp.assignments[0].expires_at;
+        app.runner.phase = Phase::Checking;
+        drive(&mut app, Message::AssignmentsLoaded(Ok(resp)), true).await;
+        assert!(matches!(app.runner.phase, Phase::Paused(_)));
+        assert!(!app.draft_busy());
+        let fresh = app.queue.load(&draft.id).unwrap();
+        assert_eq!(fresh.status, DraftStatus::Pending);
+        assert_eq!(fresh.expires_at, Some(deadline));
+        assert_eq!(app.settings.run_queue[0].expires_at, deadline);
+        assert_eq!(app.settings.run_queue[1], second);
+        assert_eq!(Settings::load_from(&app.settings_path).run_queue, app.settings.run_queue);
+        assert!(!dir.path().join("order.txt").exists());
     });
 }

@@ -17,6 +17,7 @@ fn upload_recorded_kit() {
         connect_activity: true,
         transparency_accepted: true,
         api_base_url: format!("http://127.0.0.1:{port}"),
+        discord_id: Some("111222333444555666".into()),
         token: Some("local-zip-fixture".into()),
         ..Default::default()
     });
@@ -53,6 +54,22 @@ fn upload_recorded_kit() {
     let mut loaded = queue.load(&draft.id).unwrap();
     let result = send_draft(&queue, &client, &mut loaded).unwrap();
     assert_eq!(result, status, "{:?}", loaded.pii_counts);
+    if review {
+        assert!(loaded.review.is_some());
+        for _ in 0..120 {
+            let response = client.assignments().unwrap();
+            if loaded.reconcile(&client.settings, &response, chrono::Utc::now().timestamp()) {
+                assert_eq!(loaded.status, DraftStatus::NotCounted);
+                assert_eq!(response.assignments.len(), 1);
+                queue.save(&loaded).unwrap();
+                assert_eq!(queue.load(&draft.id).unwrap().status, DraftStatus::NotCounted);
+                println!("Review decision saved without awarding credit");
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+        panic!("Missing review decision");
+    }
     assert_eq!(queue.load(&draft.id).unwrap().status, status);
 }
 
