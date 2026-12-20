@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! activity-workbench GUI (pure-Rust, iced 0.14 Elm/MVU shell).
 //!
 //! Five tabs: Assignments & Run, Scrubbed Drafts, Dirty / Failed Runs,

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 use activity_core::port_manifest::{
     compare_port_settings, compute_port_fingerprint, from_environment, load_port_manifest_file,
     parse_port_manifest_bytes, virage_known_port_stem, PortCompareOutcome, PortManifestError,

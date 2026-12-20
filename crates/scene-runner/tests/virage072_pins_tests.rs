@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 use scene_runner::{
     build_virage072_command, convert_virage072_run, parse_virage072_run_json, virage_0_7_2_pin,
     Virage072CommandSpec, Virage072ConvertError, ViragePin, ViragePinError, VIRAGE072_PINNED_VERSION,

@@ -1,4 +1,5 @@
-﻿param([string]$Out = (Join-Path (Split-Path -Parent $PSScriptRoot) 'tools\fairbench_director.dll'))
+﻿# SPDX-License-Identifier: GPL-3.0-or-later
+param([string]$Out = (Join-Path (Split-Path -Parent $PSScriptRoot) 'tools\fairbench_director.dll'))
 $ErrorActionPreference = 'Stop'
 $vcvars = $null
 $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'

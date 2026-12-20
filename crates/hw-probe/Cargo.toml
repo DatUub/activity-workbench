@@ -3,7 +3,7 @@ name = "hw-probe"
 version = "0.1.0"
 edition = "2021"
 description = "Automatic cross-platform hardware verifier (Windows DXGI 64-bit VRAM + sysinfo)."
-license = "MIT"
+license = "GPL-3.0-or-later"
 
 [dependencies]
 activity-core = { path = "../activity-core" }

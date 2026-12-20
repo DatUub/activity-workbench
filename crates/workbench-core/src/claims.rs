@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Claim -> per-console run specs, SHA-256 verification, Defender scan.
 
 use crate::client::Assignment;

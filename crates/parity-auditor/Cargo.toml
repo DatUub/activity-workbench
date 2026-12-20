@@ -2,8 +2,8 @@
 name = "parity-auditor"
 version = "0.1.0"
 edition = "2021"
-description = "Module 2 (MIT): 1:1 console-parity enforcer, 7 named GateCounterParsers (G2 HOLD), and dirty-parity .7z abort packer."
-license = "MIT"
+description = "Module 2: 1:1 console-parity enforcer, 7 named GateCounterParsers (G2 HOLD), and dirty-parity .7z abort packer."
+license = "GPL-3.0-or-later"
 
 [dependencies]
 activity-core = { path = "../activity-core" }

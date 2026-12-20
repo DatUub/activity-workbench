@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 use activity_core::coverage::{
     compute_build_coverage, default_bonus_slots, effective_primary_oses, effective_primary_vendors,
     format_coverage_line, gate_penalty, open_consoles_for_setup, ActiveClaimRecord,

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 # Fair test helpers shared by run_fairbench.ps1. This file defines functions only and
 # must not execute work at dot-source time beyond those definitions, because later
 # lanes append their own helpers here.

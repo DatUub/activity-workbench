@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 use activity_core::build_pin::{is_valid_http_url, BuildPin, BuildPinError, SaveMigrationState};
 use std::str::FromStr;
 

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Launch-time verification of a `BuildPin` against the executable on
 //! disk and of `ModManifest` declarations against entry files in a
 //! mods directory.

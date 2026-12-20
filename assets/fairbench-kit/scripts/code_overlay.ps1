@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 # Shows the run code and the wall-clock time in a small box on top of the game window for the
 # whole pass, so every screenshot carries them. run_fairbench.ps1 starts it and closes it.
 # The box never takes focus or keyboard input. The label is local wall-clock time (HH:mm:ss),

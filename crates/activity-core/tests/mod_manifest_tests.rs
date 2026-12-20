@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 use activity_core::mod_manifest::{
     compute_mod_manifest_fingerprint, load_mod_manifest_file, parse_mod_manifest_bytes,
     ModManifestError, MAX_MOD_MANIFEST_BYTES,

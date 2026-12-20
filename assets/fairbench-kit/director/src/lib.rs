@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // FairBench Director companion DLL.
 // Injected into the target game process; exposes a named-pipe controller on
 // \\.\pipe\fairbench_director. It never hooks D3D12 or DXGI. Camera/scene

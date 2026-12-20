@@ -20,6 +20,7 @@
   watching and prints what the rule would have done ("STOP at reading N: ..."
   or "no stop"). It is the test mode for every threshold in fair\memory.json.
 #>
+# SPDX-License-Identifier: GPL-3.0-or-later
 [CmdletBinding()]
 param(
     [int]$ParentPid = 0,

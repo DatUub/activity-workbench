@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Solid `.7z` scrubbing/packing tests for `activity_core::archive7z`.
 
 use std::io::{Cursor, Write};

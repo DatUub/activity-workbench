@@ -1,4 +1,5 @@
-//! parity-auditor (Module 2, MIT): 1:1 Series S/X settings enforcement,
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! parity-auditor (Module 2): 1:1 Series S/X settings enforcement,
 //! all 7 named `GateCounterParser`s (G2 always `HOLD`), receipt classification,
 //! and dirty-parity immediate-abort solid `.7z` packaging.
 

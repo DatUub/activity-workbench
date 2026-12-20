@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Pure parsers shared by the Linux sysfs and macOS probes.
 //!
 //! Everything in this module is platform independent std only code so it can

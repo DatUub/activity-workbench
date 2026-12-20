@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Pinned external VIrage v0.7.2 runner support behind the scene-runner
 //! process boundary: a pure command builder, a tolerant parser for the
 //! v0.7.2 run directory, and a converter to a non-ranking telemetry

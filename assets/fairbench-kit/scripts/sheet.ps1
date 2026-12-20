@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 # Contact sheet: every shot of one pass on a single 1920-wide picture so a run can be
 # judged at a glance. Six columns, 320x180 tiles, 16 px label strip per row.
 param([string]$Dir, [string]$Out)

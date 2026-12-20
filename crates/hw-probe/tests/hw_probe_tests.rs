@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 use activity_core::telemetry::GpuAdapterInfo;
 use hw_probe::parsers::{
     apply_nvidia_smi, parse_drm_root, parse_nvidia_proc_version, parse_nvidia_smi_csv,

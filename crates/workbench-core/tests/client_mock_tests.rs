@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 #[path = "mock_server.rs"]
 mod mock_server;
 

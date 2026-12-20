@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Linux probe based on DRM sysfs, with best effort NVIDIA enrichment.
 //!
 //! Adapters come from `/sys/class/drm/cardN/device`. AMD VRAM comes from

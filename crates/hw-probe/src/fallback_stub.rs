@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Fallback probe for platforms without a graphics backend in this crate.
 //!
 //! CPU, RAM, and OS still come from sysinfo. The adapter list stays empty so

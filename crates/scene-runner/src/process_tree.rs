@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Process-tree helpers, XEL graceful stop-file writer, privacy-safe
 //! foreground sampling (ZERO window titles), and Windows DLL injection.
 

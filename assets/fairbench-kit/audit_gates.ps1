@@ -33,6 +33,7 @@
     Item 5 (FG)       : fg_enabled=false by default; when sdk_presented_frames is emitted,
                         |(sdk_presented_frames - 1) - presentmon_presented_frames| <= 1.
 #>
+# SPDX-License-Identifier: GPL-3.0-or-later
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$RunDir,

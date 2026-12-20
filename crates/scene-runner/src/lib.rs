@@ -1,4 +1,5 @@
-//! scene-runner (Module 1, MIT): cross-family scene and camera runner wrapping
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! scene-runner (Module 1): cross-family scene and camera runner wrapping
 //! external GPL-3.0 `VIrage` (`dev-v1`) across the process boundary.
 
 pub mod adapter;

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Shared Python/Rust scrub golden corpus (Rust side).
 //!
 //! The corpus JSON is mirrored byte-identically at

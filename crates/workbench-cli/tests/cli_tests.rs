@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 use std::io::{Cursor, Read, Write};
 use std::path::Path;
 use std::process::Command;

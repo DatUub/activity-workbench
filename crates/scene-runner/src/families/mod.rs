@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Per-family `FamilyAdapter` implementations grounded in Stage A / B / B-2 / B-3 evidence.
 
 pub mod cnf;

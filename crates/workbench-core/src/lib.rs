@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! workbench-core: desktop client/drafts/claims/settings layer over shared
 //! `activity-core` domain modules.
 

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! External `VIrage` (`dev-v1`) subprocess contract helpers: env builder,
 //! marker hygiene, `BenchFlight.log` byte-offset slicing, run JSON parser,
 //! XEL profile copier (never copies saves), and `BenchFlightRunner verify`.

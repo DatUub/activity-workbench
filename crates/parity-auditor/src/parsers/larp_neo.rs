@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 use super::{base_evidence, parse_larp_fps_lines, GateCounterParser, ParserInput};
 use activity_core::telemetry::GateEvidence;
 use serde_json::json;

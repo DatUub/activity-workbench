@@ -1,4 +1,5 @@
-//! Clean-room MIT parser, validator, and fingerprinter for a Keystone-style
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Clean-room parser, validator, and fingerprinter for a Keystone-style
 //! `mod.json` declaration.
 //!
 //! The schema is spec-inspired only. No Keystone code is used or copied.

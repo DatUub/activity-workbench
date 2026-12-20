@@ -3,7 +3,7 @@ name = "activity-core"
 version = "0.1.0"
 edition = "2021"
 description = "Pure portable Rust domain crate shared by actiVIty Workbench and actiVIty Tester Bot."
-license = "MIT"
+license = "GPL-3.0-or-later"
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }

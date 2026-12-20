@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Persistent opt-in settings.
 //!
 //! All four opt-in switches default `false`. Portable layout: the

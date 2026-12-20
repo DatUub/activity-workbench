@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Smoke test confirming `workbench-core` faithfully re-exports `activity-core`.
 
 use workbench_core::{coverage, hardware, port_manifest, scoring, scrub, telemetry, transcript};

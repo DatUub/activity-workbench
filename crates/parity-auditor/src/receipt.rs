@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Artifact-absence classification and human-readable receipt formatting.
 
 use activity_core::telemetry::ParityReceipt;

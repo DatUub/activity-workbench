@@ -1,6 +1,7 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Core types, traits, and helpers for Module 1 (`scene-runner`).
 //!
-//! MIT boundary: invokes external GPL-3.0 `VIrage` (`virage.dll` /
+//! License boundary: invokes external GPL-3.0 `VIrage` (`virage.dll` /
 //! `BenchFlightRunner.exe`) strictly across process/env/CLI boundaries.
 
 use activity_core::build_pin::BuildPin;

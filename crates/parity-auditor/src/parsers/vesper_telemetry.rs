@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 use super::{base_evidence, GateCounterParser, ParserInput};
 use activity_core::telemetry::GateEvidence;
 use regex::Regex;

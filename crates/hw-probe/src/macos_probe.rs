@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! macOS probe based on `system_profiler SPDisplaysDataType -json`.
 //!
 //! Parsing lives in `crate::parsers` so it is tested on every platform. This

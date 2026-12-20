@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 use activity_core::transcript::parse_tester_transcript;
 
 #[test]

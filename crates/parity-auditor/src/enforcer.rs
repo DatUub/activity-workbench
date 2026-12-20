@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Per-family settings readback, INI/TOML override writers, 1:1 console
 //! parity auditing, and non-auto-deducting lossy-shortcut logging.
 

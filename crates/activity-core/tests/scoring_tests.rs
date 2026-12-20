@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Rust port of all 14 test classes from `activity-bot/tests/test_scoring.py`.
 
 use activity_core::scoring::{

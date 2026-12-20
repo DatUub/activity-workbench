@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Read-only pre-flight scanner for `truekeys`, `vicerpf-modloader`,
 //! `or_loader`, stray DLL/ASI mods, and leftover `virage.dll` /
 //! `BenchFlight.asi` files.

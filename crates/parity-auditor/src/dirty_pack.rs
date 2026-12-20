@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Immediate-abort solid LZMA2 `.7z` packer for dirty-parity runs.
 //!
 //! Writes `<dirty_dir>/<RUN_CODE>_<CONSOLE>_DIRTY-PARITY.7z` with NO `.ready`

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Pure-Rust solid `.7z` scrubbing and packing.
 //!
 //! Mirrors the `.zip` policy in `scrub.rs`: same compressed-size, entry

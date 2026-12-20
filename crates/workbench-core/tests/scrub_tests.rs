@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 use serde_json::json;
 use std::io::{Cursor, Read, Write};
 use workbench_core::claims::{expand_assignment, verify_sha256};

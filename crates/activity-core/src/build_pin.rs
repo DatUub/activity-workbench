@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! XSEmu-style build pin fields as a small library type.
 //!
 //! A `BuildPin` records, for one claimed build, the runtime name, the

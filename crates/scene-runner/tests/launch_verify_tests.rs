@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 use activity_core::build_pin::{BuildPin, SaveMigrationState};
 use activity_core::mod_manifest::{ModFrameworkRequirement, ModManifest};
 use scene_runner::{

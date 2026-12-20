@@ -1,4 +1,5 @@
-//! Clean-room MIT parser and fingerprinter for `VIrage` `port.json`
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Clean-room parser and fingerprinter for `VIrage` `port.json`
 //! (`schema_version = 1`) and `port_cfg#<12 hex>` settings fingerprints.
 
 use serde::{Deserialize, Serialize};

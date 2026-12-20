@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Hardware normalization, PCI vendor mapping, and split B5 mismatch logic.
 //!
 //! Mirrors `activity-bot/coverage.py` so desktop Workbench and Rust Tester Bot

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 use scene_runner::{
     adapter_for_family, build_presentmon_args, build_virage_env, clear_stale_marker,
     compute_effective_fg_ratio, detect_family, filter_stray_names, is_gui_launcher_exe,

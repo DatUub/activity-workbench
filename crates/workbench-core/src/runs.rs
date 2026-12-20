@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Filesystem discovery/loading for FairBench gate-receipt run folders.
 //!
 //! Pure `std::fs` helpers (safe to call from a blocking worker): a run is

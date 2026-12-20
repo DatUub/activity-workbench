@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Local scrubbed draft builder and queue.
 //!
 //! Builds drafts from clean runs or `failed_runs` crash bundles, records

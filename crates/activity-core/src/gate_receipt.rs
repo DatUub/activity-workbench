@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Typed consumption of FairBench `gate_receipt.json` (schema v1) with
 //! legacy fallback.
 //!

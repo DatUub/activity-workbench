@@ -16,6 +16,7 @@
     MsBetweenDisplayChange / MsBetweenPresents ratio, Application vs Displayed frame counts,
     and hardware peaks/averages.
 #>
+# SPDX-License-Identifier: GPL-3.0-or-later
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][ValidateSet('Sample', 'Metrics')][string]$Mode,

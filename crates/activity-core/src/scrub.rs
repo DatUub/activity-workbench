@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Kelvaroq-style PII scrubber.
 //!
 //! Self-contained scrubber implementing the contract in

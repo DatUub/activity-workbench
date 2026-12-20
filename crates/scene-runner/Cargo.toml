@@ -2,8 +2,8 @@
 name = "scene-runner"
 version = "0.1.0"
 edition = "2021"
-description = "Module 1 (MIT): cross-family scene/camera runner wrapping external GPL-3.0 VIrage, PresentMon ETW sidecar, and pre-flight mod scanning."
-license = "MIT"
+description = "Module 1: cross-family scene/camera runner wrapping external GPL-3.0 VIrage, PresentMon ETW sidecar, and pre-flight mod scanning."
+license = "GPL-3.0-or-later"
 
 [dependencies]
 activity-core = { path = "../activity-core" }

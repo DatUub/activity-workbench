@@ -7,6 +7,7 @@
   passes, then three measured passes); -Protocol fairbench keeps the legacy
   4-pass schedule.
 #>
+# SPDX-License-Identifier: GPL-3.0-or-later
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$ExePath,

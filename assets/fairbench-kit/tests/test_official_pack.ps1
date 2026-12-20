@@ -10,6 +10,7 @@
   throws in both pack_official.ps1 and run_fairbench.ps1 (before any exe
   validation). Exit code 0 only when every assertion passes.
 #>
+# SPDX-License-Identifier: GPL-3.0-or-later
 [CmdletBinding()]
 param()
 

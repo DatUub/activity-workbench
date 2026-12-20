@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 # Fair test: image detail of every screenshot of a run, measured the same way for every build.
 # The shot is made grey and 1280 wide, then the mean edge strength (Laplacian) is taken for the
 # whole picture and for each of 16 regions (4x4). Lower texture detail, blur, missing effects or

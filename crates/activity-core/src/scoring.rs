@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Deterministic multi-PC scoring engine for actiVIty builds.
 //!
 //! Pure Rust port of `activity-bot/scoring.py`. Zero randomness anywhere; uses

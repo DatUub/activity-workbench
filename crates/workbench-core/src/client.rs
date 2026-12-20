@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Sync HTTP client for the `activity-bot/api_server.py` contract.
 //!
 //! Hard pre-socket guards: every method returns

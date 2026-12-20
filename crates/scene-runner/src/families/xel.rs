@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 use super::{base_env, ensure_runtime_exe, exe_dir_of, game_dir_of};
 use crate::adapter::{
     AttachStrategy, FamilyAdapter, LaunchPlan, ModScanReport, PortFamily, RunContext, RunnerError,

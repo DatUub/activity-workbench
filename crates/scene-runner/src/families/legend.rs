@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 use super::{
     base_env, ensure_runtime_exe, exe_dir_of, game_dir_of, maybe_rdna4_issue, standard_execute_args,
 };

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Canonical Series S (1080p) and Series X (4K) console-parity profiles.
 
 use serde::{Deserialize, Serialize};

@@ -12,6 +12,7 @@
   run directory once, right after manifest.json, when a run code is supplied),
   or with no arguments to print the collected object as JSON.
 #>
+# SPDX-License-Identifier: GPL-3.0-or-later
 [CmdletBinding()]
 param(
     [string]$OutPath = '',

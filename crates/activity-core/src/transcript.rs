@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Deterministic (zero-AI) parser for Bot 1 accepted Tester application transcripts.
 //!
 //! Handles both full `requests_desk.py::transcript()` `.txt` files and plain

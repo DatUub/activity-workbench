@@ -3,7 +3,7 @@ name = "workbench-core"
 version = "0.1.0"
 edition = "2021"
 description = "Pure-Rust core for the actiVIty Workbench fork of LUNA Benchmark Studio: PII scrubber, opt-in HTTP client, drafts and telemetry schema."
-license = "MIT"
+license = "GPL-3.0-or-later"
 
 [dependencies]
 activity-core = { path = "../activity-core" }

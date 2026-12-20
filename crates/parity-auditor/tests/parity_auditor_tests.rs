@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 use activity_core::telemetry::{DirtyParityManifest, PcInfo};
 use parity_auditor::{
     audit_parity, check_declared_hashes, check_declared_mod_files, classify_missing_artifacts,

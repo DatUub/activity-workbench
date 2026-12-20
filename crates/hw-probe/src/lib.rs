@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Automatic cross-platform hardware verifier for actiVIty Workbench.
 //!
 //! Windows uses DXGI `EnumAdapters1` for true 64-bit `DedicatedVideoMemory`,

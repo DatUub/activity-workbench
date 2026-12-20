@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Windows DXGI 64-bit VRAM + Display-class driver version probe.
 
 use crate::{probe_sysinfo, select_primary_adapter, ProbeError};

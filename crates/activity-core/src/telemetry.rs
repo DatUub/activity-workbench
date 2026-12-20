@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Typed telemetry structs matching `docs/TELEMETRY-SCHEMA.md`.
 
 use serde::{Deserialize, Serialize};

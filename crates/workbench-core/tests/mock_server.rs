@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Minimal loopback HTTP mock server for client/draft tests (stdlib only).
 #![allow(dead_code)]
 

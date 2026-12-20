@@ -3,7 +3,7 @@ name = "workbench-cli"
 version = "0.1.0"
 edition = "2021"
 description = "activity-workbench-cli binary: scrub, scan, draft build/list, status, hw-probe, pack-7z, run."
-license = "MIT"
+license = "GPL-3.0-or-later"
 
 [[bin]]
 name = "activity-workbench-cli"

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! All 7 named per-family `GateCounterParser` implementations.
 //!
 //! Hard invariant: EVERY parser keeps `g2_display_status = "hold"` until a

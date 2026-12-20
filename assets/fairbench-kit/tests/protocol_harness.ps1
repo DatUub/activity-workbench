@@ -11,6 +11,7 @@
   inside Invoke-PassAttempt and cannot run without a launch. The fake-run
   simulations that exercise the real runner cover the behaviour end to end.
 #>
+# SPDX-License-Identifier: GPL-3.0-or-later
 $ErrorActionPreference = 'Continue'
 $KitRoot = Split-Path -Parent $PSScriptRoot
 $Work = Join-Path $env:TEMP ("fairbench-protocol-harness-" + [guid]::NewGuid().ToString('N'))

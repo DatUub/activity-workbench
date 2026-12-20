@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Tier-rule coverage, gate fidelity penalties, and B9 Arc/macOS bonus slots.
 //!
 //! Mirrors `activity-bot/coverage.py` plus locked decision B9: Windows & Linux

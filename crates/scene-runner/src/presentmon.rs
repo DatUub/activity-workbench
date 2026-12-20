@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Concurrent unelevated ETW `PresentMon.exe` (2.6.1) sidecar helpers and CSV parser.
 
 use serde::{Deserialize, Serialize};

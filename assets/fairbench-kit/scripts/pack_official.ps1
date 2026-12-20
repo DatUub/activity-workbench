@@ -31,6 +31,7 @@
   only the runner's own logs ship. Raw PresentMon CSVs and data_* staging
   dirs are excluded.
 #>
+# SPDX-License-Identifier: GPL-3.0-or-later
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$RunDir,

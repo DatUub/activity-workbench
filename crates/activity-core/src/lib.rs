@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! activity-core: pure portable Rust domain crate shared by actiVIty Workbench
 //! and actiVIty Tester Bot.
 //!

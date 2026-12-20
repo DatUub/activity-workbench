@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Typed contamination findings from a scene-runner mod scan and from
 //! declared `mod.json` manifests.
 //!
