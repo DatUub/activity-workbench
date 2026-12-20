@@ -9,7 +9,7 @@ gate receipts use schema v1 (`schemas/gate_receipt.schema.json`, fixtures in
 
 ## Windows build
 
-The v0.7.0 portable bundle includes `activity-workbench.exe` and the
+The v0.8.0 portable bundle includes `activity-workbench.exe` and the
 `fairbench-kit/` folder with its scripts, saves, PresentMon and scrubber.
 Keep them together in a writable folder. Published builds are listed on
 [GitHub Releases](https://github.com/DatUub/activity-workbench/releases).
@@ -18,18 +18,18 @@ Keep them together in a writable folder. Published builds are listed on
 
 1. Extract the bundle and launch `activity-workbench.exe`. The kit uses
    Windows PowerShell. PresentMon needs ETW access to capture frame data.
-2. Open **Settings** and enter the bot API address supplied by staff.
-   `http://127.0.0.1:8765` connects to a bot on this PC. Turn on
-   **Connect to actiVIty**, read the privacy notice and accept it if you
-   agree. **Test connection** checks the server.
-3. Get a code with `/workbench link` in Discord. Enter it in Settings and
-   click **Link**. Claim a build in Discord, then use **Refresh** in
-   **Run queue**. A claim for both consoles produces two rows.
-4. Choose the **Game executable** in Run setup. The game and the build
-   are separate files. **Add** selects a console run. Use **Up**, **Down**,
-   **Remove** or **Unselect** to edit the order.
-5. Click **Start queue**. Workbench checks each claim, prepares the build,
-   launches FairBench and saves a scrubbed draft before continuing.
+2. In **Run queue**, enter the bot API address supplied by staff.
+   `http://127.0.0.1:8765` connects to a bot running on this PC.
+   Get a code from `/workbench link` in Discord. Enter it, click **Connect
+   and link** and review the privacy notice before accepting.
+3. Claim a build in Discord and press **Refresh**. Choose your game
+   executable under **Run setup**. Keep the FairBench kit beside the app.
+4. **Start all** runs eligible assignments in the order shown. To select a
+   subset or change the order, use **+ Add**, **Up**, **Down** and
+   **Remove**, then **Start queue**. A claim for both consoles creates
+   separate Series S and X runs. Use **Single** for a manual build.
+5. Workbench verifies the claim, compiles its build, launches FairBench
+   and saves a scrubbed draft for each console before continuing.
    **Pause after run** waits for the current result. **Stop run** interrupts
    the benchmark and leaves the item queued. On restart, check the saved
    order and press **Start queue** to continue.
@@ -40,7 +40,15 @@ Keep them together in a writable folder. Published builds are listed on
 
 For a local benchmark, select **Single run**, leave the code blank and
 choose both executables. The resulting ZIP stays local. You can also
-import an existing folder or ZIP here and supply its claim code.
+choose **Import result** or drop a folder or ZIP into the window to
+review a previous run without compiling a build.
+
+## Appearance
+
+**Color** in the top bar and **Accent color** in Settings share the same
+12 choices as [actiVIty](https://activity.wtf/). The dark theme starts
+with pink. The color changes immediately and stays in the portable
+`settings.json` file. Fonts and the wave background work offline.
 
 ## Getting a build
 
@@ -104,7 +112,7 @@ All runtime files live next to the executable (falling back to the current
 working directory when the executable path is unavailable); parent
 directories are created automatically:
 
-- `settings.json` — opt-in switches, pairing token, game path and pending run order
+- `settings.json` — opt-in switches, pairing token, accent, game path and pending run order
 - `logs/workbench.log` — persistent Activity Log, full history
 - `logs/workbench.latest.log` — same lines, current session only
 - `drafts/` — scrubbed draft queue

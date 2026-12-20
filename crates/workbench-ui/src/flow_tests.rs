@@ -186,7 +186,7 @@ async fn drive(app: &mut AppState, event: Message, local: bool) {
     }
 }
 #[cfg(windows)]
-fn two_console_run(port: Option<u16>) {
+fn two_console_run(port: Option<u16>, start_all: bool) {
     tokio::runtime::Runtime::new().unwrap().block_on(async {
         let dir = tempfile::Builder::new()
             .prefix("workbench test ")
@@ -195,10 +195,12 @@ fn two_console_run(port: Option<u16>) {
         let mut app = state(dir.path());
         if let Some(port) = port {
             app.settings.api_base_url = format!("http://127.0.0.1:{port}");
-            app.settings.connect_activity = true;
-            app.settings.auto_send_runs = true;
+            if std::env::var_os("WORKBENCH_E2E_REVIEW").is_none() {
+                let _ = app.update(Message::ToggleSetting(SettingToggle::AutoSend, true));
+            }
             let _ = app.update(Message::PairCodeChanged("TESTLINK".into()));
-            let _ = app.update(Message::SubmitPair);
+            let _ = app.update(Message::ConnectAndLink);
+            assert!(!app.settings.connect_activity);
             assert!(app.transparency_modal.open);
             let _ = app.update(Message::TransparencyCheckChanged(true));
             drive(&mut app, Message::AcceptTransparency(true), false).await;
@@ -207,12 +209,17 @@ fn two_console_run(port: Option<u16>) {
         }
         assert!(app.linked(), "{:?}", app.toast);
         assert_eq!(app.assignments.len(), 2, "{:?}", app.toast);
-        queue(&mut app, Q::AddAll);
-        queue(&mut app, Q::Move(1, 0));
-        if port.is_some() {
-            drive(&mut app, Message::Queue(Q::Start), false).await;
+        let start = if start_all {
+            Q::StartAll
         } else {
-            queue(&mut app, Q::Start);
+            queue(&mut app, Q::AddAll);
+            queue(&mut app, Q::Move(1, 0));
+            Q::Start
+        };
+        if port.is_some() {
+            drive(&mut app, Message::Queue(start), false).await;
+        } else {
+            queue(&mut app, start);
             drive(&mut app, Message::AssignmentsLoaded(Ok(claims())), true).await;
         }
         assert_eq!(app.runner.phase, Phase::Idle, "{:?}", app.toast);
@@ -221,9 +228,30 @@ fn two_console_run(port: Option<u16>) {
         let order = fs::read_to_string(dir.path().join("order.txt")).unwrap();
         assert_eq!(
             order.lines().collect::<Vec<_>>(),
-            [format!("{CODE} series-x"), format!("{CODE} series-s")]
+            if start_all {
+                [format!("{CODE} series-s"), format!("{CODE} series-x")]
+            } else {
+                [format!("{CODE} series-x"), format!("{CODE} series-s")]
+            }
         );
         assert_eq!(app.drafts.len(), 2);
+        if port.is_some() && !app.settings.auto_send_runs {
+            assert!(app.drafts.iter().all(|d| d.status == DraftStatus::Pending));
+            assert!(app.assignments.iter().all(|s| !app.available_run(s)));
+            let id = app.drafts[0].id.clone();
+            let _ = app.update(Message::ReviewDraft(id.clone()));
+            assert_eq!(app.active_tab, Tab::Drafts);
+            assert_eq!(app.selected_draft.as_ref(), Some(&id));
+            drive(&mut app, Message::SendDraft(id), false).await;
+            assert_eq!(
+                app.drafts
+                    .iter()
+                    .filter(|d| d.status == DraftStatus::Sent)
+                    .count(),
+                1
+            );
+            drive(&mut app, Message::BatchSendPending, false).await;
+        }
         if port.is_some() {
             assert!(app.assignments.is_empty());
         }
@@ -249,18 +277,21 @@ fn two_console_run(port: Option<u16>) {
 #[cfg(windows)]
 #[test]
 fn two_console_queue_runs_to_reviewable_drafts() {
-    two_console_run(None)
+    two_console_run(None, false)
 }
 #[cfg(windows)]
 #[test]
 #[ignore = "requires a local Activity API with a disposable TESTLINK pairing and BOTH claim"]
 fn paired_queue_to_local_bot() {
-    two_console_run(Some(
-        std::env::var("WORKBENCH_E2E_PORT")
-            .unwrap()
-            .parse()
-            .unwrap(),
-    ))
+    two_console_run(
+        Some(
+            std::env::var("WORKBENCH_E2E_PORT")
+                .unwrap()
+                .parse()
+                .unwrap(),
+        ),
+        std::env::var_os("WORKBENCH_E2E_START_ALL").is_some(),
+    )
 }
 
 #[test]
@@ -268,14 +299,20 @@ fn render_workbench_at_minimum_size() {
     use iced::advanced::renderer::{Headless, Style};
     let dir = tempfile::tempdir().unwrap();
     let mut app = state(dir.path());
+    for font in appearance::FONTS {
+        iced::advanced::graphics::text::font_system()
+            .write()
+            .unwrap()
+            .load_font(std::borrow::Cow::Borrowed(font));
+    }
     let mut renderer = iced::futures::executor::block_on(iced::Renderer::new(
-        Font::DEFAULT,
+        appearance::UI,
         iced::Pixels(16.),
         Some("tiny-skia"),
     ))
     .unwrap();
     let mut render = |app: &AppState, name: &str| {
-        let theme = workspace::theme(app);
+        let theme = appearance::theme(app);
         let size = iced::Size::new(1040u32, 690u32);
         let mut ui = iced_runtime::UserInterface::build(
             app.view(),
@@ -300,7 +337,7 @@ fn render_workbench_at_minimum_size() {
             },
             iced::mouse::Cursor::Unavailable,
         );
-        if name == "queue" {
+        if matches!(name, "queue" | "ready" | "colors" | "pairing") {
             use iced::{
                 mouse::{Button, Cursor, Event as Mouse},
                 Event,
@@ -311,15 +348,36 @@ fn render_workbench_at_minimum_size() {
                     Event::Mouse(Mouse::ButtonPressed(Button::Left)),
                     Event::Mouse(Mouse::ButtonReleased(Button::Left)),
                 ],
-                Cursor::Available(iced::Point::new(570., 94.)),
+                Cursor::Available(match name {
+                    "colors" => iced::Point::new(700., 92.),
+                    "pairing" => iced::Point::new(531., 380.),
+                    _ => iced::Point::new(570., 94.),
+                }),
                 &mut renderer,
                 &mut iced::advanced::clipboard::Null,
                 &mut messages,
             );
-            assert!(
-                matches!(messages.as_slice(), [Message::Queue(Q::Start)]),
-                "{messages:?}"
-            );
+            match name {
+                "ready" => assert!(
+                    matches!(messages.as_slice(), [Message::Queue(Q::StartAll)]),
+                    "{messages:?}"
+                ),
+                "colors" => assert!(
+                    matches!(
+                        messages.as_slice(),
+                        [Message::SelectAccent(appearance::Accent("cyan", _))]
+                    ),
+                    "{messages:?}"
+                ),
+                "pairing" => assert!(
+                    matches!(messages.as_slice(), [Message::ConnectAndLink]),
+                    "{messages:?}"
+                ),
+                _ => assert!(
+                    matches!(messages.as_slice(), [Message::Queue(Q::Start)]),
+                    "{messages:?}"
+                ),
+            }
         }
         let pixels = renderer.screenshot(size, 1., theme.palette().background);
         assert_eq!(pixels.len(), 1040 * 690 * 4);
@@ -327,12 +385,24 @@ fn render_workbench_at_minimum_size() {
             fs::write(PathBuf::from(output).join(format!("{name}.rgba")), pixels).unwrap();
         }
     };
+    let game = std::mem::take(&mut app.settings.game_exe);
     render(&app, "first");
+    app.settings.game_exe = game;
+    let _ = app.update(Message::TogglePalette);
+    render(&app, "colors");
+    let _ = app.update(Message::TogglePalette);
+    app.pair_code = "EXAMPLE".into();
+    render(&app, "pairing");
+    app.pair_code.clear();
     linked(&mut app);
+    render(&app, "ready");
     queue(&mut app, Q::AddAll);
     render(&app, "queue");
+    let _ = app.update(Message::SelectAccent(appearance::ACCENTS[5]));
+    render(&app, "cyan");
     for (tab, name) in [
         (Tab::Single, "single"),
+        (Tab::Import, "import"),
         (Tab::Drafts, "drafts"),
         (Tab::Dirty, "failed"),
         (Tab::Gates, "results"),
@@ -456,4 +526,89 @@ fn switching_servers_requires_an_explicit_unlink_and_preserves_local_files() {
     assert!(Path::new(&app.settings.game_exe).is_file());
     let _ = app.update(Message::ApiBaseUrlChanged("http://localhost:9000".into()));
     assert_eq!(app.settings.api_base_url, "http://localhost:9000");
+}
+
+#[test]
+fn site_accents_persist_without_touching_game_or_queue() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = state(dir.path());
+    linked(&mut app);
+    queue(&mut app, Q::AddAll);
+    assert_eq!(
+        appearance::theme(&app).palette().primary,
+        iced::color!(0xff4fa3)
+    );
+    for accent in appearance::ACCENTS {
+        let _ = app.update(Message::SelectAccent(accent));
+        let restored = Settings::load_from(&app.settings_path);
+        assert_eq!(appearance::Accent::for_settings(&restored), accent);
+        assert_eq!(appearance::theme(&app).palette().primary, accent.1);
+        assert_eq!(restored.run_queue.len(), 2);
+        assert_eq!(restored.game_exe, app.settings.game_exe);
+    }
+    let legacy: Settings = serde_json::from_str(r#"{"game_exe":"game.exe"}"#).unwrap();
+    assert_eq!(legacy.accent, "pink");
+    app.settings.accent = "unsupported".into();
+    assert_eq!(
+        appearance::theme(&app).palette().primary,
+        iced::color!(0xff4fa3)
+    );
+}
+#[test]
+fn cancelling_first_link_keeps_network_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = state(dir.path());
+    let _ = app.update(Message::PairCodeChanged("SAMPLE".into()));
+    let _ = app.update(Message::ConnectAndLink);
+    assert!(app.transparency_modal.open);
+    let _ = app.update(Message::CloseTransparencyModal);
+    let _ = app.update(Message::AcceptTransparency(true));
+    assert!(!app.settings.transparency_accepted && !app.settings.connect_activity);
+    assert!(!app.active_ops.contains("pair"));
+}
+#[test]
+fn start_all_skips_completed_pending_manual_and_expired_work() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut app = state(temp.path());
+    linked(&mut app);
+    let mut expired = app.assignments[1].clone();
+    expired.claim_id = 12;
+    expired.expires_at = app.now_unix - 5;
+    app.assignments.push(expired);
+    let mut manual = app.assignments[1].clone();
+    manual.claim_id = 15;
+    manual.repo_url.clear();
+    app.assignments.push(manual);
+    let pending = build_draft(
+        &app.queue,
+        &temp.path().join("fixture.zip"),
+        CODE,
+        "S",
+        &BuildOptions::default(),
+    )
+    .unwrap();
+    app.drafts.push(pending);
+    let mut done = app.drafts[0].clone();
+    done.status = DraftStatus::Sent;
+    done.run_code = "AV-1111222233334444".into();
+    let mut sent = app.assignments[0].clone();
+    sent.run_code = done.run_code.clone();
+    app.assignments.push(sent);
+    app.drafts.push(done);
+    queue(&mut app, Q::StartAll);
+    assert_eq!(app.settings.run_queue, vec![app.assignments[1].clone()]);
+    assert_eq!(app.runner.phase, Phase::Checking);
+}
+#[test]
+fn import_never_triggers_a_clone() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut app = state(temp.path());
+    linked(&mut app);
+    let _ = app.update(Message::FileDropped(temp.path().join("fixture.zip")));
+    let _ = app.update(Message::RunCodeChanged(CODE.into()));
+    assert_eq!(app.active_tab, Tab::Import);
+    assert!(!app.runner_busy());
+    assert_eq!(app.build_expires_at, Some(app.assignments[0].expires_at));
+    let _ = app.update(Message::LocalRun);
+    assert!(app.run_code.is_empty() && app.input_path.is_empty());
 }

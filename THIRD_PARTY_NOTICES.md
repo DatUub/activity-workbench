@@ -41,9 +41,9 @@ texts in the appendix use placeholders where the SPDX template leaves the
 holder/year open.
 
 
-## Rust dependencies (Cargo.lock, 506 packages total)
+## Rust dependencies (Cargo.lock, 512 packages total)
 
-Third-party crates: 499 (the remaining 7 packages in `Cargo.lock` are the
+Third-party crates: 505 (the remaining 7 packages in `Cargo.lock` are the
 workspace crates of this repository, licensed under GPL-3.0-or-later — see `LICENSE`).
 Generated from `cargo +1.98.1 metadata --format-version 1 --locked`; license
 expressions are reproduced verbatim from each crate's `Cargo.toml` metadata.
@@ -237,7 +237,7 @@ Repository URLs are the crate's `repository` metadata (falling back to `homepage
 | rustls-webpki | 0.103.17 | [https://github.com/rustls/webpki](https://github.com/rustls/webpki) |
 | untrusted | 0.9.0 | [https://github.com/briansmith/untrusted](https://github.com/briansmith/untrusted) |
 
-### `MIT` (109 crates)
+### `MIT` (110 crates)
 
 | Crate | Version | Repository |
 | --- | --- | --- |
@@ -258,6 +258,7 @@ Repository URLs are the crate's `repository` metadata (falling back to `homepage
 | dispatch | 0.2.0 | [http://github.com/SSheldon/rust-dispatch](http://github.com/SSheldon/rust-dispatch) |
 | dlib | 0.5.3 | [https://github.com/elinorbgr/dlib](https://github.com/elinorbgr/dlib) |
 | endi | 1.1.1 | [https://github.com/zeenix/endi](https://github.com/zeenix/endi) |
+| float_next_after | 1.0.0 | [https://gitlab.com/bronsonbdevost/next_afterf](https://gitlab.com/bronsonbdevost/next_afterf) |
 | fontconfig-parser | 0.5.9 | [https://github.com/Riey/fontconfig-parser](https://github.com/Riey/fontconfig-parser) |
 | fontdb | 0.23.0 | [https://github.com/RazrFalcon/fontdb](https://github.com/RazrFalcon/fontdb) |
 | generic-array | 0.14.7 | [https://github.com/fizyk20/generic-array.git](https://github.com/fizyk20/generic-array.git) |
@@ -351,7 +352,7 @@ Repository URLs are the crate's `repository` metadata (falling back to `homepage
 | zvariant_derive | 5.15.1 | [https://github.com/z-galaxy/zbus/](https://github.com/z-galaxy/zbus/) |
 | zvariant_utils | 4.2.0 | [https://github.com/z-galaxy/zbus/](https://github.com/z-galaxy/zbus/) |
 
-### `MIT OR Apache-2.0` (230 crates)
+### `MIT OR Apache-2.0` (235 crates)
 
 | Crate | Version | Repository |
 | --- | --- | --- |
@@ -460,6 +461,11 @@ Repository URLs are the crate's `repository` metadata (falling back to `homepage
 | litrs | 1.1.0 | [https://github.com/LukasKalbertodt/litrs](https://github.com/LukasKalbertodt/litrs) |
 | lock_api | 0.4.14 | [https://github.com/Amanieu/parking_lot](https://github.com/Amanieu/parking_lot) |
 | log | 0.4.35 | [https://github.com/rust-lang/log](https://github.com/rust-lang/log) |
+| lyon | 1.0.19 | [https://github.com/nical/lyon](https://github.com/nical/lyon) |
+| lyon_algorithms | 1.0.22 | [https://github.com/nical/lyon](https://github.com/nical/lyon) |
+| lyon_geom | 1.0.20 | [https://github.com/nical/lyon](https://github.com/nical/lyon) |
+| lyon_path | 1.0.19 | [https://github.com/nical/lyon](https://github.com/nical/lyon) |
+| lyon_tessellation | 1.0.23 | [https://github.com/nical/lyon](https://github.com/nical/lyon) |
 | memmap2 | 0.9.12 | [https://github.com/RazrFalcon/memmap2-rs](https://github.com/RazrFalcon/memmap2-rs) |
 | metal | 0.32.0 | [https://github.com/gfx-rs/metal-rs](https://github.com/gfx-rs/metal-rs) |
 | naga | 27.0.3 | [https://github.com/gfx-rs/wgpu](https://github.com/gfx-rs/wgpu) |
@@ -701,6 +707,18 @@ Repository URLs are the crate's `repository` metadata (falling back to `homepage
 Group total check: 499 of 499 third-party crates listed above.
 
 
+
+## Workbench typefaces
+
+Workbench embeds the following fonts from Google Fonts. Each font ships with
+its own copyright notice and SIL Open Font License in `assets/fonts/`.
+
+- [Urbanist](https://github.com/google/fonts/tree/main/ofl/urbanist) — Copyright 2021 The Urbanist Project Authors (https://github.com/coreyhu/Urbanist). [License](assets/fonts/urbanist/OFL.txt)
+- [Questrial](https://github.com/google/fonts/tree/main/ofl/questrial) — Copyright 2011 The Questrial Project Authors (https://github.com/googlefonts/questrial). [License](assets/fonts/questrial/OFL.txt)
+- [Numans](https://github.com/google/fonts/tree/main/ofl/numans) — Copyright (c) 2011, Jovanny Lemonad (http://www.jovanny.ru). [License](assets/fonts/numans/OFL.txt)
+
+The desktop theme uses [actiVIty](https://activity.wtf/)'s dark palette and
+accent colors. Workbench draws its own wave background using iced and lyon.
 
 ## Bundled non-crate assets (assets/fairbench-kit)
 

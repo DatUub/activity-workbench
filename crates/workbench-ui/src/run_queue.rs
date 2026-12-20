@@ -7,6 +7,7 @@ use super::*;
 pub(super) enum QueueAction {
     Toggle(RunSpec),
     AddAll,
+    StartAll,
     Remove(usize),
     Move(usize, usize),
     Clear,
@@ -121,10 +122,30 @@ impl AppState {
             None
         }
     }
+    pub(super) fn pending_run(&self, spec: &RunSpec) -> Option<&Draft> {
+        self.drafts.iter().find(|d| {
+            !d.crashed
+                && d.console == spec.console
+                && d.run_code.eq_ignore_ascii_case(&spec.run_code)
+                && d.status == DraftStatus::Pending
+        })
+    }
+    pub(super) fn available_run(&self, spec: &RunSpec) -> bool {
+        !spec.repo_url.trim().is_empty()
+            && spec.expires_at > self.now_unix
+            && valid_code(&spec.run_code)
+            && self.pending_run(spec).is_none()
+            && !submitted(&self.drafts, spec)
+            && !self.settings.run_queue.iter().any(|s| same_run(s, spec))
+    }
     pub(super) fn start_issue(&self) -> Option<&'static str> {
         if self.settings.run_queue.is_empty() {
-            Some("Add a console assignment to start.")
-        } else if self.active_ops.contains("pair") || self.active_ops.contains("unlink") {
+            return Some("Add a console assignment to start.");
+        }
+        self.launch_issue()
+    }
+    pub(super) fn launch_issue(&self) -> Option<&'static str> {
+        if self.active_ops.contains("pair") || self.active_ops.contains("unlink") {
             Some("Wait for pairing to finish.")
         } else if !self.linked() {
             Some("Link your Discord account and turn on Connect.")
@@ -226,6 +247,9 @@ impl AppState {
         let Some(front) = self.settings.run_queue.first() else {
             return self.pause_run("The queue is empty.");
         };
+        if self.pending_run(front).is_some() {
+            return self.pause_run("A draft already exists for this run. Review it in Drafts or remove it before retrying.");
+        }
         if submitted(&self.drafts, front) {
             return self.pause_run(
                 "This console result has already been submitted. Remove it from the queue.",
@@ -356,8 +380,31 @@ impl AppState {
             self.runner.pause_after = !self.runner.pause_after;
             return Task::none();
         }
+        if matches!(action, StartAll | AddAll) {
+            let start = matches!(action, StartAll);
+            if start
+                && (!self.settings.run_queue.is_empty()
+                    || self.launch_issue().is_some()
+                    || self.draft_busy())
+            {
+                return Task::none();
+            }
+            for index in 0..self.assignments.len() {
+                let spec = &self.assignments[index];
+                if self.available_run(spec) {
+                    self.settings.run_queue.push(spec.clone());
+                }
+            }
+            self.save_settings();
+            return if start {
+                self.handle_queue(Start)
+            } else {
+                Task::none()
+            };
+        }
         let can_skip = matches!(action, Skip) && self.can_skip();
         let locked = usize::from(self.runner.busy());
+        let can_add = matches!(&action,Toggle(spec) if self.available_run(spec));
         let jobs = &mut self.settings.run_queue;
         match action {
             Start => {
@@ -376,15 +423,8 @@ impl AppState {
                     if i >= locked {
                         jobs.remove(i);
                     }
-                } else if spec.expires_at > self.now_unix {
+                } else if can_add {
                     jobs.push(spec)
-                }
-            }
-            AddAll => {
-                for spec in &self.assignments {
-                    if spec.expires_at > self.now_unix && !jobs.iter().any(|s| same_run(s, spec)) {
-                        jobs.push(spec.clone());
-                    }
                 }
             }
             Remove(i) if i >= locked && i < jobs.len() => {

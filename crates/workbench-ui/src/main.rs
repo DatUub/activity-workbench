@@ -9,6 +9,7 @@
 //! `transparency_accepted` are both on (enforced in `ActivityClient`
 //! and gated again before any UI task is spawned).
 
+mod appearance;
 #[cfg(test)]
 mod flow_tests;
 mod run_queue;
@@ -21,10 +22,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, Once, OnceLock};
 
-use iced::widget::{
-    button, checkbox, column, container, pick_list, row, scrollable, space, text, text_input,
-    toggler,
-};
+use iced::widget::{checkbox, column, container, pick_list, row, scrollable, space, text, toggler};
 use iced::{time, Color, Element, Font, Length, Subscription, Task, Theme};
 use workbench_core::build_fetch::{
     build_target_for_spec, fetch_site_builds, prepare_build, ready_exe_for_target,
@@ -52,6 +50,7 @@ const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 enum Tab {
     AssignmentsRun,
     Single,
+    Import,
     Drafts,
     Dirty,
     Gates,
@@ -93,6 +92,7 @@ enum SettingToggle {
 struct TransparencyModalState {
     open: bool,
     check: bool,
+    link_after_accept: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -125,6 +125,11 @@ struct ActiveRunState {
 
 #[derive(Debug, Clone)]
 enum Message {
+    SelectAccent(appearance::Accent),
+    TogglePalette,
+    LocalRun,
+    ConnectAndLink,
+    ReviewDraft(String),
     Tick(time::Instant),
     TabSelected(Tab),
     // Result messages from background tasks.
@@ -1435,6 +1440,8 @@ fn open_release_url(url: &str) -> Result<String, String> {
 struct AppState {
     runner: RunQueue,
     active_tab: Tab,
+    palette_open: bool,
+    waves: appearance::Waves,
     settings: Settings,
     settings_path: PathBuf,
     settings_warning: Option<String>,
@@ -1528,6 +1535,8 @@ impl AppState {
         let idle_timeout_text = settings.idle_timeout_sec.to_string();
         let mut state = Self {
             active_tab: Tab::AssignmentsRun,
+            palette_open: false,
+            waves: Default::default(),
             runner: RunQueue::default(),
             settings,
             settings_path,
@@ -1861,7 +1870,18 @@ impl AppState {
         self.transparency_modal = TransparencyModalState {
             open: true,
             check: false,
+            link_after_accept: false,
         };
+    }
+
+    fn can_quick_link(&self) -> bool {
+        !self.runner_busy()
+            && self.settings.token.is_none()
+            && !self.pair_code.trim().is_empty()
+            && !self.settings.api_base_url.trim().is_empty()
+            && !["pair", "unlink", "assignments", "hw-probe"]
+                .iter()
+                .any(|op| self.active_ops.contains(*op))
     }
 
     fn pair_task(&mut self) -> Task<Message> {
@@ -1889,6 +1909,7 @@ impl AppState {
         }
         if !self.settings.transparency_accepted {
             self.open_transparency();
+            self.transparency_modal.link_after_accept = true;
             return Task::none();
         }
         self.active_ops.insert("pair".to_string());
@@ -2696,6 +2717,40 @@ impl AppState {
             return Task::none();
         }
         match message {
+            Message::SelectAccent(accent) => {
+                self.settings.accent = accent.0.to_string();
+                self.waves.0.clear();
+                self.save_settings();
+                Task::none()
+            }
+            Message::LocalRun => {
+                if !self.runner_busy() {
+                    self.reset_selection();
+                    self.active_tab = Tab::Single;
+                }
+                Task::none()
+            }
+            Message::TogglePalette => {
+                self.palette_open = !self.palette_open;
+                Task::none()
+            }
+            Message::ConnectAndLink => {
+                if !self.can_quick_link() {
+                    return Task::none();
+                }
+                if !self.settings.transparency_accepted {
+                    self.open_transparency();
+                    self.transparency_modal.link_after_accept = true;
+                    return Task::none();
+                }
+                self.settings.connect_activity = true;
+                self.save_settings();
+                self.pair_task()
+            }
+            Message::ReviewDraft(id) => {
+                self.active_tab = Tab::Drafts;
+                self.update(Message::SelectDraft(id))
+            }
             Message::Queue(action) => self.handle_queue(action),
             Message::Tick(instant) => {
                 let _ = instant;
@@ -2705,6 +2760,7 @@ impl AppState {
                 Task::none()
             }
             Message::TabSelected(tab) => {
+                self.palette_open = false;
                 self.active_tab = tab;
                 if tab == Tab::Dirty && !self.active_ops.contains("list-dirty") {
                     return self.refresh_dirty_task();
@@ -3080,6 +3136,7 @@ impl AppState {
                 self.build_expires_at = run.expires_at;
                 self.crashed = false;
                 if run.code.is_empty() {
+                    self.active_tab = Tab::Import;
                     self.log(
                         ToastKind::Success,
                         "Local run complete. ZIP loaded for manual review.",
@@ -3208,12 +3265,19 @@ impl AppState {
                 Task::none()
             }
             Message::AcceptTransparency(accepted) => {
-                if accepted {
+                if !self.transparency_modal.open {
+                    return Task::none();
+                }
+                if accepted && self.transparency_modal.check {
+                    let link = self.transparency_modal.link_after_accept;
+                    if link {
+                        self.settings.connect_activity = true;
+                    }
                     self.settings.transparency_accepted = true;
                     self.save_settings();
                     self.transparency_modal.open = false;
                     self.log(ToastKind::Success, "transparency accepted");
-                    if !self.pair_code.trim().is_empty() {
+                    if link {
                         return self.pair_task();
                     }
                     if self.linked() && !self.runner_busy() {
@@ -3392,6 +3456,10 @@ impl AppState {
                 );
                 self.fairbench_console = fairbench_console;
                 self.console_choice = console_choice;
+                // Reviewing existing evidence must never start a clone or compile.
+                if self.active_tab == Tab::Import {
+                    return Task::none();
+                }
                 // A pasted run code matching a loaded claim also
                 // kicks off that claim's clone & build (same path as
                 // clicking Use; reuse/double-start guards inside).
@@ -3481,13 +3549,16 @@ impl AppState {
                     self.reset_selection();
                     self.input_path = path.display().to_string();
                     self.crashed = true;
-                    self.active_tab = Tab::Single;
+                    self.active_tab = Tab::Import;
                 }
                 Task::none()
             }
             Message::FileDropped(path) => {
+                if self.active_tab != Tab::Import {
+                    self.reset_selection();
+                }
                 self.input_path = path.display().to_string();
-                self.active_tab = Tab::Single;
+                self.active_tab = Tab::Import;
                 self.log(
                     ToastKind::Info,
                     format!("dropped path loaded: {}", self.input_path),
@@ -3498,26 +3569,53 @@ impl AppState {
     }
 
     fn single_view(&self) -> Element<'_, Message> {
-        let now = self.now_unix;
-        let mut col = column![
-            row![
-                text("Single run").size(25),
-                space().width(Length::Fill),
-                button("Clear selection").on_press(Message::Queue(QueueAction::ClearSelection))
-            ].spacing(10),
-            text("Leave the code empty for a local run. Use your Discord claim code to link a result.").size(14),
-            row![
-                text("Game executable"),
+        let importing = self.active_tab == Tab::Import;
+        let mut col = column![row![
+            text(if importing {
+                "Import result"
+            } else {
+                "Single run"
+            })
+            .font(appearance::DISPLAY)
+            .size(27),
+            space().width(Length::Fill),
+            button(if importing {
+                "Back to single run"
+            } else {
+                "Import result"
+            })
+            .on_press(Message::TabSelected(if importing {
+                Tab::Single
+            } else {
+                Tab::Import
+            })),
+            button("Clear selection").on_press_maybe(
+                (!self.runner_busy()).then_some(Message::Queue(QueueAction::ClearSelection))
+            )
+        ]
+        .align_y(iced::Alignment::Center)
+        .spacing(10),]
+        .width(Length::Fill)
+        .spacing(14);
+        if importing {
+            col=col.push(text("Select a folder or ZIP, then confirm its claim code and console before reviewing the scrubbed draft.").size(15));
+            return scrollable(col.push(self.import_view()).padding([4, 14]))
+                .height(Length::Fill)
+                .width(Length::Fill)
+                .into();
+        }
+        col=col.push(text("Leave the code empty for a local run. A Discord claim code loads the assigned build.").size(15))
+            .push(row![
+                text("Run code").width(132),
+                text_input("Optional for local runs", &self.run_code)
+                    .on_input(Message::RunCodeChanged).width(275),
+            ].align_y(iced::Alignment::Center).spacing(8))
+            .push(row![
+                text("Game executable").width(132),
                 text_input("Choose the game .exe", &self.settings.game_exe)
                     .on_input(|v| Message::Queue(QueueAction::Game(v))).width(Length::Fill),
                 button("Browse").on_press(Message::Queue(QueueAction::BrowseGame))
-            ].spacing(8),
-            row![
-                text("Run code"),
-                text_input("Optional for a local run", &self.run_code)
-                    .on_input(Message::RunCodeChanged).width(290),
-            ].spacing(8)
-        ].width(Length::Fill).spacing(12);
+            ].align_y(iced::Alignment::Center).spacing(8));
 
         // FairBench runner card.
         let kit_path = self.effective_kit_path();
@@ -3541,6 +3639,13 @@ impl AppState {
         if let Some(p) = &kit_path {
             kit_row = kit_row.push(text(p.display().to_string()).size(12));
         }
+        kit_row = kit_row
+            .push(space().width(Length::Fill))
+            .push(
+                button("Choose kit")
+                    .on_press_maybe((!self.runner_busy()).then_some(Message::BrowseKitPath)),
+            )
+            .align_y(iced::Alignment::Center);
         let launch_enabled = self.manual_issue().is_none() && !self.runner_busy();
         // Single source of truth for the runner console: a claim
         // matching the loaded run code forces it (read-only badge);
@@ -3554,15 +3659,19 @@ impl AppState {
             .clone()
             .unwrap_or_else(|| normalized_console_or_s(&self.fairbench_console));
         let profile_label = fairbench_profile_label(&effective_runner_console);
-        let mut exe_row = row![
-            text("Build executable"),
+        let exe_row = row![
+            text("Build executable").width(132),
             text_input("Choose or compile the build .exe", &self.fairbench_exe)
                 .on_input(Message::FairbenchExeChanged)
                 .width(Length::Fill),
-            button("Browse...").on_press(Message::BrowseFairbenchExe),
-            text("console:"),
+            button("Browse").on_press(Message::BrowseFairbenchExe)
         ]
+        .align_y(iced::Alignment::Center)
         .spacing(8);
+        col = col.push(exe_row);
+        let mut exe_row = row![text("Console").width(132)]
+            .align_y(iced::Alignment::Center)
+            .spacing(8);
         if let Some(forced) = &forced_console {
             exe_row = exe_row.push(badge(
                 &forced_console_badge_label(forced),
@@ -3601,62 +3710,70 @@ impl AppState {
         } else {
             self.build_status.clone()
         };
-        let can_clone_build = has_build_selection && !build_running;
+        let can_clone_build = has_build_selection && !self.runner_busy() && !build_running;
+        col = col.push(exe_row);
+        let mut actions = row![button("Launch FairBench")
+            .style(appearance::primary)
+            .padding([10, 18])
+            .on_press_maybe(launch_enabled.then_some(Message::LaunchFairBench))]
+        .spacing(12)
+        .align_y(iced::Alignment::Center);
+        if self.active_run.is_some() {
+            actions = actions.push(
+                button("Stop run")
+                    .style(iced::widget::button::danger)
+                    .on_press(Message::AbortFairBench),
+            );
+        } else if build_running {
+            actions = actions.push(text("Preparing the build...").color(appearance::MUTED));
+        } else if let Some(issue) = self.manual_issue() {
+            actions = actions.push(text(issue).size(15).color(appearance::AMBER));
+        }
+        col = col.push(actions);
         let mut runner = column![
-            text("FairBench runner").size(16),
-            kit_row,
-            exe_row,
             row![
-                text("Build:"),
+                text("Site build"),
                 pick_list(
                     build_labels,
                     self.selected_site_build_label.as_ref(),
                     Message::SiteBuildSelected,
                 )
-                .placeholder("no verified builds — Refresh site builds")
+                .placeholder("Choose a verified build")
+                .style(|theme, status| {
+                    let mut s = iced::widget::pick_list::default(theme, status);
+                    s.placeholder_color = appearance::MUTED;
+                    s.border = s.border.rounded(10);
+                    s
+                })
                 .width(Length::Fill),
-                button("Refresh site builds").on_press(Message::RefreshSiteBuilds),
+                button("Refresh").on_press(Message::RefreshSiteBuilds),
                 button("Clone & build").on_press_maybe(if can_clone_build {
                     Some(Message::CloneAndBuildClicked)
                 } else {
                     None
                 }),
             ]
+            .align_y(iced::Alignment::Center)
             .spacing(8),
-            text(format!("build status: {build_status_text}")).size(12),
+            kit_row,
             row![
                 checkbox(self.settings.idle_preflight)
-                    .label("Idle preflight")
+                    .label("Wait for idle CPU and GPU")
                     .on_toggle(|v| Message::ToggleSetting(SettingToggle::IdlePreflight, v)),
-                text("max bg CPU %:").size(12),
-                text_input("15", &self.idle_cpu_text)
-                    .on_input(Message::MaxBackgroundCpuPctChanged)
-                    .width(Length::Fixed(70.0)),
-                text("GPU %:").size(12),
-                text_input("20", &self.idle_gpu_text)
-                    .on_input(Message::MaxBackgroundGpuPctChanged)
-                    .width(Length::Fixed(70.0)),
-                text("timeout sec:").size(12),
-                text_input("120", &self.idle_timeout_text)
-                    .on_input(Message::IdleTimeoutSecChanged)
-                    .width(Length::Fixed(70.0)),
+                space().width(Length::Fill),
+                button("Run preferences").on_press(Message::TabSelected(Tab::Settings)),
             ]
-            .spacing(8),
-            row![
-                button("Launch FairBench").on_press_maybe(if launch_enabled {
-                    Some(Message::LaunchFairBench)
-                } else {
-                    None
-                }),
-                button("Abort run").on_press_maybe(if self.active_run.is_some() {
-                    Some(Message::AbortFairBench)
-                } else {
-                    None
-                }),
-            ]
+            .align_y(iced::Alignment::Center)
             .spacing(8),
         ]
-        .spacing(8);
+        .spacing(12);
+        if build_status_text != "idle" {
+            runner = runner.push(
+                text(truncate_status_line(&build_status_text, 115))
+                    .size(14)
+                    .color(appearance::MUTED),
+            );
+        }
         if matches!(claim_console, ClaimRunnerConsole::Both) {
             runner = runner.push(text("claim allows both — choose console").size(12));
         }
@@ -3693,12 +3810,28 @@ impl AppState {
                     .width(Length::Fill),
             );
         }
-        if let Some(issue) = self.manual_issue() {
-            runner = runner.push(text(issue).size(14).color(Color::from_rgb8(255, 198, 109)));
-        }
         col = col.push(card(runner));
 
-        // Build scrubbed draft card.
+        if let Some(last) = &self.runner.last_result {
+            col = col.push(
+                row![
+                    text(truncate_status_line(last, 95))
+                        .size(15)
+                        .width(Length::Fill),
+                    button("View drafts").on_press(Message::TabSelected(Tab::Drafts))
+                ]
+                .spacing(10),
+            );
+        }
+        scrollable(col.padding([4, 14]))
+            .height(Length::Fill)
+            .width(Length::Fill)
+            .into()
+    }
+
+    fn import_view(&self) -> Element<'_, Message> {
+        let now = self.now_unix;
+        let forced_console = self.forced_runner_console();
         let build_valid = !self.input_path.trim().is_empty()
             && !self.run_code.trim().is_empty()
             && !self.runner_busy()
@@ -3733,14 +3866,14 @@ impl AppState {
         let draft_code_row = draft_code_row
             .push(
                 checkbox(self.crashed)
-                    .label("crashed run (failed_runs)")
+                    .label("Crashed run")
                     .on_toggle(Message::CrashedChanged),
             )
             .width(Length::Fill);
         let mut builder = column![
-            text("Build scrubbed draft").size(16),
+            text("Result details").font(appearance::DISPLAY).size(19),
             row![
-                text("input (folder/ZIP):"),
+                text("Result folder or ZIP"),
                 text_input("C:\\path\\run-folder or run.zip", &self.input_path)
                     .on_input(Message::InputPathChanged)
                     .width(Length::Fill),
@@ -3748,9 +3881,11 @@ impl AppState {
             .spacing(8)
             .width(Length::Fill),
             row![
-                button("Browse Folder...").on_press(Message::BrowseInputFolder),
-                button("Browse ZIP...").on_press(Message::BrowseInputZip),
-                text("(or drag and drop a folder/ZIP)").size(12),
+                button("Browse folder").on_press(Message::BrowseInputFolder),
+                button("Browse ZIP").on_press(Message::BrowseInputZip),
+                text("You can also drop the result here.")
+                    .size(14)
+                    .color(appearance::MUTED),
             ]
             .spacing(8),
             draft_code_row,
@@ -3779,21 +3914,18 @@ impl AppState {
                 builder.push(text("Enter an input folder/ZIP and a run code to build.").size(12));
         }
         builder = builder.push(
-            button("Build scrubbed draft").on_press_maybe(if build_valid {
-                Some(Message::BuildDraft)
-            } else {
-                None
-            }),
+            button("Build scrubbed draft")
+                .style(appearance::primary)
+                .on_press_maybe(if build_valid {
+                    Some(Message::BuildDraft)
+                } else {
+                    None
+                }),
         );
         builder = builder.push(text(
-            "Dumps (.dmp/.mdmp/.etl/.evtx) are always stripped; screenshots are stripped unless \
-             screenshot capture is on in Settings.",
+            "Workbench strips memory dumps and traces. Screenshots are excluded unless you enable them in Settings.",
         ));
-        col = col.push(card(builder));
-        scrollable(col.padding([4, 14]))
-            .height(Length::Fill)
-            .width(Length::Fill)
-            .into()
+        card(builder)
     }
 
     fn drafts_view(&self) -> Element<'_, Message> {
@@ -3814,16 +3946,18 @@ impl AppState {
                 d.status == DraftStatus::Pending && d.expires_at.is_none_or(|expiry| expiry > now)
             });
         let mut col = column![
-            text("Scrubbed Drafts").size(24),
+            text("Drafts").font(appearance::DISPLAY).size(27),
             hrule(),
             row![
                 button("Refresh").on_press_maybe(available.then_some(Message::RefreshDrafts)),
-                button("Send Selected").on_press_maybe(if can_send {
-                    selected.map(|d| Message::SendDraft(d.id.clone()))
-                } else {
-                    None
-                }),
-                button(text(format!("Batch Send Pending ({pending_count})"))).on_press_maybe(
+                button("Send selected")
+                    .style(appearance::primary)
+                    .on_press_maybe(if can_send {
+                        selected.map(|d| Message::SendDraft(d.id.clone()))
+                    } else {
+                        None
+                    }),
+                button(text(format!("Send all pending ({pending_count})"))).on_press_maybe(
                     (available && self.linked() && pending_count > 0)
                         .then_some(Message::BatchSendPending)
                 ),
@@ -3851,7 +3985,7 @@ impl AppState {
             let is_selected = self.selected_draft.as_deref() == Some(d.id.as_str());
             let mut r = row![
                 button(
-                    text(format!("{}  {} [{}]", d.run_code, d.console, d.id))
+                    text(format!("{}   /   Series {}", d.run_code, d.console))
                         .width(Length::Fixed(320.0))
                 )
                 .on_press(Message::SelectDraft(d.id.clone()))
@@ -4107,7 +4241,7 @@ impl AppState {
             }
         };
         let mut col = column![
-            text("Gates & Results").size(24),
+            text("Results").font(appearance::DISPLAY).size(27),
             hrule(),
             row![
                 button("Refresh").on_press_maybe(if self.gate_runs_loading {
@@ -4241,7 +4375,7 @@ impl AppState {
 
     fn settings_view(&self) -> Element<'_, Message> {
         let mut col = column![].spacing(10).width(Length::Fill);
-        let mut heading = row![text("Settings").size(24)]
+        let mut heading = row![text("Settings").font(appearance::DISPLAY).size(27)]
             .align_y(iced::Alignment::Center)
             .spacing(10);
         if let Some(saved) = &self.saved_at {
@@ -4252,11 +4386,19 @@ impl AppState {
             );
         }
         col = col.push(heading);
-        col = col.push(hrule());
+        col = col.push(card(
+            row![
+                text("Accent color").font(appearance::DISPLAY).size(18),
+                space().width(Length::Fill),
+                appearance::picker(appearance::Accent::for_settings(&self.settings))
+            ]
+            .spacing(12)
+            .align_y(iced::Alignment::Center),
+        ));
         if let Some(w) = &self.settings_warning {
             col = col.push(text(w.as_str()).color(Color::from_rgb8(230, 180, 80)));
         }
-        col = col.push(text("Connect to the testing server").size(18));
+        col = col.push(text("Testing server").font(appearance::DISPLAY).size(20));
         col = col.push(
             text(if self.settings.token.is_some() {
                 "Unlink this device to change the server address."
@@ -4287,32 +4429,37 @@ impl AppState {
                 .label("Connect to actiVIty")
                 .on_toggle(|v| Message::ToggleSetting(SettingToggle::Connect, v)),
         );
-        col = col
-            .push(text("Get a code with /workbench link in Discord and enter it here.").size(15));
-        col = col.push(
-            row![
-                text("Pairing code"),
-                text_input("10-minute code", &self.pair_code)
-                    .secure(true)
-                    .on_input(Message::PairCodeChanged)
-                    .on_submit(Message::SubmitPair)
-                    .width(Length::Fixed(220.0)),
-                button(if self.active_ops.contains("pair") {
-                    "Linking..."
-                } else {
-                    "Link"
-                })
-                .on_press_maybe(
-                    (self.settings.connect_activity
-                        && !self.active_ops.contains("pair")
-                        && !self.pair_code.trim().is_empty()
-                        && !self.runner_busy())
-                    .then_some(Message::SubmitPair)
-                ),
-                button("View Transparency").on_press(Message::OpenTransparencyModal),
-            ]
-            .spacing(8),
-        );
+        if self.settings.token.is_none() {
+            col = col.push(
+                text("Get a code with /workbench link in Discord and enter it here.").size(15),
+            );
+            col = col.push(
+                row![
+                    text("Pairing code"),
+                    text_input("10-minute code", &self.pair_code)
+                        .secure(true)
+                        .on_input(Message::PairCodeChanged)
+                        .on_submit(Message::SubmitPair)
+                        .width(Length::Fixed(220.0)),
+                    button(if self.active_ops.contains("pair") {
+                        "Linking..."
+                    } else {
+                        "Link"
+                    })
+                    .on_press_maybe(
+                        (self.settings.connect_activity
+                            && !self.active_ops.contains("pair")
+                            && !self.pair_code.trim().is_empty()
+                            && !self.runner_busy())
+                        .then_some(Message::SubmitPair)
+                    ),
+                    button("View Transparency").on_press(Message::OpenTransparencyModal),
+                ]
+                .spacing(8),
+            );
+        } else {
+            col = col.push(button("View privacy notice").on_press(Message::OpenTransparencyModal));
+        }
         if self.confirm_unlink {
             col = col.push(
                 row![
@@ -4549,13 +4696,17 @@ impl AppState {
                 .on_toggle(Message::TransparencyCheckChanged),
             space().width(Length::Fill),
             row![
-                button("Accept")
-                    .on_press_maybe(if self.transparency_modal.check {
-                        Some(Message::AcceptTransparency(true))
-                    } else {
-                        None
-                    })
-                    .style(|theme: &Theme, status| iced::widget::button::primary(theme, status)),
+                button(if self.transparency_modal.link_after_accept {
+                    "Accept and link"
+                } else {
+                    "Accept"
+                })
+                .on_press_maybe(if self.transparency_modal.check {
+                    Some(Message::AcceptTransparency(true))
+                } else {
+                    None
+                })
+                .style(|theme: &Theme, status| iced::widget::button::primary(theme, status)),
                 button("Cancel").on_press(Message::CloseTransparencyModal),
             ]
             .spacing(8),
@@ -4573,7 +4724,11 @@ impl AppState {
             .height(Length::Fixed(610.0)),
         )
         .style(|_| container::Style {
-            background: Some(iced::Background::Color(Color::from_rgb8(32, 34, 42))),
+            background: Some(iced::Background::Color(appearance::SURFACE)),
+            border: iced::Border::default()
+                .rounded(16)
+                .width(1)
+                .color(appearance::EDGE),
             ..Default::default()
         })
         .padding(4);
@@ -4588,6 +4743,24 @@ impl AppState {
             })
             .into()
     }
+}
+
+fn text_input<'a>(placeholder: &str, value: &str) -> iced::widget::TextInput<'a, Message> {
+    iced::widget::text_input(placeholder, value)
+        .padding([8, 10])
+        .style(|theme, status| {
+            let mut style = iced::widget::text_input::default(theme, status);
+            style.placeholder = appearance::MUTED;
+            style.value = appearance::TEXT;
+            style.border = style.border.rounded(10);
+            style
+        })
+}
+
+fn button<'a>(content: impl Into<Element<'a, Message>>) -> iced::widget::Button<'a, Message> {
+    iced::widget::button(content)
+        .padding([7, 13])
+        .style(appearance::secondary)
 }
 
 fn source_link_button(label: &'static str, rel: &'static str) -> Element<'static, Message> {
@@ -4612,7 +4785,11 @@ fn card<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
         .width(Length::Fill)
         .padding(10)
         .style(|_| container::Style {
-            background: Some(iced::Background::Color(Color::from_rgb8(26, 32, 43))),
+            background: Some(iced::Background::Color(appearance::SURFACE)),
+            border: iced::Border::default()
+                .rounded(16)
+                .width(1)
+                .color(appearance::EDGE),
             ..Default::default()
         })
         .into()
@@ -4622,7 +4799,7 @@ fn hrule() -> Element<'static, Message> {
     container(space().width(Length::Fill).height(Length::Fixed(1.0)))
         .width(Length::Fill)
         .style(|_| container::Style {
-            background: Some(iced::Background::Color(Color::from_rgb8(70, 70, 80))),
+            background: Some(iced::Background::Color(appearance::EDGE)),
             ..Default::default()
         })
         .into()
@@ -5948,7 +6125,11 @@ fn main() -> iced::Result {
     install_panic_hook(workbench_log_path());
     iced::application(AppState::boot, AppState::update, AppState::view)
         .title("actiVIty Workbench")
-        .theme(workspace::theme)
+        .font(appearance::FONTS[0])
+        .font(appearance::FONTS[1])
+        .font(appearance::FONTS[2])
+        .default_font(appearance::UI)
+        .theme(appearance::theme)
         .window(iced::window::Settings {
             size: iced::Size::new(1180.0, 790.0),
             min_size: Some(iced::Size::new(1040.0, 690.0)),

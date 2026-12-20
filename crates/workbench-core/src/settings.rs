@@ -22,6 +22,10 @@ pub const DEFAULT_MAX_BACKGROUND_CPU_PCT: f64 = 15.0;
 pub const DEFAULT_MAX_BACKGROUND_GPU_PCT: f64 = 20.0;
 pub const DEFAULT_IDLE_TIMEOUT_SEC: u32 = 120;
 
+fn default_accent() -> String {
+    "pink".into()
+}
+
 fn default_api_base_url() -> String {
     DEFAULT_API_BASE_URL.to_string()
 }
@@ -66,6 +70,9 @@ pub struct Settings {
     pub kit_path_override: Option<String>,
     #[serde(default)]
     pub game_exe: String,
+    /// Same accent keys as the actiVIty website. Empty or unknown uses pink.
+    #[serde(default = "default_accent")]
+    pub accent: String,
     #[serde(default)]
     pub run_queue: Vec<crate::claims::RunSpec>,
     /// Idle preflight before a FairBench launch (default on, kit script
@@ -97,6 +104,7 @@ impl Default for Settings {
             device_label: default_device_label(),
             kit_path_override: None,
             game_exe: String::new(),
+            accent: default_accent(),
             run_queue: Vec::new(),
             idle_preflight: DEFAULT_IDLE_PREFLIGHT,
             max_background_cpu_pct: DEFAULT_MAX_BACKGROUND_CPU_PCT,

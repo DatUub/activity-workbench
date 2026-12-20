@@ -5,68 +5,43 @@ use iced::{Alignment, Border};
 use run_queue::same_run;
 use QueueAction as Q;
 
-const SURFACE: Color = Color::from_rgb8(26, 32, 43);
-const MUTED: Color = Color::from_rgb8(167, 181, 201);
-const MINT: Color = Color::from_rgb8(87, 222, 184);
-const AMBER: Color = Color::from_rgb8(255, 198, 109);
-const EDGE: Color = Color::from_rgb8(52, 64, 81);
-pub(super) fn theme(_: &AppState) -> Theme {
-    Theme::custom(
-        "Workbench",
-        iced::theme::Palette {
-            background: Color::from_rgb8(16, 21, 30),
-            text: Color::from_rgb8(237, 242, 250),
-            primary: MINT,
-            success: MINT,
-            danger: Color::from_rgb8(255, 119, 128),
-            warning: AMBER,
-        },
-    )
+use appearance::{
+    self, primary, secondary, Accent, AMBER, DANGER, DISPLAY, EDGE, LABEL, MUTED, RAISED, SUCCESS,
+    SURFACE, TEXT, UI,
+};
+fn eyebrow<'a>(label: &'static str, c: Color) -> iced::widget::Text<'a> {
+    text(label).font(LABEL).size(11).color(c)
+}
+fn cta<'a>(label: impl Into<String>, action: Option<Message>) -> iced::widget::Button<'a, Message> {
+    button(strong(label, 16))
+        .padding([10, 17])
+        .on_press_maybe(action)
+        .style(primary)
 }
 fn strong<'a>(v: impl Into<String>, size: u16) -> iced::widget::Text<'a> {
     text(v.into()).size(f32::from(size)).font(Font {
         weight: iced::font::Weight::Semibold,
-        ..Font::DEFAULT
+        ..DISPLAY
     })
 }
 fn note<'a>(v: impl Into<String>) -> iced::widget::Text<'a> {
-    text(v.into()).size(13).color(MUTED)
+    text(v.into()).size(14).color(MUTED)
 }
 fn panel<'a>(c: impl Into<Element<'a, Message>>) -> iced::widget::Container<'a, Message> {
     container(c)
         .padding(16)
         .width(Length::Fill)
         .style(|_| container::Style {
-            background: Some(SURFACE.into()),
-            border: Border::default().rounded(12).color(EDGE).width(1),
+            background: Some(SURFACE.scale_alpha(0.97).into()),
+            border: Border::default().rounded(16).color(EDGE).width(1),
             ..Default::default()
         })
-}
-fn secondary(_: &Theme, status: btn::Status) -> btn::Style {
-    let (bg, fg) = match status {
-        btn::Status::Disabled => (
-            Color::from_rgb8(31, 38, 49),
-            Color::from_rgb8(116, 130, 149),
-        ),
-        btn::Status::Hovered => (Color::from_rgb8(55, 72, 94), Color::WHITE),
-        btn::Status::Pressed => (Color::from_rgb8(42, 58, 75), MINT),
-        _ => (
-            Color::from_rgb8(38, 48, 64),
-            Color::from_rgb8(224, 231, 243),
-        ),
-    };
-    btn::Style {
-        background: Some(bg.into()),
-        text_color: fg,
-        border: Border::default().rounded(6).width(1).color(EDGE),
-        ..Default::default()
-    }
 }
 fn tool<'a>(
     label: impl Into<String>,
     action: Option<Message>,
 ) -> iced::widget::Button<'a, Message> {
-    button(strong(label, 13))
+    button(strong(label, 14))
         .padding([7, 12])
         .on_press_maybe(action)
         .style(secondary)
@@ -76,7 +51,7 @@ fn chip<'a>(label: impl Into<String>, color: Color) -> Element<'a, Message> {
         .padding([4, 8])
         .style(move |_| container::Style {
             background: Some(color.scale_alpha(0.1).into()),
-            border: Border::default().rounded(6),
+            border: Border::default().rounded(16),
             ..Default::default()
         })
         .into()
@@ -117,19 +92,22 @@ fn spacer() -> iced::widget::Space {
 }
 
 impl AppState {
-    pub(super) fn view(&self) -> Element<'_, Message> {
-        if self.transparency_modal.open {
-            return self.transparency_view();
-        }
+    fn navigation(&self, accent: Accent) -> Element<'_, Message> {
+        let mut nav = line()
+            .spacing(5)
+            .push(row![
+                strong("acti", 23),
+                strong("VI", 23).color(accent.1),
+                strong("ty", 23)
+            ])
+            .push(space().width(6))
+            .push(text("Workbench").font(UI).size(18).color(MUTED))
+            .push(space().width(11));
         let pending = self
             .drafts
             .iter()
             .filter(|d| d.status == DraftStatus::Pending)
             .count();
-        let mut nav = line()
-            .push(strong("actiVIty", 22).color(MINT))
-            .push(strong("Workbench", 22))
-            .push(space().width(16));
         for (tab, label) in [
             (Tab::AssignmentsRun, "Run queue"),
             (Tab::Single, "Single run"),
@@ -143,30 +121,82 @@ impl AppState {
             } else {
                 label.into()
             };
-            let el = button(strong(label, 14))
-                .padding([9, 12])
-                .on_press(Message::TabSelected(tab));
-            nav = nav.push(if self.active_tab == tab {
-                el.style(btn::primary)
-            } else {
-                el.style(btn::text)
-            });
+            let selected =
+                self.active_tab == tab || (tab == Tab::Single && self.active_tab == Tab::Import);
+            nav = nav.push(
+                button(strong(label, 15))
+                    .padding([9, 10])
+                    .on_press(Message::TabSelected(tab))
+                    .style(move |theme: &Theme, status| {
+                        let c = theme.palette().primary;
+                        btn::Style {
+                            background: Some(
+                                if selected {
+                                    c.scale_alpha(0.14)
+                                } else if status == btn::Status::Hovered {
+                                    RAISED
+                                } else {
+                                    Color::TRANSPARENT
+                                }
+                                .into(),
+                            ),
+                            text_color: if selected {
+                                c
+                            } else if status == btn::Status::Hovered {
+                                TEXT
+                            } else {
+                                MUTED
+                            },
+                            border: Border::default().rounded(22),
+                            ..Default::default()
+                        }
+                    }),
+            );
         }
-        nav = nav.push(spacer()).push(chip(
-            if self.linked() {
-                "Linked"
-            } else if self.settings.token.is_some() {
-                "Offline"
-            } else {
-                "Not linked"
-            },
-            if self.linked() { MINT } else { MUTED },
-        ));
-        let mut page = column![nav, hrule()]
+        let dot = container(space().width(13).height(13)).style(move |_| container::Style {
+            background: Some(accent.1.into()),
+            border: Border::default().rounded(10),
+            ..Default::default()
+        });
+        nav.push(spacer())
+            .push(
+                button(line().push(dot).push(strong("Color", 14)))
+                    .padding([7, 11])
+                    .style(secondary)
+                    .on_press(Message::TogglePalette),
+            )
+            .push(space().width(4))
+            .push(chip(
+                if self.linked() {
+                    "Linked"
+                } else if self.settings.token.is_some() {
+                    "Offline"
+                } else {
+                    "Not linked"
+                },
+                if self.linked() { SUCCESS } else { MUTED },
+            ))
+            .into()
+    }
+
+    pub(super) fn view(&self) -> Element<'_, Message> {
+        if self.transparency_modal.open {
+            return self.transparency_view();
+        }
+        let accent = Accent::for_settings(&self.settings);
+        let mut page = column![self.navigation(accent), hrule()]
             .spacing(12)
             .padding([14, 22])
             .width(Length::Fill)
             .height(Length::Fill);
+        if self.palette_open {
+            page = page.push(
+                line()
+                    .push(spacer())
+                    .push(appearance::picker(accent))
+                    .push(tool("Done", Some(Message::TogglePalette))),
+            );
+        }
         if let Some(info) = &self.update_info {
             page = page.push(
                 line()
@@ -175,26 +205,30 @@ impl AppState {
             );
         }
         let body = match self.active_tab {
-            Tab::AssignmentsRun => self.dashboard(),
-            Tab::Single => self.single_view(),
+            Tab::AssignmentsRun => self.dashboard(accent.1),
+            Tab::Single | Tab::Import => self.single_view(),
             Tab::Drafts => self.drafts_view(),
             Tab::Dirty => self.dirty_view(),
             Tab::Gates => self.gates_view(),
             Tab::Settings => self.settings_view(),
         };
-        page = page.push(container(body).width(Length::Fill).height(Length::Fill));
+        if self.active_tab == Tab::AssignmentsRun {
+            page = page.push(container(body).width(Length::Fill).height(Length::Fill));
+        } else {
+            page = page.push(panel(body).height(Length::Fill).padding(12));
+        }
         let mut footer = line();
         if let Some((kind, msg)) = &self.toast {
-            let color = match kind {
-                ToastKind::Error => Color::from_rgb8(255, 140, 146),
+            let c = match kind {
+                ToastKind::Error => DANGER,
                 ToastKind::Warning => AMBER,
-                ToastKind::Success => MINT,
+                ToastKind::Success => SUCCESS,
                 _ => MUTED,
             };
             footer = footer.push(
-                text(truncate_status_line(&msg.replace(['\r', '\n'], " "), 108))
-                    .color(color)
-                    .size(13)
+                text(truncate_status_line(&msg.replace(['\r', '\n'], " "), 102))
+                    .color(c)
+                    .size(14)
                     .width(Length::Fill),
             );
         } else {
@@ -217,29 +251,282 @@ impl AppState {
             for msg in self.log_lines.iter().rev() {
                 lines = lines.push(text(msg).size(12).font(Font::MONOSPACE))
             }
-            page = page.push(scrollable(lines).height(145));
+            page = page.push(scrollable(lines).height(118));
         }
-        page.into()
+        iced::widget::stack![
+            iced::widget::canvas(&self.waves)
+                .width(Length::Fill)
+                .height(Length::Fill),
+            page
+        ]
+        .into()
     }
-    fn dashboard(&self) -> Element<'_, Message> {
+
+    fn onboarding(&self, accent: Color) -> Element<'_, Message> {
+        let offline = self.settings.token.is_some();
+        let mut body = stack()
+            .spacing(15)
+            .push(eyebrow("DISCORD", accent))
+            .push(strong(
+                if offline {
+                    "Reconnect your account"
+                } else {
+                    "Link your tester account"
+                },
+                30,
+            ));
+        if offline {
+            body=body.push(note("Your account is saved on this PC. Connect to refresh assignments and resume your queue."))
+                .push(line().push(cta("Reconnect",Some(Message::ToggleSetting(SettingToggle::Connect,true))))
+                    .push(tool("Account settings",Some(Message::TabSelected(Tab::Settings)))));
+        } else {
+            let pairing = self.active_ops.contains("pair");
+            let mut address = text_input("Testing server URL", &self.settings.api_base_url)
+                .size(16)
+                .padding(11);
+            let mut code = text_input("Enter your Discord code", &self.pair_code)
+                .size(16)
+                .padding(11)
+                .secure(true);
+            if !pairing {
+                address = address.on_input(Message::ApiBaseUrlChanged);
+                code = code
+                    .on_input(Message::PairCodeChanged)
+                    .on_submit(Message::ConnectAndLink);
+            }
+            body = body
+                .push(
+                    line()
+                        .push(text("Run"))
+                        .push(chip("/workbench link", accent))
+                        .push(text("in Discord to get a pairing code.")),
+                )
+                .push(
+                    column![
+                        strong("Server address", 15),
+                        address,
+                        note(
+                            "Use the address from staff. The default connects to a bot on this PC."
+                        )
+                    ]
+                    .spacing(7),
+                )
+                .push(
+                    column![
+                        strong("Pairing code", 15),
+                        line().push(code.width(Length::Fill)).push(cta(
+                            if pairing {
+                                "Linking..."
+                            } else {
+                                "Connect and link"
+                            },
+                            self.can_quick_link().then_some(Message::ConnectAndLink)
+                        ))
+                    ]
+                    .spacing(7),
+                )
+                .push(note(if self.active_ops.contains("hw-probe") {
+                    "Reading hardware details..."
+                } else if self.settings.transparency_accepted {
+                    "Linking sends your hardware profile and loads your assignments."
+                } else {
+                    "Review what gets shared before connecting. Uploads are optional."
+                }));
+        }
+        body = body.push(hrule()).push(
+            line()
+                .push(note("Testing a build on this PC?"))
+                .push(spacer())
+                .push(tool(
+                    "Start a local run",
+                    (!self.runner_busy()).then_some(Message::LocalRun),
+                )),
+        );
+        scrollable(panel(body).padding(24))
+            .height(Length::Fill)
+            .into()
+    }
+
+    fn setup(&self, accent: Color) -> Element<'_, Message> {
+        let busy = self.runner_busy();
+        let kit_ok = self
+            .effective_kit_path()
+            .is_some_and(|p| p.join("run_fairbench.ps1").is_file());
+        let game = Path::new(self.settings.game_exe.trim());
+        let exists = game.is_file();
+        let mut game_input = text_input("Select the game .exe", &self.settings.game_exe)
+            .padding(9)
+            .size(14);
+        if !busy {
+            game_input = game_input.on_input(|v| q(Q::Game(v)))
+        }
+        let mut setup = stack()
+            .push(
+                line()
+                    .push(strong("Run setup", 21))
+                    .push(spacer())
+                    .push(chip(
+                        if exists && kit_ok {
+                            "Ready"
+                        } else {
+                            "Setup needed"
+                        },
+                        if exists && kit_ok { SUCCESS } else { AMBER },
+                    )),
+            )
+            .push(hrule())
+            .push(strong("Game executable", 15))
+            .push(
+                line()
+                    .push(game_input.width(Length::Fill))
+                    .push(tool("Browse", (!busy).then_some(q(Q::BrowseGame)))),
+            );
+        if exists {
+            setup = setup.push(note(truncate_status_line(
+                &game.file_name().unwrap_or_default().to_string_lossy(),
+                40,
+            )));
+        } else if !self.settings.game_exe.is_empty() {
+            setup = setup.push(note("File missing. Choose a different executable.").color(AMBER));
+        }
+        setup = setup
+            .push(
+                line()
+                    .push(strong("FairBench kit", 15))
+                    .push(spacer())
+                    .push(
+                        note(if kit_ok { "Detected" } else { "Missing" }).color(if kit_ok {
+                            SUCCESS
+                        } else {
+                            AMBER
+                        }),
+                    )
+                    .push(tool("Choose", (!busy).then_some(Message::BrowseKitPath))),
+            )
+            .push(hrule())
+            .push(
+                checkbox(self.settings.idle_preflight)
+                    .label("Wait for idle CPU and GPU")
+                    .on_toggle(|v| Message::ToggleSetting(SettingToggle::IdlePreflight, v)),
+            )
+            .push(
+                checkbox(self.settings.auto_send_runs)
+                    .label("Send results automatically")
+                    .on_toggle(|v| Message::ToggleSetting(SettingToggle::AutoSend, v)),
+            )
+            .push(note(if self.settings.auto_send_runs {
+                "Each draft is scrubbed and saved before upload."
+            } else {
+                "Review saved drafts before sending."
+            }));
+        let mut side = stack();
+        if let Some(job) = self.settings.run_queue.first() {
+            let mut status = stack()
+                .push(
+                    line()
+                        .push(eyebrow(
+                            if self.runner.busy() {
+                                "IN PROGRESS"
+                            } else {
+                                "UP NEXT"
+                            },
+                            accent,
+                        ))
+                        .push(spacer())
+                        .push(chip(format!("Series {}", job.console), accent)),
+                )
+                .push(strong(title(job), 19))
+                .push(note(rev(job)))
+                .push(text(&job.run_code).font(Font::MONOSPACE).size(14))
+                .push(note(format!(
+                    "Time left    {}",
+                    fmt_countdown(job.expires_at - self.now_unix)
+                )));
+            if self.runner.busy() {
+                let details = if self.active_ops.contains("fetch-build") {
+                    self.build_last_line
+                        .as_deref()
+                        .unwrap_or(&self.build_status)
+                } else {
+                    self.runner.status()
+                };
+                status = status.push(note(truncate_status_line(details, 100)).color(accent));
+                if let Some(sample) = &self.fairbench_live_telemetry {
+                    status = status.push(note(live_telemetry_line(sample)))
+                }
+            }
+            if self.runner.busy() {
+                side = side.push(panel(status)).push(panel(setup))
+            } else {
+                side = side.push(panel(setup)).push(panel(status))
+            }
+        } else {
+            side = side.push(panel(setup));
+            if self.runner.last_result.is_none() {
+                side=side.push(panel(stack().push(eyebrow("HOW IT WORKS",accent))
+                    .push(strong("One run per console",19))
+                    .push(note("Claim a build in Discord. Choose one console or both here. Workbench compiles the assigned revision and saves each result separately."))));
+            }
+        }
+        if let Some(msg) = &self.runner.last_result {
+            side = side.push(panel(
+                stack()
+                    .push(eyebrow("LAST RESULT", accent))
+                    .push(note(truncate_status_line(msg, 125)))
+                    .push(
+                        line()
+                            .push(tool("Drafts", Some(Message::TabSelected(Tab::Drafts))))
+                            .push(tool("Results", Some(Message::TabSelected(Tab::Gates)))),
+                    ),
+            ));
+        }
+        scrollable(side.padding([0, 5])).height(Length::Fill).into()
+    }
+
+    fn dashboard(&self, accent: Color) -> Element<'_, Message> {
+        let left = if self.linked() {
+            self.work_list(accent)
+        } else {
+            self.onboarding(accent)
+        };
+        row![
+            container(left)
+                .width(Length::FillPortion(64))
+                .height(Length::Fill),
+            container(self.setup(accent))
+                .width(Length::FillPortion(36))
+                .height(Length::Fill)
+        ]
+        .spacing(14)
+        .height(Length::Fill)
+        .into()
+    }
+
+    fn work_list(&self, accent: Color) -> Element<'_, Message> {
         let jobs = &self.settings.run_queue;
         let n = jobs.len();
         let busy = self.runner.busy();
-        let paused = matches!(&self.runner.phase, Phase::Paused(_));
-        let issue = self.start_issue();
-        let mut head = line()
-            .push(strong("Run queue", 28))
-            .push(chip(
-                if n == 1 {
-                    "1 run".to_string()
-                } else {
-                    format!("{n} runs")
-                },
-                MUTED,
-            ))
-            .push(spacer());
+        let paused = matches!(self.runner.phase, Phase::Paused(_));
+        let refreshing = self.active_ops.contains("assignments");
+        let mut header = line().push(strong("Run queue", 29));
+        if n > 0 {
+            header = header.push(chip(format!("{n} queued"), accent))
+        }
+        header = header.push(spacer());
+        let remaining: Vec<_> = self
+            .assignments
+            .iter()
+            .filter(|s| !jobs.iter().any(|j| same_run(j, s)))
+            .collect();
+        let count = remaining.iter().filter(|s| self.available_run(s)).count();
+        let pending = self
+            .drafts
+            .iter()
+            .filter(|d| d.status == DraftStatus::Pending)
+            .count();
+        let reason = self.launch_issue();
         if busy {
-            head = head.push(chip(self.runner.status(), MINT)).push(tool(
+            header = header.push(tool(
                 if self.runner.pause_after {
                     "Keep running"
                 } else {
@@ -248,75 +535,69 @@ impl AppState {
                 Some(q(Q::Pause)),
             ));
             if self.active_run.is_some() {
-                head = head.push(
+                header = header.push(
                     button("Stop run")
                         .style(btn::danger)
                         .on_press(Message::AbortFairBench),
-                );
-            }
-        } else {
-            if self.can_skip() {
-                head = head.push(tool("Skip & resume", Some(q(Q::Skip))))
-            }
-            head = head
-                .push(tool("Clear queue", (n > 0).then_some(q(Q::Clear))))
-                .push(
-                    button(strong(
-                        format!(
-                            "{} ({n})",
-                            if paused {
-                                "Resume queue"
-                            } else {
-                                "Start queue"
-                            }
-                        ),
-                        16,
-                    ))
-                    .padding([10, 20])
-                    .on_press_maybe(issue.is_none().then_some(q(Q::Start))),
-                );
-        }
-        let mut order = stack();
-        if n == 0 {
-            order = order.push(
-                container(
-                    column![
-                        strong("Choose runs from your assignments", 18),
-                        note("Add Series S, Series X or both. Each run saves a separate draft."),
-                    ]
-                    .spacing(6),
                 )
-                .padding([10, 0]),
-            );
-        } else {
+            }
+        } else if n > 0 {
+            if self.can_skip() {
+                header = header.push(tool("Skip & resume", Some(q(Q::Skip))))
+            }
+            header = header.push(tool("Clear", Some(q(Q::Clear)))).push(cta(
+                if paused {
+                    "Resume queue"
+                } else {
+                    "Start queue"
+                },
+                reason.is_none().then_some(q(Q::Start)),
+            ));
+        } else if count > 0 {
+            header = header.push(cta(
+                format!("Start all ({count})"),
+                (reason.is_none() && !self.draft_busy()).then_some(q(Q::StartAll)),
+            ));
+        } else if pending > 0 {
+            header = header.push(cta(
+                format!("Review drafts ({pending})"),
+                Some(Message::TabSelected(Tab::Drafts)),
+            ));
+        }
+        let mut list = stack();
+        if let Phase::Paused(msg) = &self.runner.phase {
+            list = list.push(note(truncate_status_line(msg, 210)).color(AMBER))
+        } else if !busy && (n > 0 || count > 0) {
+            if let Some(reason) = reason {
+                list = list.push(note(reason).color(AMBER))
+            }
+        }
+        if n > 0 {
+            let mut order = stack();
             for (i, job) in jobs.iter().enumerate() {
                 let active = i == 0 && busy;
-                let mut controls = line()
-                    .push(strong(format!("{:02}", i + 1), 15).color(if active {
-                        MINT
+                let mut item = line()
+                    .push(strong(format!("{:02}", i + 1), 16).color(if i == 0 {
+                        accent
                     } else {
                         MUTED
                     }))
                     .push(
                         column![
-                            strong(title(job), 15),
-                            note(truncate_status_line(&rev(job), 37))
+                            strong(title(job), 17),
+                            note(truncate_status_line(&rev(job), 36))
                         ]
-                        .spacing(3)
+                        .spacing(4)
                         .width(Length::Fill),
                     )
                     .push(chip(
                         format!("Series {}", job.console),
-                        if job.console == "S" {
-                            MINT
-                        } else {
-                            Color::from_rgb8(168, 170, 255)
-                        },
+                        if i == 0 { accent } else { MUTED },
                     ));
                 if active {
-                    controls = controls.push(chip(self.runner.status(), MINT))
+                    item = item.push(chip(self.runner.status(), accent))
                 } else {
-                    controls = controls
+                    item = item
                         .push(tool(
                             "Up",
                             (i > usize::from(busy)).then(|| q(Q::Move(i, i - 1))),
@@ -324,223 +605,100 @@ impl AppState {
                         .push(tool("Down", (i + 1 < n).then_some(q(Q::Move(i, i + 1)))))
                         .push(tool("Remove", Some(q(Q::Remove(i)))));
                 }
-                order = order.push(controls);
+                order = order.push(item);
                 if i + 1 < n {
                     order = order.push(hrule())
                 }
             }
+            list = list.push(panel(order));
         }
-        let mut top = stack().push(head);
-        if let Phase::Paused(reason) = &self.runner.phase {
-            top = top.push(
-                text(truncate_status_line(reason, 185))
-                    .size(14)
-                    .color(AMBER),
-            );
-        } else if let Some(reason) = issue.filter(|_| n > 0 && !busy) {
-            top = top.push(text(reason).size(14).color(AMBER));
+        let mut title_row = line().push(strong("Assignments", 21)).push(spacer());
+        if count > 0 {
+            title_row = title_row.push(tool("Add all", Some(q(Q::AddAll))));
         }
-        top = top.push(
-            panel(scrollable(order.padding([0, 5])).height(Length::Shrink))
-                .max_height(if self.activity_log_open { 134 } else { 231 }),
-        );
-        let refreshing = self.active_ops.contains("assignments");
-        let mut available = stack().push(
-            line()
-                .push(strong("Assignments", 20))
-                .push(spacer())
-                .push(tool(
-                    "Add all",
-                    (self.linked()
-                        && self.assignments.iter().any(|s| {
-                            s.expires_at > self.now_unix && !jobs.iter().any(|j| same_run(j, s))
-                        }))
-                    .then_some(q(Q::AddAll)),
-                ))
-                .push(tool(
-                    if refreshing {
-                        "Refreshing…"
-                    } else {
-                        "Refresh"
-                    },
-                    (self.linked() && !refreshing && !busy).then_some(Message::RefreshAssignments),
-                )),
-        );
-        if !self.linked() {
-            available=available.push(strong("Connect your tester account",17))
-                .push(note("In Discord, use /workbench link. Open Settings to connect and enter the pairing code."))
-                .push(line().push(button("Open settings").on_press(Message::TabSelected(Tab::Settings))).push(tool("Run locally",Some(Message::TabSelected(Tab::Single)))));
-        } else if self.assignments.is_empty() {
-            available = available.push(note(if refreshing {
-                "Looking up active claims…"
+        title_row = title_row.push(tool(
+            if refreshing {
+                "Refreshing..."
             } else {
-                "Claim a build in Discord, then refresh here."
+                "Refresh"
+            },
+            (!refreshing && !self.runner_busy()).then_some(Message::RefreshAssignments),
+        ));
+        let mut available = stack().push(title_row);
+        if remaining.is_empty() {
+            available = available.push(note(if refreshing {
+                "Loading active claims..."
+            } else if n > 0 {
+                "All available assignments are in the queue."
+            } else if self.runner.completed > 0 {
+                "Queue complete. Refresh after claiming another build in Discord."
+            } else {
+                "Claim a build in Discord, then refresh here to load it."
             }));
         } else {
-            let mut items = stack();
-            for spec in &self.assignments {
-                let pos = jobs.iter().position(|job| same_run(job, spec));
-                let expired = spec.expires_at <= self.now_unix;
-                let label = if pos == Some(0) && busy {
-                    "In progress"
-                } else if pos.is_some() {
-                    "Unselect"
-                } else if expired {
-                    "Expired"
-                } else {
-                    "+ Add"
-                };
-                let can_click = !(busy && pos == Some(0)) && (!expired || pos.is_some());
-                let action = button(strong(label, 13))
-                    .on_press_maybe(can_click.then(|| q(Q::Toggle(spec.clone()))))
-                    .padding([8, 13]);
-                items = items.push(hrule()).push(
-                    line()
-                        .push(
-                            column![
-                                strong(title(spec), 15),
-                                note(format!(
-                                    "{}   ·   {}",
-                                    truncate_status_line(&rev(spec), 31),
-                                    fmt_countdown(spec.expires_at - self.now_unix)
-                                ))
-                            ]
-                            .spacing(3)
-                            .width(Length::Fill),
-                        )
-                        .push(chip(format!("Series {}", spec.console), MUTED))
-                        .push(tool(
-                            "Single",
-                            (!self.runner_busy() && !expired)
-                                .then(|| Message::UseAssignment(spec.clone())),
-                        ))
-                        .push(if pos.is_some() {
-                            action.style(secondary)
-                        } else {
-                            action
-                        }),
-                );
+            if n == 0 && count > 0 {
+                available=available.push(note(if !remaining.iter().any(|s|s.repo_url.trim().is_empty()){"Start all in the order shown, or add individual runs to arrange your queue."}else{"Use Single for claims that require a manual build."}));
             }
-            available = available.push(scrollable(items.padding([0, 6])).height(Length::Fill));
-        }
-        top = top.push(panel(available).height(Length::Fill));
-        let mut setup = stack()
-            .push(strong("Run setup", 19))
-            .push(hrule())
-            .push(strong("Game executable", 14))
-            .push(
-                line()
+            for spec in remaining {
+                let saved = self.pending_run(spec);
+                let active = self.available_run(spec);
+                let mut entry = line()
                     .push(
-                        text_input("Choose the game .exe", &self.settings.game_exe)
-                            .size(13)
-                            .padding(9)
-                            .on_input(|v| q(Q::Game(v)))
-                            .width(Length::Fill),
+                        column![
+                            strong(title(spec), 17),
+                            note(format!(
+                                "{}    /    {}",
+                                truncate_status_line(&rev(spec), 27),
+                                fmt_countdown(spec.expires_at - self.now_unix)
+                            ))
+                        ]
+                        .spacing(4)
+                        .width(Length::Fill),
                     )
-                    .push(tool(
-                        "Browse",
-                        (!self.runner_busy()).then_some(q(Q::BrowseGame)),
-                    )),
-            );
-        if let Some(name) = Path::new(&self.settings.game_exe).file_name() {
-            setup = setup.push(note(truncate_status_line(&name.to_string_lossy(), 40)));
-        }
-        let kit = self
-            .effective_kit_path()
-            .is_some_and(|k| k.join("run_fairbench.ps1").is_file());
-        setup = setup.push(
-            line()
-                .push(strong("FairBench kit", 14))
-                .push(spacer())
-                .push(chip(
-                    if kit { "Detected" } else { "Missing" },
-                    if kit { MINT } else { AMBER },
-                ))
-                .push(tool(
-                    "Choose",
-                    (!self.runner_busy()).then_some(Message::BrowseKitPath),
-                )),
-        );
-        setup = setup
-            .push(hrule())
-            .push(
-                checkbox(self.settings.auto_send_runs)
-                    .label("Send results automatically")
-                    .on_toggle(|v| Message::ToggleSetting(SettingToggle::AutoSend, v)),
-            )
-            .push(note(if self.settings.auto_send_runs {
-                "Each scrubbed draft is saved locally before upload."
-            } else {
-                "Review and send saved results from Drafts."
-            }))
-            .push(
-                checkbox(self.settings.idle_preflight)
-                    .label("Wait for idle CPU and GPU")
-                    .on_toggle(|v| Message::ToggleSetting(SettingToggle::IdlePreflight, v)),
-            );
-        let mut detail = stack().push(
-            line()
-                .push(strong(if busy { "Current run" } else { "Up next" }, 18))
-                .push(spacer())
-                .push(note(format!("{} saved", self.runner.completed))),
-        );
-        if let Some(spec) = jobs.first() {
-            detail = detail
-                .push(strong(
-                    format!("{}   ·   Series {}", title(spec), spec.console),
-                    15,
-                ))
-                .push(note(rev(spec)))
-                .push(
-                    text(&spec.run_code)
-                        .font(Font::MONOSPACE)
-                        .size(13)
-                        .color(MINT),
-                )
-                .push(note(format!(
-                    "Claim expires in {}",
-                    fmt_countdown(spec.expires_at - self.now_unix)
-                )));
-            if busy {
-                let status = if self.active_ops.contains("fetch-build") {
-                    self.build_last_line
-                        .as_deref()
-                        .unwrap_or(&self.build_status)
+                    .push(chip(format!("Series {}", spec.console), MUTED));
+                if let Some(d) = saved {
+                    entry = entry.push(tool(
+                        "Review draft",
+                        Some(Message::ReviewDraft(d.id.clone())),
+                    ));
+                } else if !active
+                    && (spec.expires_at <= self.now_unix || !run_queue::valid_code(&spec.run_code))
+                {
+                    entry = entry.push(chip(
+                        if spec.expires_at <= self.now_unix {
+                            "Expired"
+                        } else {
+                            "Check claim"
+                        },
+                        AMBER,
+                    ));
                 } else {
-                    self.runner.status()
-                };
-                detail = detail.push(note(truncate_status_line(status, 90)));
-                if let Some(sample) = &self.fairbench_live_telemetry {
-                    detail = detail.push(note(live_telemetry_line(sample)))
+                    entry = entry.push(tool(
+                        "Single",
+                        (!self.runner_busy()).then(|| Message::UseAssignment(spec.clone())),
+                    ));
+                    if !spec.repo_url.trim().is_empty() {
+                        entry = entry.push(cta("+ Add", Some(q(Q::Toggle(spec.clone())))));
+                    } else {
+                        entry = entry.push(chip("Manual", MUTED))
+                    }
                 }
-            } else {
-                detail = detail.push(note(
-                    "Start checks the claim, prepares its exact build and launches FairBench.",
-                ))
+                available = available.push(hrule()).push(entry);
             }
-        } else {
-            detail = detail.push(note("Your next build and its revision will appear here."))
         }
-        if let Some(result) = &self.runner.last_result {
-            detail = detail
-                .push(hrule())
-                .push(note(truncate_status_line(result, 135)))
-                .push(tool("View drafts", Some(Message::TabSelected(Tab::Drafts))))
+        list = list.push(panel(available));
+        if n == 0 && pending > 0 && count > 0 {
+            list = list.push(
+                line()
+                    .push(note(format!("{pending} drafts ready for review")))
+                    .push(spacer())
+                    .push(tool("View drafts", Some(Message::TabSelected(Tab::Drafts)))),
+            );
         }
-        let right = scrollable(
-            stack()
-                .push(panel(setup))
-                .push(panel(detail))
-                .padding([0, 4]),
-        )
-        .height(Length::Fill)
-        .width(Length::FillPortion(36));
-        row![
-            top.width(Length::FillPortion(64)).height(Length::Fill),
-            right
-        ]
-        .spacing(18)
-        .height(Length::Fill)
-        .into()
+        stack()
+            .push(header)
+            .push(scrollable(list.padding([0, 6])).height(Length::Fill))
+            .height(Length::Fill)
+            .into()
     }
 }
