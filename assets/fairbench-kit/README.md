@@ -122,6 +122,39 @@ delivers no result ZIP. An out-of-range index is rejected with the valid schedul
 `-PassDurationSec` under official is also rejected, because a shortened official run would look
 comparable while measuring something shorter.
 
+## Idle Preflight
+
+Before the first pass runs, after `manifest.json` is written and before the memory watchdog and
+the pass loop start, the runner checks background load on the machine. Each sample records the
+total CPU percent from other processes and the busiest GPU Engine percent outside the benched
+exe. Two consecutive samples taken a few seconds apart must sit at or under both limits before
+the first pass starts. A sample over either limit resets the consecutive idle count, and the
+runner waits and samples again.
+
+The wait is bounded by `-IdleTimeoutSec` with a default of 120 seconds. When the timeout elapses
+with the machine still busy, the runner warns and proceeds with the passes anyway. A timeout
+never fails the run and never cancels a pass. Mid-run background load creates no verdict. This
+check covers the moment before pass one only.
+
+Parameters:
+
+- `-IdlePreflight` is on by default.
+- `-NoIdlePreflight` opts out. The opt-out is recorded with result `skipped`.
+- `-MaxBackgroundCpuPct` sets the CPU limit in percent. The default is 15.
+- `-MaxBackgroundGpuPct` sets the GPU limit in percent. The default is 20.
+- `-IdleTimeoutSec` sets the longest wait in seconds. The default is 120.
+
+Recordings land in `idle_preflight.json` in the run directory. The file carries a `samples` list
+where each entry holds `t`, `cpuPct` and `gpuPct`, plus `thresholds`, `waitedSec`, `result` with
+value `idle`, `timeout` or `skipped`, `timedOut`, `gpuUnknown` and `enabled`. Sample entries hold
+numbers only. No process names and no window titles are recorded. The same object is stored under
+`idlePreflight` in `manifest.json` and in `run_summary.json`, so a timeout reads
+`idlePreflight.timedOut` as true in both files.
+
+GPU counters can be absent on simulation and dry-run hosts. An unknown GPU reading records
+`gpuPct` as 0 with `gpuUnknown` as true, and the CPU limit still applies. A run with no working
+GPU counter therefore keeps moving instead of waiting on a reading that will never arrive.
+
 ## Ranking FPS Window (in-world only)
 
 Ranking FPS, 1% / 0.1% lows and stutter are measured **only while in world**. PresentMon

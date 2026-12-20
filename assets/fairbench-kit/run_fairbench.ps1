@@ -40,6 +40,16 @@ param(
     [ValidateSet('sprint_pan', 'sprint', 'throttle_pan', 'throttle')]
     [string]$CityTraversal = 'sprint_pan',
     [switch]$AllowNoEtw,
+    # Idle preflight (default on): wait before the first pass until two
+    # background-load samples a few seconds apart are at or under the CPU
+    # and GPU limits, or -IdleTimeoutSec elapses (then proceed with a
+    # warning; a timeout never fails the run). -NoIdlePreflight opts out
+    # and is recorded as result skipped in idle_preflight.json.
+    [switch]$IdlePreflight = $true,
+    [switch]$NoIdlePreflight,
+    [ValidateRange(0, 100)][double]$MaxBackgroundCpuPct = 15,
+    [ValidateRange(0, 100)][double]$MaxBackgroundGpuPct = 20,
+    [ValidateRange(0, 3600)][int]$IdleTimeoutSec = 120,
     [switch]$SkipColdCacheWipe,
     [switch]$NoInput,
     [switch]$NoLegacyFamilyDefaults,
@@ -82,6 +92,22 @@ $KitRoot = $PSScriptRoot
 # operator asked for pixels to be kept.
 $script:EffectiveRunCode = [string]$RunCode
 $script:IncludeScreenshotsEffective = [bool]($IncludeScreenshotsInZip -and -not $NoScreenshots)
+# Idle preflight state. Enabled unless -NoIdlePreflight is passed (the
+# -IdlePreflight switch itself defaults on). The report starts as a
+# pending placeholder so manifest and run_summary always carry an
+# idlePreflight object; Invoke-IdlePreflight replaces it with the real
+# result before the first pass.
+$script:IdlePreflightEnabled = [bool]($IdlePreflight -and -not $NoIdlePreflight)
+$script:IdlePreflightReport = [ordered]@{
+    result           = 'pending'
+    timedOut         = $false
+    gpuUnknown       = $false
+    enabled          = [bool]$script:IdlePreflightEnabled
+    waitedSec        = 0.0
+    thresholds       = [ordered]@{ cpuPct = [double]$MaxBackgroundCpuPct; gpuPct = [double]$MaxBackgroundGpuPct; timeoutSec = [int]$IdleTimeoutSec }
+    sampleIntervalSec = 3.0
+    samples          = @()
+}
 $script:ActiveOverlayProc = $null
 $script:OverlayPid = 0
 $Inv = [Globalization.CultureInfo]::InvariantCulture
@@ -3019,6 +3045,247 @@ function Copy-AtomicFile([string]$src, [string]$dst) {
 }
 
 # ==============================================================================
+# Idle Preflight Begin: background-load samples before the first pass
+# ==============================================================================
+# VIrage-style guard against a busy machine contaminating pass 1. Two
+# consecutive samples a few seconds apart must sit at or under the CPU
+# and GPU limits before the pass loop starts. On timeout the runner
+# proceeds with a warning and records timedOut; it never fails the run.
+# Only numbers are recorded (no process names or window titles).
+
+function Get-BackgroundLoadSample {
+    param([string]$ExeStem = '')
+    # One background-load reading: total CPU percent from other processes
+    # (per-process CPU-time delta over about a second, excluding the
+    # benched exe, the idle process and this measuring process,
+    # normalized by elapsed time and logical processors) plus the
+    # busiest GPU Engine utilization percent outside the benched exe
+    # (pid parsed from the counter
+    # instance name). Falls back to the Processor _Total counter used by
+    # collect_telemetry.ps1 when per-process enumeration fails, and to
+    # gpuPct 0 with gpuUnknown true when GPU counters are absent, so
+    # simulations and dry-runs keep working.
+    $cpuPct = 0.0
+    $cpuKnown = $false
+    try {
+        $before = @{}
+        foreach ($procEntry in @(Get-Process -ErrorAction SilentlyContinue)) {
+            try {
+                if ($procEntry.Id -eq 0) { continue }
+                if ($procEntry.Id -eq $PID) { continue }
+                if ($ExeStem -and $procEntry.ProcessName -eq $ExeStem) { continue }
+                $before[[int]$procEntry.Id] = [double]$procEntry.TotalProcessorTime.TotalSeconds
+            } catch { }
+        }
+        $measureWatch = [System.Diagnostics.Stopwatch]::StartNew()
+        Start-Sleep -Milliseconds 1000
+        $cpuSeconds = 0.0
+        $matchedCount = 0
+        foreach ($procEntry in @(Get-Process -ErrorAction SilentlyContinue)) {
+            try {
+                if ($procEntry.Id -eq 0) { continue }
+                if ($procEntry.Id -eq $PID) { continue }
+                if ($ExeStem -and $procEntry.ProcessName -eq $ExeStem) { continue }
+                $pidKey = [int]$procEntry.Id
+                if (-not $before.ContainsKey($pidKey)) { continue }
+                $deltaSeconds = [double]$procEntry.TotalProcessorTime.TotalSeconds - [double]$before[$pidKey]
+                if ($deltaSeconds -ge 0) { $cpuSeconds += $deltaSeconds; $matchedCount++ }
+            } catch { }
+        }
+        $measureWatch.Stop()
+        $coreCount = [Environment]::ProcessorCount
+        if ($coreCount -lt 1) { $coreCount = 1 }
+        if ($matchedCount -gt 0 -and $measureWatch.Elapsed.TotalSeconds -gt 0) {
+            $cpuPct = 100.0 * $cpuSeconds / ($measureWatch.Elapsed.TotalSeconds * $coreCount)
+            $cpuKnown = $true
+        }
+    } catch { $cpuKnown = $false }
+    if (-not $cpuKnown) {
+        $cpuCounter = $null
+        try {
+            $cpuCounter = New-Object System.Diagnostics.PerformanceCounter('Processor', '% Processor Time', '_Total')
+            $null = $cpuCounter.NextValue()
+            Start-Sleep -Milliseconds 1000
+            $cpuPct = [double]$cpuCounter.NextValue()
+            $cpuKnown = $true
+        } catch { $cpuPct = 0.0 } finally {
+            try { if ($cpuCounter) { $cpuCounter.Dispose() } } catch { }
+        }
+    }
+    if ([double]::IsNaN($cpuPct) -or [double]::IsInfinity($cpuPct) -or $cpuPct -lt 0) { $cpuPct = 0.0 }
+    if ($cpuPct -gt 100) { $cpuPct = 100.0 }
+
+    $gpuPct = 0.0
+    $gpuUnknown = $true
+    try {
+        $excludedPids = New-Object 'System.Collections.Generic.HashSet[int]'
+        try { [void]$excludedPids.Add([int]$PID) } catch { }
+        if ($ExeStem) {
+            foreach ($procEntry in @(Get-Process -Name $ExeStem -ErrorAction SilentlyContinue)) {
+                try { [void]$excludedPids.Add([int]$procEntry.Id) } catch { }
+            }
+        }
+        $gpuSamples = (Get-Counter '\GPU Engine(*)\Utilization Percentage' -ErrorAction Stop).CounterSamples
+        $busiestGpu = 0.0
+        $gpuSeen = $false
+        foreach ($gpuSample in @($gpuSamples)) {
+            try {
+                $instancePid = -1
+                $samplePath = [string]$gpuSample.Path
+                if ($samplePath -match 'pid_(\d+)_') { $instancePid = [int]$Matches[1] }
+                if ($instancePid -eq 0) { continue }
+                if ($instancePid -gt 0 -and $excludedPids.Contains($instancePid)) { continue }
+                $enginePct = [double]$gpuSample.CookedValue
+                if ([double]::IsNaN($enginePct) -or [double]::IsInfinity($enginePct) -or $enginePct -lt 0) { continue }
+                $gpuSeen = $true
+                if ($enginePct -gt $busiestGpu) { $busiestGpu = $enginePct }
+            } catch { }
+        }
+        if ($gpuSeen) { $gpuPct = $busiestGpu; $gpuUnknown = $false }
+    } catch { $gpuPct = 0.0; $gpuUnknown = $true }
+    if ([double]::IsNaN($gpuPct) -or [double]::IsInfinity($gpuPct) -or $gpuPct -lt 0) { $gpuPct = 0.0 }
+    if ($gpuPct -gt 100) { $gpuPct = 100.0 }
+
+    return [pscustomobject]@{
+        cpuPct     = [math]::Round([double]$cpuPct, 1)
+        gpuPct     = [math]::Round([double]$gpuPct, 1)
+        gpuUnknown = [bool]$gpuUnknown
+    }
+}
+
+function Invoke-IdlePreflight {
+    param(
+        [bool]$Enabled = $true,
+        [double]$MaxBackgroundCpuPct = 15,
+        [double]$MaxBackgroundGpuPct = 20,
+        [int]$IdleTimeoutSec = 120,
+        [string]$OutPath = '',
+        [string]$ExeStem = '',
+        [double]$SampleIntervalSec = 3
+    )
+    # Takes background-load samples until two consecutive samples sit at
+    # or under both limits (result idle), the timeout elapses (result
+    # timeout, timedOut true), or the preflight is disabled (result
+    # skipped). Writes the report to OutPath when given and returns it.
+    # Never throws: every failure path proceeds with a warning so an
+    # idle-counter problem can never fail the run.
+    $thresholds = [ordered]@{
+        cpuPct     = [double]$MaxBackgroundCpuPct
+        gpuPct     = [double]$MaxBackgroundGpuPct
+        timeoutSec = [int]$IdleTimeoutSec
+    }
+    $report = [ordered]@{
+        result            = 'skipped'
+        timedOut          = $false
+        gpuUnknown        = $false
+        enabled           = [bool]$Enabled
+        waitedSec         = 0.0
+        thresholds        = $thresholds
+        sampleIntervalSec = [double]$SampleIntervalSec
+        samples           = @()
+    }
+    $writeReport = {
+        param($ReportToWrite)
+        if (-not $OutPath) { return }
+        try {
+            if (Get-Command Write-AtomicJson -ErrorAction SilentlyContinue) {
+                Write-AtomicJson $ReportToWrite $OutPath 6
+            } else {
+                $outParent = Split-Path -Parent $OutPath
+                if ($outParent) { New-Item -ItemType Directory -Force -Path $outParent | Out-Null }
+                ($ReportToWrite | ConvertTo-Json -Depth 6) | Set-Content -LiteralPath $OutPath -Encoding utf8
+            }
+        } catch {
+            try {
+                $outParent = Split-Path -Parent $OutPath
+                if ($outParent) { New-Item -ItemType Directory -Force -Path $outParent | Out-Null }
+                ($ReportToWrite | ConvertTo-Json -Depth 6) | Set-Content -LiteralPath $OutPath -Encoding utf8
+            } catch { Write-Host "  WARNING: idle preflight report could not be written to ${OutPath}: $($_.Exception.Message)" -ForegroundColor Yellow }
+        }
+    }
+    if (-not $Enabled) {
+        Write-Host "  Idle preflight skipped (-NoIdlePreflight): proceeding without the background-load check"
+        & $writeReport $report
+        return $report
+    }
+
+    $samples = New-Object System.Collections.Generic.List[object]
+    $checkStartedUtc = [DateTime]::UtcNow
+    $deadlineUtc = $checkStartedUtc.AddSeconds([math]::Max(0, $IdleTimeoutSec))
+    $consecutiveIdle = 0
+    $anyGpuUnknown = $false
+    $result = 'timeout'
+    try {
+        while ($true) {
+            $sample = $null
+            try { $sample = Get-BackgroundLoadSample -ExeStem $ExeStem } catch { $sample = $null }
+            $cpuPct = 0.0
+            $gpuPct = 0.0
+            $sampleGpuUnknown = $true
+            if ($null -ne $sample) {
+                try {
+                    if ($sample -is [System.Collections.IDictionary]) {
+                        if ($sample.Contains('cpuPct')) { $cpuPct = [double]$sample['cpuPct'] }
+                        if ($sample.Contains('gpuPct')) { $gpuPct = [double]$sample['gpuPct'] }
+                        if ($sample.Contains('gpuUnknown')) { $sampleGpuUnknown = [bool]$sample['gpuUnknown'] }
+                    } else {
+                        $cpuProp = $sample.PSObject.Properties['cpuPct']
+                        if ($cpuProp) { $cpuPct = [double]$cpuProp.Value }
+                        $gpuProp = $sample.PSObject.Properties['gpuPct']
+                        if ($gpuProp) { $gpuPct = [double]$gpuProp.Value }
+                        $gpuUnknownProp = $sample.PSObject.Properties['gpuUnknown']
+                        if ($gpuUnknownProp) { $sampleGpuUnknown = [bool]$gpuUnknownProp.Value }
+                    }
+                } catch { $cpuPct = 0.0; $gpuPct = 0.0; $sampleGpuUnknown = $true }
+            }
+            if ([double]::IsNaN($cpuPct) -or [double]::IsInfinity($cpuPct) -or $cpuPct -lt 0) { $cpuPct = 0.0 }
+            if ($cpuPct -gt 100) { $cpuPct = 100.0 }
+            if ([double]::IsNaN($gpuPct) -or [double]::IsInfinity($gpuPct) -or $gpuPct -lt 0) { $gpuPct = 0.0 }
+            if ($gpuPct -gt 100) { $gpuPct = 100.0 }
+            $cpuPct = [math]::Round([double]$cpuPct, 1)
+            $gpuPct = [math]::Round([double]$gpuPct, 1)
+
+            [void]$samples.Add([ordered]@{
+                t      = ([DateTime]::UtcNow.ToString('o'))
+                cpuPct = [double]$cpuPct
+                gpuPct = [double]$gpuPct
+            })
+            if ($sampleGpuUnknown) { $anyGpuUnknown = $true }
+
+            $sampleIdle = ($cpuPct -le [double]$MaxBackgroundCpuPct -and $gpuPct -le [double]$MaxBackgroundGpuPct)
+            if ($sampleIdle) { $consecutiveIdle++ } else { $consecutiveIdle = 0 }
+            Write-Host ("  Idle preflight sample cpu={0}% gpu={1}% (limits cpu<={2}% gpu<={3}%; idle {4}/2)" -f $cpuPct, $gpuPct, $MaxBackgroundCpuPct, $MaxBackgroundGpuPct, [math]::Min(2, $consecutiveIdle))
+
+            if ($consecutiveIdle -ge 2) { $result = 'idle'; break }
+            $nowUtc = [DateTime]::UtcNow
+            if ($nowUtc -ge $deadlineUtc) { $result = 'timeout'; break }
+            $remainingSec = ($deadlineUtc - $nowUtc).TotalSeconds
+            $sleepSec = [math]::Min([double]$SampleIntervalSec, $remainingSec)
+            if ($sleepSec -gt 0) { Start-Sleep -Milliseconds ([int][math]::Round($sleepSec * 1000)) }
+        }
+    } catch {
+        Write-Host "  WARNING: idle preflight error: $($_.Exception.Message); proceeding after the wait regardless" -ForegroundColor Yellow
+        $result = 'timeout'
+    }
+    if ($samples.Count -eq 0) { $anyGpuUnknown = $true }
+    $report['result'] = $result
+    $report['timedOut'] = [bool]($result -eq 'timeout')
+    $report['gpuUnknown'] = [bool]$anyGpuUnknown
+    $report['waitedSec'] = [math]::Round(([DateTime]::UtcNow - $checkStartedUtc).TotalSeconds, 2)
+    $report['samples'] = @($samples.ToArray())
+    if ($result -eq 'timeout') {
+        Write-Host ("  WARNING: idle preflight timed out after {0}s (limits cpu<={1}% gpu<={2}%); proceeding with background load still present" -f $report['waitedSec'], $MaxBackgroundCpuPct, $MaxBackgroundGpuPct) -ForegroundColor Yellow
+    } else {
+        Write-Host ("  Idle preflight passed: two consecutive idle samples (cpu<={0}% gpu<={1}%), waited {2}s" -f $MaxBackgroundCpuPct, $MaxBackgroundGpuPct, $report['waitedSec'])
+    }
+    & $writeReport $report
+    return $report
+}
+# ==============================================================================
+# Idle Preflight End
+# ==============================================================================
+
+# ==============================================================================
 # Pre-flight Validation & Manifest Setup
 # ==============================================================================
 if (-not (Test-Path -LiteralPath $ExePath -PathType Leaf)) { throw "Target exe not found: $ExePath" }
@@ -3252,6 +3519,7 @@ $manifest = [ordered]@{
     restored        = @()
     ranOnOwnSettings = $false
     runCode         = $RunCode
+    idlePreflight   = $script:IdlePreflightReport
 }
 Write-AtomicJson $manifest (Join-Path $runDir 'manifest.json') 6
 
@@ -3386,6 +3654,32 @@ Write-Host "Profile: $Profile ($($cfg.resolution)) | Protocol: $Protocol | Prefi
 $currentPassIdx = -1
 $currentPassName = ''
 try {
+    # Idle preflight first (after setup and the manifest write, before the
+    # first pass and before the memory watchdog starts): wait until two
+    # consecutive background-load samples a few seconds apart are at or
+    # under the configured limits, or -IdleTimeoutSec elapses. A timeout
+    # proceeds with a warning and is recorded, never a run failure, and
+    # -NoIdlePreflight records result skipped. The full samples land in
+    # idle_preflight.json; manifest.json carries the same object.
+    try {
+        $script:IdlePreflightReport = Invoke-IdlePreflight -Enabled ([bool]$script:IdlePreflightEnabled) -MaxBackgroundCpuPct $MaxBackgroundCpuPct -MaxBackgroundGpuPct $MaxBackgroundGpuPct -IdleTimeoutSec $IdleTimeoutSec -OutPath (Join-Path $runDir 'idle_preflight.json') -ExeStem $exeStem
+    } catch {
+        Write-Host "  WARNING: idle preflight failed: $($_.Exception.Message); proceeding without it" -ForegroundColor Yellow
+        $script:IdlePreflightReport = [ordered]@{
+            result            = 'timeout'
+            timedOut          = $true
+            gpuUnknown        = $true
+            enabled           = [bool]$script:IdlePreflightEnabled
+            waitedSec         = 0.0
+            thresholds        = [ordered]@{ cpuPct = [double]$MaxBackgroundCpuPct; gpuPct = [double]$MaxBackgroundGpuPct; timeoutSec = [int]$IdleTimeoutSec }
+            sampleIntervalSec = 3.0
+            samples           = @()
+        }
+        try { Write-AtomicJson $script:IdlePreflightReport (Join-Path $runDir 'idle_preflight.json') 6 } catch { }
+    }
+    $manifest['idlePreflight'] = $script:IdlePreflightReport
+    try { Write-AtomicJson $manifest (Join-Path $runDir 'manifest.json') 6 } catch { Write-Host "  WARNING: manifest update after idle preflight failed: $($_.Exception.Message)" -ForegroundColor Yellow }
+
     # Memory watchdog first: fail closed if it cannot start. It runs for the
     # whole bench and only ever stops the benched build tree (see
     # scripts\memguard.ps1); the runner records its marker as an
@@ -3660,6 +3954,14 @@ try {
 }
 finally {
     Write-Host "`n=== Finalizing Logs, Forensics, Audit & Delivery Decision ===" -ForegroundColor Cyan
+
+    # Idle preflight record: a report still at its pending placeholder
+    # means the preflight never ran (early failure before the pass loop);
+    # record that as skipped so the delivered result stays in the
+    # idle|timeout|skipped enum.
+    try {
+        if ($script:IdlePreflightReport -and $script:IdlePreflightReport['result'] -eq 'pending') { $script:IdlePreflightReport['result'] = 'skipped' }
+    } catch { }
 
     # 0. Always release every injected key/mouse button inside finally (even after an unexpected error)
     $inputReleaseUtc = ([DateTime]::UtcNow.ToString('o'))
@@ -4076,6 +4378,7 @@ finally {
         stopReason     = $stopReason
         consoleValuesHeld = [bool]$held
         shortcutDrawsFound = [bool]$shortcutDrawsFound
+        idlePreflight   = $script:IdlePreflightReport
         completedPasses = $completedList
         skippedPasses  = $skippedList
         passes         = $passResults
@@ -4226,6 +4529,7 @@ finally {
     if ($script:EffectiveRunCode -and -not $NoScreenshots) { $manifest['runCode'] = [string]$script:EffectiveRunCode }
     $manifest['screenshotsIncludedInZip'] = [bool]$script:IncludeScreenshotsEffective
     $manifest['shortcutDrawsFound'] = [bool]$shortcutDrawsFound
+    $manifest['idlePreflight'] = $script:IdlePreflightReport
     Write-AtomicJson $manifest (Join-Path $runDir 'manifest.json') 6
     try { Write-ResultsScreenArtifacts } catch { Write-Host "WARNING: results_screen generation failed: $($_.Exception.Message)" -ForegroundColor Yellow }
 
