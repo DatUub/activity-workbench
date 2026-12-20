@@ -7,12 +7,20 @@ pub use activity_core::{
     transcript,
 };
 
+pub mod build_fetch;
 pub mod claims;
 pub mod client;
 pub mod drafts;
 pub mod runs;
 pub mod settings;
 
+pub use build_fetch::{
+    build_dir_for, build_slug, build_target_for_spec, detect_build_system, fetch_site_builds,
+    parse_site_builds, parse_version_info, pick_best_exe, prepare_build, ready_exe_for_target,
+    sanitize_slug, site_build_for_repo_url, site_build_label, BuildFetchError, BuildReadyMarker,
+    BuildSystem, BuildTarget, CommandResult, CommandRunner, SiteBuild, SystemCommandRunner,
+    SITE_BUILDS_URL,
+};
 pub use claims::{
     expand_assignment, expand_assignments, normalize_draft_console, scan_file_malware,
     verify_sha256, RunSpec,

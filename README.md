@@ -31,11 +31,43 @@ scripts need Windows PowerShell (run elevated for PresentMon ETW capture).
    the Transparency Screen, and link your Discord ID.
 3. Claim a build in Discord (`#tester-claims`) — claiming never happens in
    this app. Claimed assignments appear under **Assignments & Run**; **Use**
-   loads the run code, console, and expiry into the draft builder.
+   loads the run code, console, and expiry into the draft builder and
+   clones & builds the claim's repo automatically (see
+   [Getting a build](#getting-a-build)).
 4. Run the bench, build a scrubbed draft, preview it, then send.
 
 Nothing is sent until pairing is accepted *and* `connect_activity` is on
 (see [Privacy defaults](#privacy-defaults)).
+
+## Getting a build
+
+The Workbench can clone and compile a build for you — no manual exe
+hunting. You need the build toolchain on the tester PC: **Git** (required)
+plus **Cargo** (Rust builds — a repo `rust-toolchain.toml` pins/fetches its
+own toolchain on first build) or **CMake** / **MSBuild** (Visual Studio
+Build Tools), depending on the repo.
+
+- **From a claim:** click **Use** on an assignment (or paste its run code)
+  and the build starts automatically — the claim's repo is cloned under
+  `<portable>/builds/<slug>/` (slug = build/owner-repo + short commit/tag),
+  checked out at the claim's snapshot, and compiled; the resulting exe is
+  loaded into the FairBench runner when ready.
+- **Manually:** in the FairBench runner card, **Refresh site builds** loads
+  the verified builds from activity.wtf; pick one and hit **Clone & build**.
+  Line-by-line clone/build output streams into the Activity Log, and the
+  status label shows `idle / cloning… / building… / ready: <exe> / error`.
+- **Reuse:** a finished build leaves `build_ready.json` in its folder;
+  later runs reuse that exe instead of rebuilding. Delete the
+  `builds/<slug>/` folder to force a fresh clone.
+- **Hosts:** any `http(s)` git repo works (GitHub, Gitea such as
+  `git.gtahub.st`, …). Builds published only as download links
+  (gofile/fluxer ZIPs) cannot be cloned — download those manually and use
+  **Browse…** instead.
+- **Manual exe path still works:** the Executable field + Browse… are
+  unchanged when no claim/site build is loaded.
+
+Nothing is fetched until Connect + the Transparency Screen are accepted
+(same gate as assignments); site-build list failures are non-fatal.
 
 ## Features
 
@@ -69,6 +101,7 @@ directories are created automatically:
 - `logs/workbench.log` — persistent Activity Log, full history
 - `logs/workbench.latest.log` — same lines, current session only
 - `drafts/` — scrubbed draft queue
+- `builds/<slug>/` — cloned build repos with compiled exes (`build_ready.json` marks a ready build)
 - `dirty/` — dirty-parity bundles written by parity-auditor
 - `failed_runs/` — local failed-run folders listed in the Dirty tab
 

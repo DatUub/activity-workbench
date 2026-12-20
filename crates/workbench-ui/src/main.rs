@@ -21,6 +21,10 @@ use iced::widget::{
     toggler,
 };
 use iced::{time, Color, Element, Font, Length, Subscription, Task, Theme};
+use workbench_core::build_fetch::{
+    build_target_for_spec, fetch_site_builds, prepare_build, ready_exe_for_target,
+    site_build_for_repo_url, site_build_label, BuildTarget, SiteBuild, SystemCommandRunner,
+};
 use workbench_core::claims::{expand_assignments, RunSpec};
 use workbench_core::client::{ActivityClient, AssignmentsResponse, HealthResponse, PairResponse};
 use workbench_core::drafts::{
@@ -125,6 +129,8 @@ enum Message {
     HwProbeReady(Result<HwProbeSnapshot, String>),
     HealthChecked(Result<HealthResponse, String>),
     AssignmentsLoaded(Result<AssignmentsResponse, String>),
+    SiteBuildsLoaded(Result<Vec<SiteBuild>, String>),
+    BuildFetchFinished(Result<PathBuf, String>),
     PairResult(Result<PairResponse, String>),
     UnlinkResult(Result<bool, String>),
     DraftBuilt(Result<Draft, String>),
@@ -138,6 +144,9 @@ enum Message {
     ExternalLinkResult(Result<String, String>),
     // User actions.
     RefreshAssignments,
+    RefreshSiteBuilds,
+    SiteBuildSelected(String),
+    CloneAndBuildClicked,
     RefreshDrafts,
     RefreshDirtyRuns,
     RefreshGateRuns,
@@ -1261,6 +1270,36 @@ fn file_drop_filter(
     }
 }
 
+/// Site builds the manual picker may offer: verified, not removed,
+/// and carrying a repo URL to clone. (Claim-driven builds use the
+/// claim's own repo_url and are not limited to this list.)
+fn buildable_site_builds(site_builds: &[SiteBuild]) -> Vec<SiteBuild> {
+    site_builds
+        .iter()
+        .filter(|b| {
+            b.verified
+                && !b.removed
+                && b.repo_url
+                    .as_deref()
+                    .map(|u| !u.trim().is_empty())
+                    .unwrap_or(false)
+        })
+        .cloned()
+        .collect()
+}
+
+/// One-line, length-capped status text (build errors carry a whole
+/// output tail; the status label shows only the first line, clipped).
+fn truncate_status_line(text: &str, max_chars: usize) -> String {
+    let first = text.lines().next().unwrap_or("").trim();
+    if first.chars().count() <= max_chars {
+        first.to_string()
+    } else {
+        let clipped: String = first.chars().take(max_chars.saturating_sub(1)).collect();
+        format!("{clipped}…")
+    }
+}
+
 struct AppState {
     active_tab: Tab,
     settings: Settings,
@@ -1278,6 +1317,23 @@ struct AppState {
     hw_probe_error: Option<String>,
     assignments: Vec<RunSpec>,
     assignments_discord: String,
+    /// Public activity.wtf build list (see `buildable_site_builds`
+    /// for the picker subset), fetched only under the same network
+    /// opt-ins as assignments.
+    site_builds: Vec<SiteBuild>,
+    /// Picker selection as its label (`#id (tag)`); stored (not
+    /// derived in `view`) so the `pick_list` can borrow it from
+    /// `&self`, like `fairbench_console`.
+    selected_site_build_label: Option<String>,
+    /// Clone/build status label: `idle`, `cloning…`,
+    /// `building from claim AV-…`, `ready: <exe>`, or `error: …`.
+    build_status: String,
+    /// Last streamed clone/build output line while a build runs.
+    build_last_line: Option<String>,
+    /// Portable base under which `builds/<slug>/` lives. Defaults to
+    /// `Settings::app_data_dir()`; tests point it at a temp dir.
+    builds_base_dir: PathBuf,
+    build_log_buffer: Arc<Mutex<VecDeque<String>>>,
     fairbench_exe: String,
     fairbench_console: String,
     input_path: String,
@@ -1347,6 +1403,12 @@ impl AppState {
             hw_probe_error: None,
             assignments: Vec::new(),
             assignments_discord: String::new(),
+            site_builds: Vec::new(),
+            selected_site_build_label: None,
+            build_status: "idle".to_string(),
+            build_last_line: None,
+            builds_base_dir: Settings::app_data_dir(),
+            build_log_buffer: Arc::new(Mutex::new(VecDeque::new())),
             fairbench_exe: String::new(),
             fairbench_console: "S".to_string(),
             input_path: String::new(),
@@ -1412,7 +1474,14 @@ impl AppState {
             blocking(move || hw_probe::probe_hardware().map_err(|e| e.to_string())),
             Message::HwProbeReady,
         );
-        (state, Task::batch([drafts_task, dirty_task, probe_task]))
+        // Public build list, opportunistically: silently skipped
+        // unless Connect + transparency are already on (no sockets
+        // and no warning toast at boot when opted out).
+        let site_builds_task = state.site_builds_task(false);
+        (
+            state,
+            Task::batch([drafts_task, dirty_task, probe_task, site_builds_task]),
+        )
     }
 
     fn subscription(state: &AppState) -> Subscription<Message> {
@@ -1508,6 +1577,19 @@ impl AppState {
                     run.pid = *slot;
                 }
             }
+        }
+    }
+
+    /// Drain streamed clone/build lines into the persistent activity
+    /// log (same pattern as the FairBench runner log).
+    fn drain_build_log(&mut self) {
+        let lines: Vec<String> = match self.build_log_buffer.lock() {
+            Ok(mut buf) => buf.drain(..).collect(),
+            Err(_) => Vec::new(),
+        };
+        for line in lines {
+            self.build_last_line = Some(line.clone());
+            self.push_log_line(format!("{} {line}", now_hms()));
         }
     }
 
@@ -1690,6 +1772,131 @@ impl AppState {
             blocking(move || client.assignments().map_err(|e| e.to_string())),
             Message::AssignmentsLoaded,
         )
+    }
+
+    /// Fetch the public activity.wtf build list. Gated exactly like
+    /// assignments (Connect + transparency, via `network_allowed`
+    /// when `announce` is set); boot/pair call it silently so opted-
+    /// out testers see no socket and no warning. Failures land in
+    /// `SiteBuildsLoaded` and are logged, never fatal.
+    fn site_builds_task(&mut self, announce: bool) -> Task<Message> {
+        if self.active_ops.contains("site-builds") {
+            return Task::none();
+        }
+        if !self.settings.connect_activity || !self.settings.transparency_accepted {
+            if announce {
+                let _ = self.network_allowed("site builds fetch");
+            }
+            return Task::none();
+        }
+        self.active_ops.insert("site-builds".to_string());
+        Task::perform(
+            blocking(move || fetch_site_builds().map_err(|e| e.to_string())),
+            Message::SiteBuildsLoaded,
+        )
+    }
+
+    fn selected_site_build(&self) -> Option<&SiteBuild> {
+        let label = self.selected_site_build_label.as_deref()?;
+        self.site_builds.iter().find(|b| site_build_label(b) == label)
+    }
+
+    /// Start (or reuse) a clone & build for `target`. A ready
+    /// `build_ready.json` exe is loaded immediately with no task;
+    /// a second start while one runs is refused. On success the
+    /// exe is auto-filled into `fairbench_exe` (see
+    /// `BuildFetchFinished`), enabling Launch.
+    fn start_build_fetch(&mut self, target: BuildTarget, status: String) -> Task<Message> {
+        if self.active_ops.contains("fetch-build") {
+            self.log(
+                ToastKind::Warning,
+                "a build is already running; not starting another",
+            );
+            return Task::none();
+        }
+        let base_dir = self.builds_base_dir.clone();
+        if let Some(exe) = ready_exe_for_target(&base_dir, &target) {
+            self.fairbench_exe = exe.display().to_string();
+            self.build_status = format!("ready: {}", exe.display());
+            self.log(
+                ToastKind::Info,
+                format!("ready build already available: {} (skipping clone/build)", exe.display()),
+            );
+            return Task::none();
+        }
+        if let Ok(mut buf) = self.build_log_buffer.lock() {
+            buf.clear();
+        }
+        self.build_last_line = None;
+        self.build_status = status.clone();
+        self.active_ops.insert("fetch-build".to_string());
+        self.log(ToastKind::Info, status);
+        let buffer = self.build_log_buffer.clone();
+        Task::perform(
+            blocking(move || {
+                let mut runner = SystemCommandRunner::new();
+                let mut on_line = |line: String| push_shared_line(&buffer, line);
+                prepare_build(&target, &base_dir, false, &mut runner, &mut on_line)
+                    .map_err(|e| e.to_string())
+            }),
+            Message::BuildFetchFinished,
+        )
+    }
+
+    /// Auto-build for a claim spec (Use click / pasted run code):
+    /// match the site build by repo_url when listed (and select it
+    /// in the picker), else synthesize the target from the claim.
+    /// No repo_url means nothing to clone — manual Browse still works.
+    fn maybe_start_build_for_spec(&mut self, spec: &RunSpec) -> Task<Message> {
+        if self.active_ops.contains("fetch-build") {
+            self.log(
+                ToastKind::Warning,
+                format!(
+                    "build already in progress; not starting another for claim {}",
+                    spec.run_code
+                ),
+            );
+            return Task::none();
+        }
+        let Some(target) = build_target_for_spec(spec, &self.site_builds) else {
+            self.log(
+                ToastKind::Info,
+                format!(
+                    "claim {} has no repo_url; use Browse… for an exe, or Clone & build a site build",
+                    spec.run_code
+                ),
+            );
+            return Task::none();
+        };
+        if let Some(site) = site_build_for_repo_url(&self.site_builds, &spec.repo_url) {
+            self.selected_site_build_label = Some(site_build_label(site));
+        }
+        self.start_build_fetch(
+            target,
+            format!("building from claim {}…", spec.run_code),
+        )
+    }
+
+    /// Manual "Clone & build" for the picker selection.
+    fn clone_and_build_selected_task(&mut self) -> Task<Message> {
+        let Some(site) = self.selected_site_build().cloned() else {
+            self.log(
+                ToastKind::Warning,
+                "pick a site build first (Refresh site builds, then choose one)",
+            );
+            return Task::none();
+        };
+        let Some(target) = BuildTarget::from_site_build(&site) else {
+            self.log(
+                ToastKind::Warning,
+                format!(
+                    "site build {} has no repo_url (not a git repo?); cannot clone — download it manually and use Browse…",
+                    site.id
+                ),
+            );
+            return Task::none();
+        };
+        self.start_build_fetch(target, "cloning…".to_string())
     }
 
     fn unlink_task(&mut self) -> Task<Message> {
@@ -2187,6 +2394,7 @@ impl AppState {
                 let _ = instant;
                 self.now_unix = chrono::Utc::now().timestamp();
                 self.drain_fairbench_log();
+                self.drain_build_log();
                 Task::none()
             }
             Message::TabSelected(tab) => {
@@ -2309,6 +2517,73 @@ impl AppState {
                 }
                 Task::none()
             }
+            Message::SiteBuildsLoaded(result) => {
+                self.active_ops.remove("site-builds");
+                match result {
+                    Ok(list) => {
+                        let buildable_count = buildable_site_builds(&list).len();
+                        self.site_builds = list;
+                        // Keep a still-valid selection; otherwise default
+                        // to the first buildable verified build.
+                        let selection_valid = self
+                            .selected_site_build_label
+                            .as_deref()
+                            .map(|label| {
+                                buildable_site_builds(&self.site_builds)
+                                    .iter()
+                                    .any(|b| site_build_label(b) == label)
+                            })
+                            .unwrap_or(false);
+                        if !selection_valid {
+                            self.selected_site_build_label =
+                                buildable_site_builds(&self.site_builds)
+                                    .into_iter()
+                                    .next()
+                                    .map(|b| site_build_label(&b));
+                        }
+                        self.log(
+                            ToastKind::Info,
+                            format!(
+                                "loaded {} site build(s) ({} verified & cloneable)",
+                                self.site_builds.len(),
+                                buildable_count
+                            ),
+                        );
+                    }
+                    Err(e) => self.log(
+                        ToastKind::Warning,
+                        format!("site builds fetch failed (continuing without it): {e}"),
+                    ),
+                }
+                Task::none()
+            }
+            Message::BuildFetchFinished(result) => {
+                self.active_ops.remove("fetch-build");
+                // Persist any lines the 1s tick had not drained yet.
+                self.drain_build_log();
+                match result {
+                    Ok(exe) => {
+                        self.fairbench_exe = exe.display().to_string();
+                        self.build_status = format!("ready: {}", exe.display());
+                        self.log(
+                            ToastKind::Success,
+                            format!(
+                                "build ready: {} (loaded into FairBench runner)",
+                                exe.display()
+                            ),
+                        );
+                    }
+                    Err(e) => {
+                        self.build_status =
+                            format!("error: {}", truncate_status_line(&e, 120));
+                        self.log(
+                            ToastKind::Error,
+                            format!("clone & build failed: {}", e.replace('\n', " | ")),
+                        );
+                    }
+                }
+                Task::none()
+            }
             Message::PairResult(result) => {
                 self.active_ops.remove("pair");
                 match result {
@@ -2318,10 +2593,15 @@ impl AppState {
                         self.pair_code.clear();
                         self.save_settings();
                         self.log(ToastKind::Success, "paired; token saved locally");
+                        // Pairing implies both network opt-ins are on:
+                        // opportunistically load the public build list.
+                        self.site_builds_task(false)
                     }
-                    Err(e) => self.log(ToastKind::Error, format!("pairing failed: {e}")),
+                    Err(e) => {
+                        self.log(ToastKind::Error, format!("pairing failed: {e}"));
+                        Task::none()
+                    }
                 }
-                Task::none()
             }
             Message::UnlinkResult(result) => {
                 self.active_ops.remove("unlink");
@@ -2539,6 +2819,17 @@ impl AppState {
                 }
             },
             Message::RefreshAssignments => self.assignments_task(),
+            Message::RefreshSiteBuilds => self.site_builds_task(true),
+            Message::SiteBuildSelected(label) => {
+                if buildable_site_builds(&self.site_builds)
+                    .iter()
+                    .any(|b| site_build_label(b) == label)
+                {
+                    self.selected_site_build_label = Some(label);
+                }
+                Task::none()
+            }
+            Message::CloneAndBuildClicked => self.clone_and_build_selected_task(),
             Message::RefreshDrafts => self.refresh_drafts_task(),
             Message::RefreshDirtyRuns => self.refresh_dirty_task(),
             Message::RefreshGateRuns => self.refresh_gate_runs_task(),
@@ -2721,6 +3012,17 @@ impl AppState {
                 );
                 self.fairbench_console = fairbench_console;
                 self.console_choice = console_choice;
+                // A pasted run code matching a loaded claim also
+                // kicks off that claim's clone & build (same path as
+                // clicking Use; reuse/double-start guards inside).
+                if let Some(spec) = self
+                    .assignments
+                    .iter()
+                    .find(|s| s.run_code.trim().eq_ignore_ascii_case(self.run_code.trim()))
+                    .cloned()
+                {
+                    return self.maybe_start_build_for_spec(&spec);
+                }
                 Task::none()
             }
             Message::ConsoleChoiceChanged(v) => {
@@ -2756,7 +3058,9 @@ impl AppState {
                         spec.run_code, spec.console
                     ),
                 );
-                Task::none()
+                // Clone & build this claim's repo automatically
+                // (ready-marker reuse / double-start guards inside).
+                self.maybe_start_build_for_spec(&spec)
             }
             Message::LaunchFairBench => self.launch_fairbench_task(),
             Message::AbortFairBench => self.abort_fairbench_task(),
@@ -3048,10 +3352,49 @@ impl AppState {
                 .push(text(profile_label).size(12));
         }
         let exe_row = exe_row.width(Length::Fill);
+        // Clone & build row: verified site builds with a repo, plus
+        // the live build status. Success auto-fills the exe above.
+        let buildable = buildable_site_builds(&self.site_builds);
+        let build_labels: Vec<String> = buildable.iter().map(site_build_label).collect();
+        let has_build_selection = self
+            .selected_site_build_label
+            .as_deref()
+            .map(|label| buildable.iter().any(|b| site_build_label(b) == label))
+            .unwrap_or(false);
+        let build_running = self.active_ops.contains("fetch-build");
+        let build_status_text = if build_running {
+            match &self.build_last_line {
+                Some(last) if !last.trim().is_empty() => {
+                    format!("{} — {last}", self.build_status)
+                }
+                _ => self.build_status.clone(),
+            }
+        } else {
+            self.build_status.clone()
+        };
+        let can_clone_build = has_build_selection && !build_running;
         let mut runner = column![
             text("FairBench runner").size(16),
             kit_row,
             exe_row,
+            row![
+                text("Build:"),
+                pick_list(
+                    build_labels,
+                    self.selected_site_build_label.as_ref(),
+                    Message::SiteBuildSelected,
+                )
+                .placeholder("no verified builds — Refresh site builds")
+                .width(Length::Fill),
+                button("Refresh site builds").on_press(Message::RefreshSiteBuilds),
+                button("Clone & build").on_press_maybe(if can_clone_build {
+                    Some(Message::CloneAndBuildClicked)
+                } else {
+                    None
+                }),
+            ]
+            .spacing(8),
+            text(format!("build status: {build_status_text}")).size(12),
             row![
                 checkbox(self.settings.idle_preflight)
                     .label("Idle preflight")
@@ -3990,6 +4333,7 @@ fn hrule() -> Element<'static, Message> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use workbench_core::build_fetch::build_dir_for;
 
     fn listing(overall: Option<&str>) -> GateRunListing {
         GateRunListing {
@@ -4456,6 +4800,246 @@ mod tests {
             state.current_claim_runner_console(),
             ClaimRunnerConsole::Both
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn ui_site_build(
+        id: &str,
+        repo_url: Option<&str>,
+        verified: bool,
+        tag: Option<&str>,
+        commit: Option<&str>,
+    ) -> SiteBuild {
+        SiteBuild {
+            id: id.to_string(),
+            name: id.to_string(),
+            author: "someone".to_string(),
+            repo_url: repo_url.map(|s| s.to_string()),
+            repo_host: Some("github.com".to_string()),
+            status: "Playable".to_string(),
+            verified,
+            version_raw: tag.map(|s| s.to_string()),
+            tag: tag.map(|s| s.to_string()),
+            commit: commit.map(|s| s.to_string()),
+            removed: false,
+        }
+    }
+
+    fn spec_with_repo(code: &str, console: &str, repo_url: &str) -> RunSpec {
+        RunSpec {
+            repo_url: repo_url.to_string(),
+            ..spec(code, console)
+        }
+    }
+
+    fn write_ready_marker_for(base: &Path, target: &BuildTarget, exe_rel: &str) -> PathBuf {
+        let dir = build_dir_for(base, target);
+        let exe = dir.join(exe_rel);
+        if let Some(parent) = exe.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(&exe, "fake-exe").unwrap();
+        std::fs::write(
+            dir.join("build_ready.json"),
+            serde_json::json!({
+                "site_id": target.site_id,
+                "repo_url": target.repo_url,
+                "commit": target.commit,
+                "tag": target.version,
+                "exe": exe_rel,
+                "built_at": "2026-12-20T00:00:00Z",
+                "tool": "cargo"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        exe
+    }
+
+    #[test]
+    fn buildable_site_builds_filters_unverified_removed_and_repocless() {
+        let mut removed = ui_site_build("gone", Some("https://github.com/a/gone"), true, Some("v1"), None);
+        removed.removed = true;
+        let builds = vec![
+            ui_site_build("mothercore", Some("https://github.com/motherforge/mothercore"), true, Some("v0.3.6"), Some("f0e9a92")),
+            ui_site_build("larp-rtx", Some("https://github.com/cixxwastaken/larp-rtx"), false, Some("v0.3.2"), None),
+            removed,
+            ui_site_build("whiplash", None, true, None, None),
+        ];
+        let kept = buildable_site_builds(&builds);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].id, "mothercore");
+        assert_eq!(truncate_status_line("error: first\nsecond line", 120), "error: first");
+        assert!(truncate_status_line("error: a very long failure message here", 10).ends_with('…'));
+    }
+
+    #[test]
+    fn site_builds_loaded_defaults_selection_to_first_buildable() {
+        let dir = temp_log_test_dir("sitebuildsloaded");
+        let (mut state, _task) = AppState::boot_with_log_path(dir.join("logs").join("workbench.log"));
+        let _ = state.update(Message::SiteBuildsLoaded(Ok(vec![
+            ui_site_build("larp-rtx", Some("https://github.com/cixxwastaken/larp-rtx"), false, Some("v0.3.2"), None),
+            ui_site_build("vodka", Some("https://github.com/skuza-oss/vodka"), true, Some("v0.7.7"), Some("6a4f304")),
+        ])));
+        assert_eq!(state.site_builds.len(), 2);
+        assert_eq!(
+            state.selected_site_build_label.as_deref(),
+            Some("#vodka (v0.7.7)")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn use_assignment_with_repo_url_starts_build_and_selects_site_match() {
+        let dir = temp_log_test_dir("useassignmentbuilds");
+        let (mut state, _task) = AppState::boot_with_log_path(dir.join("logs").join("workbench.log"));
+        state.builds_base_dir = dir.join("portable");
+        state.site_builds = vec![ui_site_build(
+            "mothercore",
+            Some("https://github.com/motherforge/mothercore"),
+            true,
+            Some("v0.3.6"),
+            Some("f0e9a92"),
+        )];
+        let claimed = spec_with_repo("AV-XXXX", "X", "https://github.com/motherforge/mothercore/");
+        let _ = state.update(Message::UseAssignment(claimed));
+        assert!(state.active_ops.contains("fetch-build"));
+        assert_eq!(state.build_status, "building from claim AV-XXXX…");
+        assert_eq!(
+            state.selected_site_build_label.as_deref(),
+            Some("#mothercore (v0.3.6)")
+        );
+        assert!(state.fairbench_exe.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn use_assignment_reuses_ready_marker_without_starting_build() {
+        let dir = temp_log_test_dir("useassignmentreuse");
+        let (mut state, _task) = AppState::boot_with_log_path(dir.join("logs").join("workbench.log"));
+        state.builds_base_dir = dir.join("portable");
+        let claimed = spec_with_repo("AV-XXXX", "X", "https://github.com/owner/repo");
+        let target = build_target_for_spec(&claimed, &[]).unwrap();
+        let exe = write_ready_marker_for(
+            &state.builds_base_dir,
+            &target,
+            "target/release/mothercore.exe",
+        );
+        let _ = state.update(Message::UseAssignment(claimed));
+        assert!(!state.active_ops.contains("fetch-build"));
+        assert_eq!(state.fairbench_exe, exe.display().to_string());
+        assert!(
+            state.build_status.starts_with("ready: "),
+            "status={}",
+            state.build_status
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn use_assignment_while_build_running_does_not_double_start() {
+        let dir = temp_log_test_dir("useassignmentdouble");
+        let (mut state, _task) = AppState::boot_with_log_path(dir.join("logs").join("workbench.log"));
+        state.builds_base_dir = dir.join("portable");
+        let first = spec_with_repo("AV-FIRST", "S", "https://github.com/owner/repo");
+        let _ = state.update(Message::UseAssignment(first));
+        assert_eq!(state.build_status, "building from claim AV-FIRST…");
+        let second = spec_with_repo("AV-SECOND", "X", "https://github.com/owner/other");
+        let _ = state.update(Message::UseAssignment(second));
+        // Run code still loads; the running build is untouched.
+        assert_eq!(state.run_code, "AV-SECOND");
+        assert_eq!(state.build_status, "building from claim AV-FIRST…");
+        assert!(state.active_ops.contains("fetch-build"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_code_pasted_matching_claim_starts_build() {
+        let dir = temp_log_test_dir("pastebuilds");
+        let (mut state, _task) = AppState::boot_with_log_path(dir.join("logs").join("workbench.log"));
+        state.builds_base_dir = dir.join("portable");
+        state.assignments =
+            vec![spec_with_repo("AV-XXXX", "X", "https://github.com/owner/repo")];
+        let _ = state.update(Message::RunCodeChanged("AV-XXXX".to_string()));
+        assert!(state.active_ops.contains("fetch-build"));
+        assert_eq!(state.build_status, "building from claim AV-XXXX…");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn manual_clone_and_build_without_selection_starts_nothing() {
+        let dir = temp_log_test_dir("manualbuildnone");
+        let (mut state, _task) = AppState::boot_with_log_path(dir.join("logs").join("workbench.log"));
+        state.builds_base_dir = dir.join("portable");
+        let _ = state.update(Message::CloneAndBuildClicked);
+        assert!(!state.active_ops.contains("fetch-build"));
+        assert_eq!(state.build_status, "idle");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn manual_clone_and_build_reuses_ready_marker() {
+        let dir = temp_log_test_dir("manualbuildreuse");
+        let (mut state, _task) = AppState::boot_with_log_path(dir.join("logs").join("workbench.log"));
+        state.builds_base_dir = dir.join("portable");
+        state.site_builds = vec![ui_site_build(
+            "mothercore",
+            Some("https://github.com/motherforge/mothercore"),
+            true,
+            Some("v0.3.6"),
+            Some("f0e9a92"),
+        )];
+        state.selected_site_build_label = Some("#mothercore (v0.3.6)".to_string());
+        let target = BuildTarget::from_site_build(&state.site_builds[0]).unwrap();
+        let exe = write_ready_marker_for(
+            &state.builds_base_dir,
+            &target,
+            "target/release/mothercore.exe",
+        );
+        let _ = state.update(Message::CloneAndBuildClicked);
+        assert!(!state.active_ops.contains("fetch-build"));
+        assert_eq!(state.fairbench_exe, exe.display().to_string());
+        assert!(state.build_status.starts_with("ready: "));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_fetch_finished_fills_exe_and_error_sets_status() {
+        let dir = temp_log_test_dir("buildfinished");
+        let (mut state, _task) = AppState::boot_with_log_path(dir.join("logs").join("workbench.log"));
+        state.active_ops.insert("fetch-build".to_string());
+        push_shared_line(
+            &state.build_log_buffer,
+            "build: cargo build --release".to_string(),
+        );
+        let exe = dir.join("builds").join("mothercore.exe");
+        let _ = state.update(Message::BuildFetchFinished(Ok(exe.clone())));
+        assert!(!state.active_ops.contains("fetch-build"));
+        assert_eq!(state.fairbench_exe, exe.display().to_string());
+        assert!(state.build_status.starts_with("ready: "));
+        // Streamed lines were drained into the persistent log.
+        assert_eq!(
+            state.build_last_line.as_deref(),
+            Some("build: cargo build --release")
+        );
+        assert!(state
+            .log_lines
+            .iter()
+            .any(|l| l.contains("build: cargo build --release")));
+
+        let _ = state.update(Message::BuildFetchFinished(Err(
+            "command failed: cargo build --release\nerror[E0432]: boom".to_string(),
+        )));
+        assert!(
+            state.build_status.starts_with("error: command failed: cargo build"),
+            "status={}",
+            state.build_status
+        );
+        assert!(!state.build_status.contains('\n'));
+        assert!(state
+            .log_lines
+            .iter()
+            .any(|l| l.contains("clone & build failed")));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
