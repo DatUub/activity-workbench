@@ -184,7 +184,7 @@ try {
     $zipsDir = Join-Path $root 'zips'; $outDir = Join-Path $root 'out'
     $res = Invoke-Pack @{
         RunDir = $runDir; BuildName = 'vodka-ss-2'; Profile = 'series-x'
-        RunCode = 'AV-TEST-1234'; ExePath = $fakeExePath; RepoPath = $repoDir
+        RunCode = 'AV-A1B2C3D4E5F60987'; ExePath = $fakeExePath; RepoPath = $repoDir
         OutZipDir = $zipsDir; OutCopyDir = $outDir; ScrubCli = $CliPath
     }
     Assert-True ($null -ne $res) 'pack returned result JSON'
@@ -230,7 +230,7 @@ try {
     Assert-True ([bool]$bi.ready -eq $true) 'build-info ready true (sibling existed)'
 
     $ri = Get-Content -LiteralPath (Join-Path $extractDir 'run-info.json') -Raw | ConvertFrom-Json
-    Assert-Equal "$($ri.code)" 'AV-TEST-1234' 'run-info code'
+    Assert-Equal "$($ri.code)" 'AV-A1B2C3D4E5F60987' 'run-info code'
     Assert-Equal "$($ri.kit)" '2026-12-19-fairbench-kit4' 'run-info kit label'
     Assert-Equal "$($ri.standard)" 'fair test: console settings at 60 fps, shortcuts off' 'run-info standard verbatim'
     Assert-True ("$($ri.started)" -match '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}$') 'run-info started sortable local'
@@ -262,7 +262,7 @@ try {
 
     $ow = Get-Content -LiteralPath (Join-Path $extractDir 'openworld.json') -Raw | ConvertFrom-Json
     Assert-Equal "$($ow.tag)" 'openworld' 'openworld.json tag'
-    Assert-Equal "$($ow.run_code)" 'AV-TEST-1234' 'openworld run_code'
+    Assert-Equal "$($ow.run_code)" 'AV-A1B2C3D4E5F60987' 'openworld run_code'
     Assert-True ([bool]$ow.reached_world -and -not [bool]$ow.crashed) 'openworld reached_world=true crashed=false'
     Assert-Equal "$($ow.avg_fps)" '59.5' 'openworld avg_fps from pass3'
     Assert-Equal "$($ow.started)" '2026-12-19T12:05:00' 'openworld started from pass status'

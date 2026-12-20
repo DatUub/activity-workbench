@@ -7,37 +7,40 @@ local. The telemetry/privacy contract is in `docs/TELEMETRY-SCHEMA.md`;
 gate receipts use schema v1 (`schemas/gate_receipt.schema.json`, fixtures in
 `schemas/fixtures/`).
 
-## Download
+## Windows build
 
-Releases: <https://github.com/DatUub/activity-workbench/releases>
-
-Latest release **v0.6.0** (Windows x64):
-
-- `activity-workbench-v0.6.0-windows-x64.zip` — portable GUI
-  (`activity-workbench.exe`) with the bundled FairBench kit in a
-  `fairbench-kit/` folder. Extract anywhere and run; no installer, no
-  `%APPDATA%` state.
-- `fairbench-kit-v0.6.0.zip` — the FairBench kit on its own (scripts,
-  saves, `tools/PresentMon.exe`, bundled CLI scrubber) for running benches
-  without the GUI.
-
-The Windows GUI binary is cross-compiled (`x86_64-pc-windows-gnu`). The kit
-scripts need Windows PowerShell (run elevated for PresentMon ETW capture).
+The v0.7.0 portable bundle includes `activity-workbench.exe` and the
+`fairbench-kit/` folder with its scripts, saves, PresentMon and scrubber.
+Keep them together in a writable folder. Published builds are listed on
+[GitHub Releases](https://github.com/DatUub/activity-workbench/releases).
 
 ## Quick start
 
-1. Extract the portable zip anywhere; run `activity-workbench.exe`.
-2. Open **Settings & Pairing**, tick the opt-in switches you want, accept
-   the Transparency Screen, and link your Discord ID.
-3. Claim a build in Discord (`#tester-claims`) — claiming never happens in
-   this app. Claimed assignments appear under **Assignments & Run**; **Use**
-   loads the run code, console, and expiry into the draft builder and
-   clones & builds the claim's repo automatically (see
-   [Getting a build](#getting-a-build)).
-4. Run the bench, build a scrubbed draft, preview it, then send.
+1. Extract the bundle and launch `activity-workbench.exe`. The kit uses
+   Windows PowerShell. PresentMon needs ETW access to capture frame data.
+2. Open **Settings** and enter the bot API address supplied by staff.
+   `http://127.0.0.1:8765` connects to a bot on this PC. Turn on
+   **Connect to actiVIty**, read the privacy notice and accept it if you
+   agree. **Test connection** checks the server.
+3. Get a code with `/workbench link` in Discord. Enter it in Settings and
+   click **Link**. Claim a build in Discord, then use **Refresh** in
+   **Run queue**. A claim for both consoles produces two rows.
+4. Choose the **Game executable** in Run setup. The game and the build
+   are separate files. **Add** selects a console run. Use **Up**, **Down**,
+   **Remove** or **Unselect** to edit the order.
+5. Click **Start queue**. Workbench checks each claim, prepares the build,
+   launches FairBench and saves a scrubbed draft before continuing.
+   **Pause after run** waits for the current result. **Stop run** interrupts
+   the benchmark and leaves the item queued. On restart, check the saved
+   order and press **Start queue** to continue.
+6. Open **Drafts** to inspect and send results. Automatic sending is off by
+   default. If upload fails, review the saved draft before resuming. If
+   preparation or the benchmark fails, open **Activity log** for details.
+   **Results** shows local gate receipts.
 
-Nothing is sent until pairing is accepted *and* `connect_activity` is on
-(see [Privacy defaults](#privacy-defaults)).
+For a local benchmark, select **Single run**, leave the code blank and
+choose both executables. The resulting ZIP stays local. You can also
+import an existing folder or ZIP here and supply its claim code.
 
 ## Getting a build
 
@@ -47,11 +50,12 @@ plus **Cargo** (Rust builds — a repo `rust-toolchain.toml` pins/fetches its
 own toolchain on first build) or **CMake** / **MSBuild** (Visual Studio
 Build Tools), depending on the repo.
 
-- **From a claim:** click **Use** on an assignment (or paste its run code)
-  and the build starts automatically — the claim's repo is cloned under
-  `<portable>/builds/<slug>/` (slug = build/owner-repo + short commit/tag),
-  checked out at the claim's snapshot, and compiled; the resulting exe is
-  loaded into the FairBench runner when ready.
+- **From a claim**
+  Start the queue, or choose **Single** beside one assignment. Workbench
+  clones the repository under `builds/` in the portable folder. A claim's
+  commit or tag takes priority over a newer website version. Checkout
+  failure pauses the run. Workbench rebuilds older cached builds once
+  when their markers cannot confirm the requested checkout.
 - **Manually:** in the FairBench runner card, **Refresh site builds** loads
   the verified builds from activity.wtf; pick one and hit **Clone & build**.
   Line-by-line clone/build output streams into the Activity Log, and the
@@ -73,11 +77,14 @@ Nothing is fetched until Connect + the Transparency Screen are accepted
 
 | Tab | What it does |
 | --- | --- |
-| Assignments & Run | Lists claims already made for your paired Discord ID; launches FairBench runs with live telemetry parsing (FPS/VRAM/draws lines and terminal markers stream into the UI) and idle-preflight settings (background CPU/GPU limits and timeout, mirroring the kit defaults). |
-| Scrubbed Drafts | Local draft queue. Preview the full scrubbed text of every file before sending; only `pending` drafts may be sent. |
-| Dirty / Failed Runs | Parity-abort `.7z` bundles from `dirty/` and local `failed_runs/` folders; a dirty bundle can be turned into a draft (`.7z` extraction uses the OS temp directory). |
-| Gates & Results | Gate-receipt schema v1 (`activity/gate-receipt`) with legacy fallback for unversioned receipts, loaded from kit run folders. |
-| Settings & Pairing | Opt-in switches, Transparency Screen acceptance, pairing token, API base URL, kit path override, idle-preflight limits. |
+| Run queue | Select, order and start claimed console runs. See build progress and live telemetry. |
+| Single run | Launch a local build, compile a verified build or import a result. |
+| Drafts | Preview scrubbed files and send pending results individually or together. |
+| Failed runs | Review failed-run folders and send non-scoring diagnostics for identified runs. |
+| Results | Inspect gate receipts from the FairBench kit. |
+| Settings | Configure the API address, pairing, privacy, kit location and idle thresholds. |
+
+Cross-cutting behavior:
 
 Cross-cutting behavior:
 
@@ -97,13 +104,13 @@ All runtime files live next to the executable (falling back to the current
 working directory when the executable path is unavailable); parent
 directories are created automatically:
 
-- `settings.json` — opt-in switches, pairing token, UI settings
+- `settings.json` — opt-in switches, pairing token, game path and pending run order
 - `logs/workbench.log` — persistent Activity Log, full history
 - `logs/workbench.latest.log` — same lines, current session only
 - `drafts/` — scrubbed draft queue
 - `builds/<slug>/` — cloned build repos with compiled exes (`build_ready.json` marks a ready build)
 - `dirty/` — dirty-parity bundles written by parity-auditor
-- `failed_runs/` — local failed-run folders listed in the Dirty tab
+- `failed_runs/` — local failed-run folders listed under Failed runs
 
 Environment overrides: `ACTIVITY_WORKBENCH_HOME` relocates the whole
 layout, `ACTIVITY_WORKBENCH_SETTINGS` overrides the settings file path, and
@@ -113,10 +120,8 @@ Every Activity Log line is auto-appended to both log files (latest is
 truncated fresh on each launch and flushed line-by-line). The history file
 rotates at 2 MiB to `workbench.log.1`, replacing the previous rotated file.
 Startup and panic lines (`PANIC <payload>` plus location) are recorded in
-both files; log write failures never crash the UI. The **Open log folder**
-button next to the Activity Log toggle opens `logs/` in the OS file
-manager, and the expanded log panel shows the full log path. Toast lines
-carry a timestamp and level tag (`[info]`/`[warn]`/`[error]`/`[success]`).
+both files. **Log folder** opens the logs in the file manager. The
+**Activity log** panel lists the most recent events first.
 
 ## Privacy defaults
 
@@ -128,10 +133,9 @@ Opt-in, never opt-out. All four switches in `settings.json` default OFF:
 - `check_github_updates` — ON makes one background GitHub
   `releases/latest` GET (`api.github.com/repos/DatUub/activity-workbench`)
   shortly after launch, only when `connect_activity` is on and the
-  Transparency Screen has been accepted (**Check now** in Settings &
-  Pairing re-runs the same check on demand). The returned release tag
+  Transparency Screen has been accepted (**Check now** in Settings re-runs the same check on demand). The returned release tag
   is compared with the compiled-in app version; if newer, a banner
-  offers an **Open release page** button (and the Activity Log line
+  offers an **View release** button (and the Activity Log line
   carries the release URL). Nothing is ever downloaded or
   auto-installed. OFF — or Connect off at launch —
   means no GitHub request is made.

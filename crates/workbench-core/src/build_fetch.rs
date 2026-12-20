@@ -325,12 +325,19 @@ pub fn site_build_for_repo_url<'a>(builds: &'a [SiteBuild], url: &str) -> Option
 }
 
 /// Build target for a claim: the matching site build when one is
-/// listed (its parsed tag/commit are the richest pin), otherwise a
+/// listed, retaining the claim snapshot even if the site moved on, otherwise a
 /// target synthesized from the claim's own owner/repo/snapshot.
 /// `None` when the claim carries no repo_url.
 pub fn build_target_for_spec(spec: &RunSpec, site_builds: &[SiteBuild]) -> Option<BuildTarget> {
     if let Some(site) = site_build_for_repo_url(site_builds, &spec.repo_url) {
-        if let Some(t) = BuildTarget::from_site_build(site) {
+        if let Some(mut t) = BuildTarget::from_site_build(site) {
+            // Site metadata may have advanced since the tester claimed this run.
+            if let Some(pin) = BuildTarget::from_run_spec(spec) {
+                if pin.version.is_some() || pin.commit.is_some() {
+                    t.version = pin.version;
+                    t.commit = pin.commit;
+                }
+            }
             return Some(t);
         }
     }
@@ -500,6 +507,9 @@ pub fn is_obvious_download_url(url: &str) -> bool {
 /// inside the build dir). `exe` is relative to the build dir.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BuildReadyMarker {
+    /// Older versions could write the requested pin after a failed checkout.
+    #[serde(default)]
+    pub strict_checkout: bool,
     pub site_id: Option<String>,
     pub repo_url: String,
     pub commit: Option<String>,
@@ -515,12 +525,19 @@ pub fn read_build_ready_marker(dir: &Path) -> Option<BuildReadyMarker> {
 }
 
 fn marker_matches_target(marker: &BuildReadyMarker, target: &BuildTarget) -> bool {
+    if !marker.strict_checkout && (target.commit.is_some() || target.version.is_some()) {
+        return false;
+    }
+    if normalize_repo_url(&marker.repo_url) != normalize_repo_url(&target.repo_url) {
+        return false;
+    }
     match (&marker.commit, &target.commit) {
         (Some(m), Some(t)) => {
             let (m, t) = (m.trim().to_ascii_lowercase(), t.trim().to_ascii_lowercase());
             !m.is_empty() && !t.is_empty() && (m.starts_with(&t) || t.starts_with(&m))
         }
-        _ => true,
+        (None, Some(_)) => false,
+        (_, None) => target.version.is_none() || marker.tag == target.version,
     }
 }
 
@@ -530,6 +547,9 @@ fn ready_exe_in_dir(dir: &Path, target: &BuildTarget) -> Option<PathBuf> {
         return None;
     }
     if marker.exe.trim().is_empty() {
+        return None;
+    }
+    if Path::new(&marker.exe).components().any(|part| !matches!(part, std::path::Component::Normal(_) | std::path::Component::CurDir)) {
         return None;
     }
     let exe = dir.join(&marker.exe);
@@ -684,6 +704,11 @@ impl CommandRunner for SystemCommandRunner {
             };
 
         let mut cmd = Command::new(program);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x08000000);
+        }
         cmd.args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -848,16 +873,18 @@ fn run_ok(
 }
 
 /// Checkout `ref_name` in `dir`, deepening the clone and retrying as
-/// needed. Returns `false` when every attempt failed (caller builds
-/// the default branch with a warning, per spec).
+/// needed. A failed checkout stops the build before compilation.
 fn checkout_ref(
     runner: &mut dyn CommandRunner,
     dir: &Path,
     ref_name: &str,
     target: &BuildTarget,
     on_line: &mut dyn FnMut(String),
-) -> Result<bool, BuildFetchError> {
+) -> Result<(), BuildFetchError> {
     let dir_s = dir.to_string_lossy().into_owned();
+    if ref_name.is_empty() || ref_name.starts_with('-') || ref_name.chars().any(char::is_control) {
+        return Err(BuildFetchError::CommandFailed { command: "git checkout".into(), tail: "Invalid revision".into() });
+    }
     for stage in 0..3 {
         match stage {
             1 => {
@@ -887,13 +914,13 @@ fn checkout_ref(
             _ => {}
         }
         on_line(format!("checkout: git checkout {ref_name}"));
-        let args: Vec<String> = ["-C", &dir_s, "checkout", ref_name]
+        let args: Vec<String> = ["-C", &dir_s, "checkout", "--detach", ref_name, "--"]
             .iter()
             .map(|s| s.to_string())
             .collect();
         let result = run_step(runner, "git", &args, None, target, on_line)?;
         if result.success {
-            return Ok(true);
+            return Ok(());
         }
         on_line(format!(
             "warning: checkout of {ref_name} failed (exit {:?}){}",
@@ -905,10 +932,10 @@ fn checkout_ref(
                 .unwrap_or_default()
         ));
     }
-    on_line(format!(
-        "warning: could not checkout {ref_name}; building the default branch instead"
-    ));
-    Ok(false)
+    Err(BuildFetchError::CommandFailed {
+        command: format!("git checkout {ref_name}"),
+        tail: "Assigned revision unavailable. Stopped before compiling a different revision.".into(),
+    })
 }
 
 fn is_exe_candidate(path: &Path) -> bool {
@@ -1242,11 +1269,12 @@ fn write_ready_marker(
         .to_string_lossy()
         .into_owned();
     let marker = BuildReadyMarker {
+        strict_checkout: true,
         site_id: target.site_id.clone(),
         repo_url: redact_url(target.repo_url.trim()),
         commit: target.commit.clone(),
         tag: target.version.clone(),
-        exe: rel,
+        exe: rel.replace('\\', "/"),
         built_at: chrono::Utc::now().to_rfc3339(),
         tool: tool.to_string(),
     };
@@ -1595,7 +1623,7 @@ mod tests {
     }
 
     #[test]
-    fn build_target_for_spec_prefers_site_match() {
+    fn build_target_for_spec_keeps_claim_pin_and_site_identity() {
         let site = SiteBuild {
             id: "mothercore".to_string(),
             name: "mothercore".to_string(),
@@ -1624,7 +1652,8 @@ mod tests {
         };
         let t = build_target_for_spec(&spec, std::slice::from_ref(&site)).unwrap();
         assert_eq!(t.site_id.as_deref(), Some("mothercore"));
-        assert_eq!(t.version.as_deref(), Some("v0.3.6"));
+        assert_eq!(t.version.as_deref(), Some("snapshot"));
+        assert_eq!(t.commit.as_deref(), Some("snapshotcommit"));
         // No site match: synthesized from the claim snapshot.
         let t = build_target_for_spec(&spec, &[]).unwrap();
         assert_eq!(t.site_id, None);
@@ -1708,6 +1737,7 @@ mod tests {
                 "tag": "v0.3.6",
                 "exe": exe_rel,
                 "built_at": "2026-12-20T00:00:00Z",
+                "strict_checkout": true,
                 "tool": "cargo"
             })
             .to_string(),
@@ -1726,6 +1756,12 @@ mod tests {
             runner.calls
         );
         assert!(lines.iter().any(|l| l.contains("reusing")));
+        let mut marker = read_build_ready_marker(&dir).unwrap();
+        marker.strict_checkout = false;
+        assert!(!marker_matches_target(&marker, &target));
+        marker.strict_checkout = true;
+        marker.repo_url = "https://github.com/elsewhere/another-repo".into();
+        assert!(!marker_matches_target(&marker, &target));
         // A marker pinning a different commit does not reuse.
         let other = BuildTarget {
             commit: Some("deadbee".to_string()),
@@ -1794,7 +1830,7 @@ mod tests {
     }
 
     #[test]
-    fn checkout_failure_falls_back_to_default_branch() {
+    fn checkout_failure_stops_before_compile() {
         let tmp = tempfile::tempdir().unwrap();
         let target = dummy_target();
         let mut runner = FakeRunner::new(
@@ -1810,16 +1846,13 @@ mod tests {
             }),
         );
         let mut lines: Vec<String> = Vec::new();
-        let exe = prepare_build(&target, tmp.path(), false, &mut runner, &mut |l| {
+        let error = prepare_build(&target, tmp.path(), false, &mut runner, &mut |l| {
             lines.push(l)
         })
-        .unwrap();
-        assert!(exe.is_file());
-        assert!(runner.called("--unshallow"), "calls={:?}", runner.calls);
-        assert!(
-            lines.iter().any(|l| l.contains("default branch")),
-            "lines={lines:?}"
-        );
+        .unwrap_err();
+        assert!(error.to_string().contains("revision"));
+        assert!(!runner.called("build"));
+        assert!(runner.called("--unshallow"));
         assert!(lines
             .iter()
             .any(|l| l.contains("checkout of f0e9a92 failed")));

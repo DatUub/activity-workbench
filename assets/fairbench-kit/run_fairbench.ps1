@@ -11,12 +11,12 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$ExePath,
-    [string]$GameExe = 'F:\GTA VI\game_scarlett_master.exe',
+    [string]$GameExe = $env:FAIRBENCH_GAME_EXE,
     [ValidateSet('series-s', 'series-x')][string]$Profile = 'series-s',
     [string]$BuildName = '',
     [string]$CommitId = '',
     [string]$RepoPath = '',
-    # Team-issued run claim code (AV-XXXX-XXXX). Empty runs FairBench-only;
+    # Team-issued run claim code (AV- plus 16 hex digits, or legacy grouped code). Empty runs FairBench-only;
     # a supplied code is validated up front and enables the additive
     # official <build>-ss/-sx zip export in the finally delivery leg.
     # The runner never generates a code.
@@ -75,8 +75,8 @@ param(
 $runStartedLocal = Get-Date
 $RunCode = if ($RunCode) { "$RunCode".Trim().ToUpperInvariant() } elseif ($env:BENCH_RUN_CODE) { "$env:BENCH_RUN_CODE".Trim().ToUpperInvariant() } else { '' }
 if ($RunCode) {
-    if ($RunCode -in @('AV-XXXX-XXXX', 'AV-7K3Q-9M2P') -or $RunCode -notmatch '^AV-[A-Z0-9]{4}-[A-Z0-9]{4}$') {
-        throw "Malformed -RunCode '$RunCode': expected AV-XXXX-XXXX shape (two groups of four letters/digits). No code was generated; supply the team-issued claim code or run without one."
+    if ($RunCode -in @('AV-XXXX-XXXX', 'AV-7K3Q-9M2P') -or $RunCode -notmatch '^AV-(?:[0-9A-F]{16}|[A-Z0-9]{4}-[A-Z0-9]{4})$') {
+        throw "Malformed -RunCode '$RunCode': expected AV- followed by 16 hex digits or two groups of four letters/digits. No code was generated; supply the team-issued claim code or run without one."
     }
     $env:BENCH_RUN_CODE = $RunCode
 } else {
@@ -3294,7 +3294,7 @@ $ExePath = (Resolve-Path -LiteralPath $ExePath).Path
 $exeDir = Split-Path -Parent $ExePath
 $exeStem = [IO.Path]::GetFileNameWithoutExtension($ExePath)
 
-if (-not (Test-Path -LiteralPath $GameExe -PathType Leaf)) { throw "Game exe not found: $GameExe" }
+if (-not $GameExe -or -not (Test-Path -LiteralPath $GameExe -PathType Leaf)) { throw "Game exe not found: $GameExe" }
 $GameExe = (Resolve-Path -LiteralPath $GameExe).Path
 
 $cfgFile = Join-Path $KitRoot ("config\" + $(if ($Profile -eq 'series-s') { 'series_s.json' } else { 'series_x.json' }))

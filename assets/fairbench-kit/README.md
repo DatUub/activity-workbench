@@ -301,7 +301,7 @@ bundle for non-delivered cancelled runs.
 ### Official result zip and run codes
 
 Pass `-RunCode` with the team issued claim code to also produce the official result zip. The
-code must match `AV-XXXX-XXXX` after uppercasing. A malformed or placeholder code fails the run
+code accepts `AV-` followed by 16 hex digits or the older two groups of four letters or digits. A malformed or placeholder code fails the run
 before any pass starts. An empty code warns and continues with FairBench delivery only. The
 FairBench zip is unchanged either way and still carries `build-info.json`. Bot Lane K counts it
 manifest-first when `run-info.json` is absent. The runner never generates a code.

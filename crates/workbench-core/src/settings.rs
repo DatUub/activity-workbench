@@ -64,6 +64,10 @@ pub struct Settings {
     /// Optional override for the FairBench kit folder (UI Advanced picker).
     #[serde(default)]
     pub kit_path_override: Option<String>,
+    #[serde(default)]
+    pub game_exe: String,
+    #[serde(default)]
+    pub run_queue: Vec<crate::claims::RunSpec>,
     /// Idle preflight before a FairBench launch (default on, kit script
     /// `-IdlePreflight`; off passes `-NoIdlePreflight`).
     #[serde(default = "default_idle_preflight")]
@@ -92,6 +96,8 @@ impl Default for Settings {
             transparency_accepted: false,
             device_label: default_device_label(),
             kit_path_override: None,
+            game_exe: String::new(),
+            run_queue: Vec::new(),
             idle_preflight: DEFAULT_IDLE_PREFLIGHT,
             max_background_cpu_pct: DEFAULT_MAX_BACKGROUND_CPU_PCT,
             max_background_gpu_pct: DEFAULT_MAX_BACKGROUND_GPU_PCT,

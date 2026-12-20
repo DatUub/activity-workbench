@@ -74,7 +74,7 @@ function Test-RunCodeShape([string]$Code) {
     if (-not $Code) { return $false }
     $upper = $Code.Trim().ToUpperInvariant()
     if ($upper -in @('AV-XXXX-XXXX', 'AV-7K3Q-9M2P')) { return $false }
-    return ($upper -match '^AV-[A-Z0-9]{4}-[A-Z0-9]{4}$')
+    return ($upper -match '^AV-(?:[0-9A-F]{16}|[A-Z0-9]{4}-[A-Z0-9]{4})$')
 }
 
 function Get-BaseBuildName([string]$Name) {
@@ -577,7 +577,7 @@ elseif ($runInfoFileObj) { $c = Get-Prop $runInfoFileObj @('code'); if ($c) { $e
 
 if ($effRunCode) {
     if (-not (Test-RunCodeShape $effRunCode)) {
-        throw "Malformed run code '$effRunCode': expected AV-XXXX-XXXX shape (four groups of four); refusing to package an official result."
+        throw "Malformed run code '$effRunCode': expected AV- followed by 16 hex digits or two groups of four letters/digits; refusing to package an official result."
     }
 } else {
     Write-Host 'WARNING: no run code: official zip will not be produced; results cannot go on the site via the official path.' -ForegroundColor Yellow

@@ -1,14 +1,19 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 //! activity-workbench GUI (pure-Rust, iced 0.14 Elm/MVU shell).
 //!
-//! Five tabs: Assignments & Run, Scrubbed Drafts, Dirty / Failed Runs,
-//! Gates & Results, Settings & Pairing (with the pre-link Transparency
-//! Modal).
+//! Queue, single runs, drafts, failures, results, settings and pairing.
 //! All network, disk-heavy, probe, and subprocess work runs through
 //! `iced::Task` + `spawn_blocking`, never on the update/view path.
 //! Zero sockets open until `connect_activity` and
 //! `transparency_accepted` are both on (enforced in `ActivityClient`
 //! and gated again before any UI task is spawned).
+
+#[cfg(test)]
+mod flow_tests;
+mod run_queue;
+mod workspace;
+use run_queue::{Phase, QueueAction, RunQueue};
 
 use std::collections::{BTreeSet, VecDeque};
 use std::io::{BufRead, BufReader, Cursor, Read, Write};
@@ -46,6 +51,7 @@ const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tab {
     AssignmentsRun,
+    Single,
     Drafts,
     Dirty,
     Gates,
@@ -66,15 +72,6 @@ fn toast_kind_label(kind: ToastKind) -> &'static str {
         ToastKind::Success => "success",
         ToastKind::Warning => "warn",
         ToastKind::Error => "error",
-    }
-}
-
-fn toast_colors(kind: ToastKind) -> (Color, Color) {
-    match kind {
-        ToastKind::Info => (Color::from_rgb8(45, 65, 95), Color::WHITE),
-        ToastKind::Success => (Color::from_rgb8(35, 95, 55), Color::WHITE),
-        ToastKind::Warning => (Color::from_rgb8(120, 95, 25), Color::WHITE),
-        ToastKind::Error => (Color::from_rgb8(120, 40, 35), Color::WHITE),
     }
 }
 
@@ -116,6 +113,10 @@ struct DirtyRun {
 
 #[derive(Debug, Clone)]
 struct ActiveRunState {
+    code: String,
+    expires_at: Option<i64>,
+    auto_send: bool,
+    screenshots: bool,
     exe: String,
     profile: String,
     started_at: String,
@@ -144,7 +145,7 @@ enum Message {
     DraftDeleted(String, Result<bool, String>),
     DirtySendResult(Result<String, String>),
     FairBenchFinished(bool, String, Option<String>, FairBenchRunTail),
-    FairBenchAutoSendResult(Result<(String, ToastKind), String>),
+    Queue(QueueAction),
     RunAbortResult(Result<String, String>),
     ExternalLinkResult(Result<String, String>),
     UpdateChecked(Result<ReleaseInfo, String>),
@@ -163,6 +164,7 @@ enum Message {
     ConfirmUnlinkClicked,
     CancelUnlink,
     DoUnlink,
+    ForgetLocalPairing,
     CheckUpdates,
     OpenReleasePage,
     OpenTransparencyModal,
@@ -202,6 +204,7 @@ enum Message {
     BatchSendPending,
     DeleteEntry(QueueKind, String),
     SendDirtyRun(String),
+    ReviewFailure(PathBuf),
     FileDropped(PathBuf),
 }
 
@@ -300,7 +303,10 @@ fn gate_parity_line(
         Some((status, _)) => format!("parity: {status}"),
         None => match fair_parity_status {
             Some(status) if !status.trim().is_empty() => {
-                format!("parity: {} (from fair.json; receipt parity not recorded)", status.trim())
+                format!(
+                    "parity: {} (from fair.json; receipt parity not recorded)",
+                    status.trim()
+                )
             }
             _ => "parity: not recorded (legacy receipt)".to_string(),
         },
@@ -358,9 +364,7 @@ fn rotate_log_if_needed(path: &Path, max_bytes: u64) -> Result<(), String> {
             match std::fs::remove_file(&rotated) {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => {
-                    return Err(format!("remove old rotated log {}: {e}", rotated.display()))
-                }
+                Err(e) => return Err(format!("remove old rotated log {}: {e}", rotated.display())),
             }
             std::fs::rename(path, &rotated).map_err(|e| {
                 format!(
@@ -728,31 +732,6 @@ fn console_from_fairbench_profile(profile: &str) -> Option<String> {
     }
 }
 
-/// Pick the assignment to prefill after a FairBench run. A code already
-/// in the builder is never overwritten blindly: when `current_run_code`
-/// is non-empty (typed manually, or loaded via **Use**), only the
-/// assignment carrying that exact code counts as active, and an unknown
-/// typed code yields no prefill. With an empty code field, an assignment
-/// for the run's console wins, then the first loaded assignment.
-fn assignment_for_fairbench_run(
-    assignments: &[RunSpec],
-    console: &str,
-    current_run_code: &str,
-) -> Option<RunSpec> {
-    let current = current_run_code.trim();
-    if !current.is_empty() {
-        return assignments
-            .iter()
-            .find(|a| a.run_code.eq_ignore_ascii_case(current))
-            .cloned();
-    }
-    assignments
-        .iter()
-        .find(|a| a.console == console)
-        .cloned()
-        .or_else(|| assignments.first().cloned())
-}
-
 /// Single-console letter (`"S"`/`"X"`, trimmed, case-insensitive) for a
 /// spec console value; `None` for `"BOTH"`, empty, or unknown values.
 fn single_console_letter(console: &str) -> Option<String> {
@@ -1019,6 +998,74 @@ fn fairbench_launch_args(
     args
 }
 
+fn launch_args_for_run(
+    script: &Path,
+    exe: &str,
+    profile: &str,
+    settings: &Settings,
+    code: &str,
+) -> Vec<String> {
+    let mut args = fairbench_launch_args(script, exe, profile, settings);
+    args.extend(["-GameExe".into(), settings.game_exe.trim().to_string()]);
+    if !code.is_empty() {
+        args.extend(["-RunCode".into(), code.to_string()]);
+    }
+    args.push(
+        if settings.send_screenshots {
+            "-IncludeScreenshotsInZip"
+        } else {
+            "-NoScreenshots"
+        }
+        .into(),
+    );
+    args
+}
+
+// FairBench names a cancelled folder with a run ID. The code and profile
+// are stored separately, sometimes with a UTF-8 BOM by Windows PowerShell.
+fn failed_run_identity(dir: &Path, name: &str) -> Option<(String, Option<String>)> {
+    fn metadata(path: PathBuf) -> Option<serde_json::Value> {
+        let mut data = Vec::new();
+        std::fs::File::open(path)
+            .ok()?
+            .take(1024 * 1024)
+            .read_to_end(&mut data)
+            .ok()?;
+        serde_json::from_slice(data.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&data)).ok()
+    }
+    let manifest = metadata(dir.join("manifest.json")).unwrap_or_default();
+    let info = metadata(dir.join("run-info.json")).unwrap_or_default();
+    let file_id = parse_run_code(name);
+    let mut code = None;
+    for raw in [
+        manifest["runCode"].as_str(),
+        info["code"].as_str(),
+        file_id.as_ref().map(|id| id.0.as_str()),
+    ]
+    .into_iter()
+    .flatten()
+    .map(str::trim)
+    .filter(|v| !v.is_empty())
+    {
+        if !run_queue::valid_code(raw)
+            || code
+                .as_deref()
+                .is_some_and(|c: &str| !c.eq_ignore_ascii_case(raw))
+        {
+            return None;
+        }
+        code = Some(raw.to_ascii_uppercase());
+    }
+    let profile = manifest["profile"]
+        .as_str()
+        .and_then(console_from_fairbench_profile);
+    let fallback = file_id.and_then(|id| id.1);
+    if profile.is_some() && fallback.is_some() && profile != fallback {
+        return None;
+    }
+    Some((code?, profile.or(fallback)))
+}
+
 /// List dirty-parity bundles plus failed-run folders from local sources.
 /// Runs on a blocking worker; the filesystem reads must stay off update/view.
 fn list_dirty_runs(kit: Option<PathBuf>) -> Vec<DirtyRun> {
@@ -1077,7 +1124,7 @@ fn list_dirty_runs(kit: Option<PathBuf>) -> Vec<DirtyRun> {
                     continue;
                 }
                 let name = entry.file_name().to_string_lossy().into_owned();
-                let (run_code, console) = match parse_run_code(&name) {
+                let (run_code, console) = match failed_run_identity(&path, &name) {
                     Some((c, s)) => (Some(c), s),
                     None => (None, None),
                 };
@@ -1386,6 +1433,7 @@ fn open_release_url(url: &str) -> Result<String, String> {
 }
 
 struct AppState {
+    runner: RunQueue,
     active_tab: Tab,
     settings: Settings,
     settings_path: PathBuf,
@@ -1480,6 +1528,7 @@ impl AppState {
         let idle_timeout_text = settings.idle_timeout_sec.to_string();
         let mut state = Self {
             active_tab: Tab::AssignmentsRun,
+            runner: RunQueue::default(),
             settings,
             settings_path,
             settings_warning,
@@ -1572,6 +1621,11 @@ impl AppState {
         // unless Connect + transparency are already on (no sockets
         // and no warning toast at boot when opted out).
         let site_builds_task = state.site_builds_task(false);
+        let assignments = if state.linked() {
+            state.assignments_task()
+        } else {
+            Task::none()
+        };
         // GitHub update check: one background task after boot, only
         // when `check_github_updates` is on and the network opt-ins
         // pass (see `update_check_task`); never blocks startup.
@@ -1583,6 +1637,7 @@ impl AppState {
                 dirty_task,
                 probe_task,
                 site_builds_task,
+                assignments,
                 update_task,
             ]),
         )
@@ -1611,11 +1666,7 @@ impl AppState {
     fn log(&mut self, kind: ToastKind, msg: impl Into<String>) {
         let m = msg.into();
         self.toast = Some((kind, m.clone()));
-        self.push_log_line(format!(
-            "{} [{}] {m}",
-            now_hms(),
-            toast_kind_label(kind)
-        ));
+        self.push_log_line(format!("{} [{}] {m}", now_hms(), toast_kind_label(kind)));
     }
 
     fn trim_log_lines(&mut self) {
@@ -1638,9 +1689,10 @@ impl AppState {
         let failure = match (history_result, latest_result) {
             (Ok(()), Ok(())) => None,
             (Err(e), Ok(())) => Some(format!("history log {}: {e}", self.log_path.display())),
-            (Ok(()), Err(e)) => {
-                Some(format!("latest log {}: {e}", self.latest_log_path.display()))
-            }
+            (Ok(()), Err(e)) => Some(format!(
+                "latest log {}: {e}",
+                self.latest_log_path.display()
+            )),
             (Err(history_err), Err(latest_err)) => Some(format!(
                 "history log {}: {history_err}; latest log {}: {latest_err}",
                 self.log_path.display(),
@@ -1650,8 +1702,7 @@ impl AppState {
         if let Some(detail) = failure {
             if !self.log_write_warned {
                 self.log_write_warned = true;
-                let warning =
-                    format!("{} [warn] persistent log write failed: {detail}", now_hms());
+                let warning = format!("{} [warn] persistent log write failed: {detail}", now_hms());
                 self.log_lines.push_back(warning);
                 self.trim_log_lines();
             }
@@ -1778,9 +1829,7 @@ impl AppState {
                     None => Vec::new(),
                 })
             }),
-            |r: Result<Vec<GateRunListing>, String>| {
-                Message::GateRunsLoaded(r.unwrap_or_default())
-            },
+            |r: Result<Vec<GateRunListing>, String>| Message::GateRunsLoaded(r.unwrap_or_default()),
         )
     }
 
@@ -1816,6 +1865,17 @@ impl AppState {
     }
 
     fn pair_task(&mut self) -> Task<Message> {
+        if self.runner_busy()
+            || self.active_ops.contains("pair")
+            || self.active_ops.contains("unlink")
+            || self.active_ops.contains("assignments")
+        {
+            self.log(
+                ToastKind::Warning,
+                "Wait for the current operation before pairing.",
+            );
+            return Task::none();
+        }
         if self.pair_code.trim().is_empty() {
             self.log(ToastKind::Warning, "enter a pairing code first");
             return Task::none();
@@ -1831,12 +1891,9 @@ impl AppState {
             self.open_transparency();
             return Task::none();
         }
-        // A new pairing invalidates claims made under any previous pairing.
-        self.assignments.clear();
-        self.assignments_discord.clear();
         self.active_ops.insert("pair".to_string());
         let client = self.client();
-        let code = self.pair_code.clone();
+        let code = self.pair_code.trim().to_string();
         let label = self.settings.device_label.clone();
         let hw_value = self
             .hw_probe
@@ -1867,6 +1924,12 @@ impl AppState {
     }
 
     fn assignments_task(&mut self) -> Task<Message> {
+        if self.active_ops.contains("assignments")
+            || self.active_ops.contains("pair")
+            || self.active_ops.contains("unlink")
+        {
+            return Task::none();
+        }
         if !self.network_allowed("assignments fetch") {
             return Task::none();
         }
@@ -1939,7 +2002,9 @@ impl AppState {
 
     fn selected_site_build(&self) -> Option<&SiteBuild> {
         let label = self.selected_site_build_label.as_deref()?;
-        self.site_builds.iter().find(|b| site_build_label(b) == label)
+        self.site_builds
+            .iter()
+            .find(|b| site_build_label(b) == label)
     }
 
     /// Start (or reuse) a clone & build for `target`. A ready
@@ -1961,13 +2026,21 @@ impl AppState {
             self.build_status = format!("ready: {}", exe.display());
             self.log(
                 ToastKind::Info,
-                format!("ready build already available: {} (skipping clone/build)", exe.display()),
+                format!(
+                    "ready build already available: {} (skipping clone/build)",
+                    exe.display()
+                ),
             );
+            return Task::none();
+        }
+        if !self.network_allowed("Clone and build") {
+            self.build_status = "Enable Connect and accept the privacy notice in Settings.".into();
             return Task::none();
         }
         if let Ok(mut buf) = self.build_log_buffer.lock() {
             buf.clear();
         }
+        self.fairbench_exe.clear();
         self.build_last_line = None;
         self.build_status = status.clone();
         self.active_ops.insert("fetch-build".to_string());
@@ -2012,10 +2085,7 @@ impl AppState {
         if let Some(site) = site_build_for_repo_url(&self.site_builds, &spec.repo_url) {
             self.selected_site_build_label = Some(site_build_label(site));
         }
-        self.start_build_fetch(
-            target,
-            format!("building from claim {}…", spec.run_code),
-        )
+        self.start_build_fetch(target, format!("building from claim {}…", spec.run_code))
     }
 
     /// Manual "Clone & build" for the picker selection.
@@ -2037,10 +2107,40 @@ impl AppState {
             );
             return Task::none();
         };
+        if !self.run_code.trim().is_empty() {
+            if let Some(spec) = self
+                .assignments
+                .iter()
+                .find(|s| s.run_code.eq_ignore_ascii_case(self.run_code.trim()))
+                .cloned()
+            {
+                return self.maybe_start_build_for_spec(&spec);
+            }
+            self.log(
+                ToastKind::Warning,
+                "Clear the unmatched run code before cloning a site build.",
+            );
+            return Task::none();
+        }
         self.start_build_fetch(target, "cloning…".to_string())
     }
 
+    fn can_unlink(&self) -> bool {
+        !self.runner_busy()
+            && !self.draft_busy()
+            && !["pair", "unlink", "assignments", "send-dirty"]
+                .iter()
+                .any(|op| self.active_ops.contains(*op))
+    }
+
     fn unlink_task(&mut self) -> Task<Message> {
+        if !self.can_unlink() {
+            self.log(
+                ToastKind::Warning,
+                "Wait for the current operation before unlinking.",
+            );
+            return Task::none();
+        }
         if !self.network_allowed("unlink") {
             self.confirm_unlink = false;
             return Task::none();
@@ -2080,6 +2180,17 @@ impl AppState {
     }
 
     fn launch_fairbench_task(&mut self) -> Task<Message> {
+        if self.active_run.is_some() {
+            return Task::none();
+        }
+        if let Some(issue) = self.manual_issue() {
+            if self.runner.busy() {
+                return self.pause_run(issue);
+            }
+            self.log(ToastKind::Warning, issue);
+            return Task::none();
+        }
+        self.runner.aborting = false;
         let exe = self.fairbench_exe.trim().to_string();
         if !Path::new(&exe).exists() {
             self.log(ToastKind::Error, format!("executable not found: {exe}"));
@@ -2099,9 +2210,8 @@ impl AppState {
         // the launch profile regardless of the dropdown; a both/no
         // claim leaves the dropdown (normalized) in charge.
         let dropdown_console = normalized_console_or_s(&self.fairbench_console);
-        let effective_console =
-            resolve_fairbench_console(&self.assignments, &self.run_code, &dropdown_console);
-        let profile: &'static str = fairbench_profile_for_console(&effective_console);
+        let profile =
+            resolve_fairbench_launch_profile(&self.assignments, &self.run_code, &dropdown_console);
         if let Some(forced) = self.forced_runner_console() {
             if forced != dropdown_console {
                 self.log(
@@ -2124,89 +2234,108 @@ impl AppState {
         }
         self.fairbench_live_telemetry = None;
         self.active_ops.insert("fairbench".to_string());
+        let code = self.run_code.trim().to_ascii_uppercase();
         self.active_run = Some(ActiveRunState {
+            code: code.clone(),
+            expires_at: self.build_expires_at,
+            auto_send: self.settings.auto_send_runs,
+            screenshots: self.settings.send_screenshots,
             exe: exe.clone(),
             profile: profile.to_string(),
             started_at: now_hms(),
             pid: None,
         });
         let script = kit_path.join("run_fairbench.ps1");
-        let launch_args = fairbench_launch_args(&script, &exe, profile, &self.settings);
+        let launch_args = launch_args_for_run(&script, &exe, profile, &self.settings, &code);
         let log_buffer = self.fairbench_log_buffer.clone();
         let pid_slot = self.fairbench_pid.clone();
         Task::perform(
-            blocking(move || -> Result<(bool, String, Option<String>, FairBenchRunTail), String> {
-                let spawned = Command::new("powershell")
-                    .args(&launch_args)
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped())
-                    .spawn();
-                let mut child = match spawned {
-                    Ok(c) => c,
-                    Err(e) => {
-                        return Ok((
-                            false,
-                            format!("FairBench launch failed: {e}"),
-                            None,
-                            FairBenchRunTail::default(),
-                        ))
+            blocking(
+                move || -> Result<(bool, String, Option<String>, FairBenchRunTail), String> {
+                    let mut command = Command::new("powershell.exe");
+                    #[cfg(windows)]
+                    {
+                        use std::os::windows::process::CommandExt;
+                        command.creation_flags(0x08000000);
                     }
-                };
-                if let Ok(mut slot) = pid_slot.lock() {
-                    *slot = Some(child.id());
-                }
-                if let Some(stderr) = child.stderr.take() {
-                    let buf = log_buffer.clone();
-                    std::thread::spawn(move || {
-                        for line in BufReader::new(stderr).lines().flatten() {
-                            push_shared_line(&buf, line);
+                    let spawned = command
+                        .args(["-NoProfile", "-NonInteractive"])
+                        // A PowerShell 7 parent can export incompatible modules to
+                        // Windows PowerShell 5.1, hiding built-ins such as Get-FileHash.
+                        // Let powershell.exe initialize its own module search path.
+                        .env_remove("PSModulePath")
+                        .env_remove("BENCH_RUN_CODE")
+                        .args(&launch_args)
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::piped())
+                        .spawn();
+                    let mut child = match spawned {
+                        Ok(c) => c,
+                        Err(e) => {
+                            return Ok((
+                                false,
+                                format!("FairBench launch failed: {e}"),
+                                None,
+                                FairBenchRunTail::default(),
+                            ))
                         }
-                    });
-                }
-                let mut tail: Vec<String> = Vec::new();
-                let mut fairbench_zip: Option<String> = None;
-                let mut run_tail = FairBenchRunTail::default();
-                if let Some(stdout) = child.stdout.take() {
-                    for line in BufReader::new(stdout).lines() {
-                        match line {
-                            Ok(l) => {
-                                if let Some(zip) = parse_fairbench_zip_line(&l) {
-                                    fairbench_zip = Some(zip);
-                                }
-                                if let Some(event) = parse_fairbench_line(&l) {
-                                    run_tail.apply(event);
-                                }
-                                if !l.trim().is_empty() {
-                                    tail.push(l.clone());
-                                    if tail.len() > 40 {
-                                        tail.remove(0);
-                                    }
-                                }
-                                push_shared_line(&log_buffer, l);
+                    };
+                    if let Ok(mut slot) = pid_slot.lock() {
+                        *slot = Some(child.id());
+                    }
+                    if let Some(stderr) = child.stderr.take() {
+                        let buf = log_buffer.clone();
+                        std::thread::spawn(move || {
+                            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                                push_shared_line(&buf, line);
                             }
-                            Err(_) => break,
+                        });
+                    }
+                    let mut tail: Vec<String> = Vec::new();
+                    let mut fairbench_zip: Option<String> = None;
+                    let mut run_tail = FairBenchRunTail::default();
+                    if let Some(stdout) = child.stdout.take() {
+                        for line in BufReader::new(stdout).lines() {
+                            match line {
+                                Ok(l) => {
+                                    if let Some(zip) = parse_fairbench_zip_line(&l) {
+                                        fairbench_zip = Some(zip);
+                                    }
+                                    if let Some(event) = parse_fairbench_line(&l) {
+                                        run_tail.apply(event);
+                                    }
+                                    if !l.trim().is_empty() {
+                                        tail.push(l.clone());
+                                        if tail.len() > 40 {
+                                            tail.remove(0);
+                                        }
+                                    }
+                                    push_shared_line(&log_buffer, l);
+                                }
+                                Err(_) => break,
+                            }
                         }
                     }
-                }
-                match child.wait() {
-                    Ok(status) => Ok((
-                        status.success(),
-                        format!(
-                            "FairBench finished (exit {:?}): {}",
-                            status.code(),
-                            tail.join(" | ")
-                        ),
-                        fairbench_zip,
-                        run_tail,
-                    )),
-                    Err(e) => Ok((
-                        false,
-                        format!("FairBench wait failed: {e}"),
-                        fairbench_zip,
-                        run_tail,
-                    )),
-                }
-            }),
+                    match child.wait() {
+                        Ok(status) => Ok((
+                            status.success(),
+                            format!(
+                                "FairBench finished (exit {:?}): {}",
+                                status.code(),
+                                tail.join(" | ")
+                            ),
+                            fairbench_zip,
+                            run_tail,
+                        )),
+                        Err(e) => Ok((
+                            false,
+                            format!("FairBench wait failed: {e}"),
+                            fairbench_zip,
+                            run_tail,
+                        )),
+                    }
+                },
+            ),
             |r: Result<(bool, String, Option<String>, FairBenchRunTail), String>| match r {
                 Ok((ok, text, zip, run_tail)) => {
                     Message::FairBenchFinished(ok, text, zip, run_tail)
@@ -2232,11 +2361,14 @@ impl AppState {
                 return Task::none();
             }
         };
+        self.runner.aborting = true;
         Task::perform(
             blocking(move || -> Result<String, String> {
                 #[cfg(windows)]
                 {
+                    use std::os::windows::process::CommandExt;
                     let st = Command::new("taskkill")
+                        .creation_flags(0x08000000)
                         .arg("/PID")
                         .arg(pid.to_string())
                         .arg("/T")
@@ -2263,7 +2395,7 @@ impl AppState {
         self.active_ops.insert("build-draft".to_string());
         let queue_dir = self.queue.dir.clone();
         let input = PathBuf::from(self.input_path.clone());
-        let code = self.run_code.clone();
+        let code = self.run_code.trim().to_ascii_uppercase();
         let console = self.effective_draft_console();
         let crashed = self.crashed;
         let expires_at = self.build_expires_at;
@@ -2288,73 +2420,38 @@ impl AppState {
         )
     }
 
-    /// Auto-send path after a finished FairBench run: build a scrubbed
-    /// draft from the delivered ZIP (fields were just filled by the
-    /// `FairBenchFinished` handler), then send it when `attempt_send` is
-    /// true (the handler already passed `network_allowed`). Sending uses
-    /// the JSON `POST /luna/drafts` route (`build_draft` + `send_draft`),
-    /// deliberately NOT the raw multipart `/api/v1/drafts/zip` route:
-    /// FairBench ZIPs carrying `build-info.json` are currently diverted
-    /// to the bot's official-kit path there (Lane H known bug). When the
-    /// network guard refused, the draft is still built and left
-    /// `pending` in the queue. `build_draft` persists the draft before
-    /// any send attempt, and `send_draft` keeps it `pending` (with
-    /// `last_error`) on failure, so a failure never loses the draft or
-    /// the ZIP path filled into the builder.
-    fn auto_build_send_task(&mut self, attempt_send: bool, skip_reason: String) -> Task<Message> {
-        self.active_ops.insert("fairbench-auto-send".to_string());
-        let queue_dir = self.queue.dir.clone();
-        let input = PathBuf::from(self.input_path.clone());
-        let code = self.run_code.clone();
-        let console = self.effective_draft_console();
-        let crashed = self.crashed;
-        let expires_at = self.build_expires_at;
-        let include = self.settings.send_screenshots;
+    fn save_result(&mut self, run: ActiveRunState, zip: String) -> Task<Message> {
+        self.active_ops.insert("fairbench-auto-send".into());
+        let queue = DraftQueue::new(self.queue.dir.clone());
+        let send = run.auto_send && self.settings.auto_send_runs && self.linked();
+        let include_screenshots = run.screenshots && self.settings.send_screenshots;
         let client = self.client();
         Task::perform(
-            blocking(move || -> Result<(String, ToastKind), String> {
-                let queue = DraftQueue::new(queue_dir);
-                let input_display = input.display().to_string();
+            blocking(move || {
+                let console =
+                    console_from_fairbench_profile(&run.profile).ok_or("Invalid console")?;
                 let mut draft = build_draft(
                     &queue,
-                    &input,
-                    &code,
+                    Path::new(&zip),
+                    &run.code,
                     &console,
                     &BuildOptions {
-                        include_screenshots: include,
-                        crashed,
-                        expires_at,
+                        include_screenshots,
+                        crashed: false,
+                        expires_at: run.expires_at,
                     },
                 )
-                .map_err(|e| {
-                    format!(
-                        "auto draft build failed for {input_display}: {e} \
-                         (zip path kept in the draft builder)"
-                    )
-                })?;
-                if !attempt_send {
-                    return Ok((
-                        format!(
-                            "built pending draft {} from FairBench zip; \
-                             auto-send skipped ({skip_reason}); no network call made",
-                            draft.id
-                        ),
-                        ToastKind::Warning,
-                    ));
-                }
-                match send_draft(&queue, &client, &mut draft) {
-                    Ok(st) => Ok((
-                        format!("auto-sent FairBench draft {} status={}", draft.id, st.as_str()),
-                        ToastKind::Success,
-                    )),
-                    Err(e) => Err(format!(
-                        "draft {} built and left pending after auto-send failure: {e} (status={})",
-                        draft.id,
-                        draft.status.as_str()
-                    )),
-                }
+                .map_err(|e| e.to_string())?;
+                let error = if send && draft.status == DraftStatus::Pending {
+                    send_draft(&queue, &client, &mut draft)
+                        .err()
+                        .map(|e| e.to_string())
+                } else {
+                    None
+                };
+                Ok((draft, error))
             }),
-            Message::FairBenchAutoSendResult,
+            |result| Message::Queue(QueueAction::Delivery(result)),
         )
     }
 
@@ -2459,19 +2556,25 @@ impl AppState {
             None => {
                 self.log(
                     ToastKind::Warning,
-                    format!(
-                        "send disabled for {}: no AV- run code parseable from the filename",
-                        entry.name
-                    ),
+                    format!("send disabled for {}: no confirmed run code", entry.name),
                 );
                 return Task::none();
             }
         };
-        if !self.network_allowed("dirty run send") {
+        let Some(console) = entry.console.clone() else {
+            self.log(
+                ToastKind::Warning,
+                "No console found. Import this folder from Single run and select a console.",
+            );
+            return Task::none();
+        };
+        if self.active_ops.contains("send-dirty")
+            || !self.linked()
+            || !self.network_allowed("dirty run send")
+        {
             return Task::none();
         }
         self.active_ops.insert("send-dirty".to_string());
-        let console = entry.console.clone().unwrap_or_else(|| "S".to_string());
         let client = self.client();
         let queue_dir = self.queue.dir.clone();
         let include_screenshots = self.settings.send_screenshots;
@@ -2529,8 +2632,71 @@ impl AppState {
         )
     }
 
+    fn draft_busy(&self) -> bool {
+        [
+            "list-drafts",
+            "send-draft",
+            "batch-send",
+            "delete-draft",
+            "fairbench-auto-send",
+            "build-draft",
+        ]
+        .iter()
+        .any(|op| self.active_ops.contains(*op))
+    }
+
     fn update(&mut self, message: Message) -> Task<Message> {
+        if self.draft_busy()
+            && matches!(
+                &message,
+                Message::SendDraft(_)
+                    | Message::BatchSendPending
+                    | Message::BuildDraft
+                    | Message::DeleteEntry(..)
+                    | Message::RefreshDrafts
+            )
+        {
+            return Task::none();
+        }
+        if (self.active_ops.contains("pair") || self.active_ops.contains("unlink"))
+            && matches!(
+                &message,
+                Message::LaunchFairBench | Message::SendDraft(_) | Message::BatchSendPending
+            )
+        {
+            return Task::none();
+        }
+        if self.runner_busy()
+            && matches!(
+                &message,
+                Message::UseAssignment(_)
+                    | Message::RunCodeChanged(_)
+                    | Message::SiteBuildSelected(_)
+                    | Message::LaunchFairBench
+                    | Message::FairbenchExeChanged(_)
+                    | Message::BrowseFairbenchExe
+                    | Message::CloneAndBuildClicked
+                    | Message::FairbenchConsoleChanged(_)
+                    | Message::ConsoleChoiceChanged(_)
+                    | Message::ClearBuildExpiry
+                    | Message::DoUnlink
+                    | Message::ForgetLocalPairing
+                    | Message::ApiBaseUrlChanged(_)
+                    | Message::SubmitPair
+                    | Message::FileDropped(_)
+                    | Message::BrowseKitPath
+                    | Message::KitPathOverrideChanged(_)
+                    | Message::RefreshAssignments
+            )
+        {
+            self.log(
+                ToastKind::Warning,
+                "Finish the current operation before changing this selection.",
+            );
+            return Task::none();
+        }
         match message {
+            Message::Queue(action) => self.handle_queue(action),
             Message::Tick(instant) => {
                 let _ = instant;
                 self.now_unix = chrono::Utc::now().timestamp();
@@ -2540,6 +2706,9 @@ impl AppState {
             }
             Message::TabSelected(tab) => {
                 self.active_tab = tab;
+                if tab == Tab::Dirty && !self.active_ops.contains("list-dirty") {
+                    return self.refresh_dirty_task();
+                }
                 if tab == Tab::Gates && !self.gate_runs_loaded && !self.gate_runs_loading {
                     self.refresh_gate_runs_task()
                 } else {
@@ -2555,6 +2724,8 @@ impl AppState {
                     }
                 }
                 self.drafts = list;
+                self.assignments
+                    .retain(|s| !run_queue::submitted(&self.drafts, s));
                 Task::none()
             }
             Message::DirtyRunsLoaded(list) => {
@@ -2635,8 +2806,20 @@ impl AppState {
                 self.active_ops.remove("assignments");
                 match result {
                     Ok(resp) => {
+                        if self
+                            .settings
+                            .discord_id
+                            .as_ref()
+                            .is_some_and(|id| !resp.discord_id.is_empty() && id != &resp.discord_id)
+                        {
+                            return self.pause_run(
+                                "Assignments belong to another account. Relink in Settings.",
+                            );
+                        }
                         self.assignments_discord = resp.discord_id.clone();
                         self.assignments = expand_assignments(&resp.assignments);
+                        self.assignments
+                            .retain(|s| !run_queue::submitted(&self.drafts, s));
                         // A run code pasted before Fetch now matches its
                         // claim: a single-console claim syncs both
                         // console fields to itself (see the view/launch
@@ -2651,10 +2834,16 @@ impl AppState {
                         self.console_choice = console_choice;
                         self.log(
                             ToastKind::Success,
-                            format!("loaded {} run spec(s)", self.assignments.len()),
+                            format!("Loaded {} console assignments", self.assignments.len()),
                         );
                     }
+                    Err(e) if self.runner.phase == Phase::Checking => {
+                        return self.pause_run(format!("Cannot verify assignment. {e}"))
+                    }
                     Err(e) => self.log(ToastKind::Error, format!("assignments failed: {e}")),
+                }
+                if self.runner.phase == Phase::Checking {
+                    return self.prepare_front();
                 }
                 Task::none()
             }
@@ -2702,6 +2891,7 @@ impl AppState {
                 self.active_ops.remove("fetch-build");
                 // Persist any lines the 1s tick had not drained yet.
                 self.drain_build_log();
+                let built = result.is_ok();
                 match result {
                     Ok(exe) => {
                         self.fairbench_exe = exe.display().to_string();
@@ -2715,13 +2905,18 @@ impl AppState {
                         );
                     }
                     Err(e) => {
-                        self.build_status =
-                            format!("error: {}", truncate_status_line(&e, 120));
+                        self.build_status = format!("error: {}", truncate_status_line(&e, 120));
                         self.log(
                             ToastKind::Error,
                             format!("clone & build failed: {}", e.replace('\n', " | ")),
                         );
                     }
+                }
+                if self.runner.phase == Phase::Preparing {
+                    if built {
+                        return self.launch_front();
+                    }
+                    return self.pause_run(self.build_status.clone());
                 }
                 Task::none()
             }
@@ -2729,6 +2924,9 @@ impl AppState {
                 self.active_ops.remove("pair");
                 match result {
                     Ok(resp) => {
+                        if self.settings.discord_id.as_deref() != Some(&resp.discord_id) {
+                            self.reset_account();
+                        }
                         self.settings.token = Some(resp.token);
                         self.settings.discord_id = Some(resp.discord_id);
                         self.pair_code.clear();
@@ -2736,7 +2934,8 @@ impl AppState {
                         self.log(ToastKind::Success, "paired; token saved locally");
                         // Pairing implies both network opt-ins are on:
                         // opportunistically load the public build list.
-                        self.site_builds_task(false)
+                        self.active_tab = Tab::AssignmentsRun;
+                        Task::batch([self.site_builds_task(false), self.assignments_task()])
                     }
                     Err(e) => {
                         self.log(ToastKind::Error, format!("pairing failed: {e}"));
@@ -2751,9 +2950,7 @@ impl AppState {
                     Ok(true) => {
                         self.settings.token = None;
                         self.settings.discord_id = None;
-                        // Claims belong to the old pairing: drop them.
-                        self.assignments.clear();
-                        self.assignments_discord.clear();
+                        self.reset_account();
                         self.save_settings();
                         self.log(ToastKind::Success, "unlinked; local token removed");
                     }
@@ -2783,7 +2980,14 @@ impl AppState {
             }
             Message::DraftSent(id, outcome) => {
                 self.active_ops.remove("send-draft");
-                self.log(ToastKind::Info, format!("draft {id}: {outcome}"));
+                self.log(
+                    if outcome.starts_with("error") {
+                        ToastKind::Error
+                    } else {
+                        ToastKind::Info
+                    },
+                    format!("draft {id}: {outcome}"),
+                );
                 self.refresh_drafts_task()
             }
             Message::BatchSent(summary) => {
@@ -2827,117 +3031,65 @@ impl AppState {
             }
             Message::FairBenchFinished(ok, text, zip_hint, run_tail) => {
                 self.active_ops.remove("fairbench");
-                // Console for the finished run comes from its launch
-                // profile (series-s/series-x); fall back to the runner
-                // console selector if no active run was recorded.
-                let profile_console = self
-                    .active_run
-                    .as_ref()
-                    .and_then(|r| console_from_fairbench_profile(&r.profile))
-                    .or_else(|| {
-                        Some(if self.fairbench_console == "X" {
-                            "X".to_string()
-                        } else {
-                            "S".to_string()
-                        })
-                    });
-                self.active_run = None;
+                let Some(run) = self.active_run.take() else {
+                    return Task::none();
+                };
                 if let Ok(mut slot) = self.fairbench_pid.lock() {
                     *slot = None;
                 }
                 self.drain_fairbench_log();
-                // Final merged telemetry from the stdout loop wins over
-                // anything the (capped) drained buffer still held.
                 if run_tail.telemetry.has_any() {
                     self.fairbench_live_telemetry
                         .get_or_insert_with(Default::default)
                         .merge(run_tail.telemetry);
                 }
-                let kind = if ok {
-                    ToastKind::Success
-                } else {
-                    ToastKind::Error
-                };
-                self.log(kind, text.clone());
-                // Prefer the ZIP parsed by the launch task; fall back to
-                // scanning the drained log buffer, then the tail text.
+                self.push_log_line(text.clone());
+                let queued = self.runner.phase == Phase::Running;
+                self.gate_runs_loaded = false;
+                // Never search previous log lines or pick the first same-console claim.
                 let zip = zip_hint
-                    .filter(|z| !z.trim().is_empty())
-                    .or_else(|| scan_fairbench_zip(self.log_lines.iter().map(|s| s.as_str())))
+                    .filter(|z| !z.is_empty())
                     .or_else(|| scan_fairbench_zip(text.split(" | ")));
-                let follow_up = match zip {
-                    Some(zip_path) => {
-                        self.input_path = zip_path.clone();
-                        if let Some(c) = &profile_console {
-                            self.console_choice = c.clone();
-                            self.fairbench_console = c.clone();
-                        }
-                        // Prefill the run code (and expiry) from the
-                        // loaded/active assignment when one matches; the
-                        // profile console above stays authoritative.
-                        let console_for_pick = self.console_choice.clone();
-                        if let Some(spec) =
-                            assignment_for_fairbench_run(&self.assignments, &console_for_pick, &self.run_code)
-                        {
-                            self.run_code = spec.run_code.clone();
-                            self.build_expires_at = Some(spec.expires_at);
-                        }
-                        self.log(
-                            ToastKind::Info,
-                            format!("FairBench result zip loaded into draft builder: {zip_path}"),
-                        );
-                        if !self.settings.auto_send_runs {
-                            self.log(
-                                ToastKind::Info,
-                                "auto-send is OFF: zip, run code and console filled only; \
-                                 build the draft manually when ready",
-                            );
-                            Task::none()
-                        } else if self.run_code.trim().is_empty() {
-                            self.log(
-                                ToastKind::Warning,
-                                "auto-send is ON but no run code is loaded; zip filled only, \
-                                 enter a run code and build manually",
-                            );
-                            Task::none()
-                        } else {
-                            let allowed = self.network_allowed("auto-send FairBench draft");
-                            let skip_reason = if self.settings.connect_activity {
-                                "transparency screen not accepted".to_string()
-                            } else {
-                                "Connect is OFF in Settings".to_string()
-                            };
-                            self.auto_build_send_task(allowed, skip_reason)
-                        }
-                    }
-                    None => Task::none(),
+                let failure = if self.runner.aborting || run_tail.cancelled.is_some() {
+                    Some("Run stopped. No result was submitted.".to_string())
+                } else if run_tail.scrub_failed.is_some() {
+                    Some("Scrubbing failed. Nothing was submitted.".into())
+                } else if !ok {
+                    Some(format!(
+                        "FairBench failed. {}",
+                        truncate_status_line(&text, 150)
+                    ))
+                } else if !zip.as_ref().is_some_and(|p| Path::new(p).is_file()) {
+                    Some("FairBench did not deliver a result ZIP. Check the activity log.".into())
+                } else {
+                    None
                 };
-                // Terminal kit markers surface as toasts last, so they
-                // are not overwritten by the finish / zip-loaded lines.
-                if let Some(run_id) = &run_tail.scrub_failed {
+                self.runner.aborting = false;
+                if let Some(reason) = failure {
+                    if queued {
+                        return self.pause_run(reason);
+                    }
+                    self.log(ToastKind::Error, reason);
+                    return Task::none();
+                }
+                let zip = zip.unwrap();
+                self.input_path = zip.clone();
+                self.console_choice =
+                    console_from_fairbench_profile(&run.profile).unwrap_or_else(|| "S".into());
+                self.run_code = run.code.clone();
+                self.build_expires_at = run.expires_at;
+                self.crashed = false;
+                if run.code.is_empty() {
                     self.log(
-                        ToastKind::Error,
-                        format!(
-                            "FairBench scrub failed: FAIRBENCH_SCRUB_FAILED={run_id} \
-                             (unscrubbed zip removed, no delivery made)"
-                        ),
+                        ToastKind::Success,
+                        "Local run complete. ZIP loaded for manual review.",
                     );
+                    return Task::none();
                 }
-                if let Some(dir) = &run_tail.cancelled {
-                    self.log(
-                        ToastKind::Warning,
-                        format!("FairBench run cancelled: FAIRBENCH_CANCELLED={dir}"),
-                    );
+                if queued {
+                    self.runner.phase = Phase::Saving;
                 }
-                follow_up
-            }
-            Message::FairBenchAutoSendResult(result) => {
-                self.active_ops.remove("fairbench-auto-send");
-                match result {
-                    Ok((text, kind)) => self.log(kind, text),
-                    Err(e) => self.log(ToastKind::Error, e),
-                }
-                self.refresh_drafts_task()
+                self.save_result(run, zip)
             }
             Message::RunAbortResult(result) => match result {
                 Ok(text) => {
@@ -3009,6 +3161,7 @@ impl AppState {
                     .iter()
                     .any(|b| site_build_label(b) == label)
                 {
+                    self.reset_selection();
                     self.selected_site_build_label = Some(label);
                 }
                 Task::none()
@@ -3030,6 +3183,18 @@ impl AppState {
                 Task::none()
             }
             Message::DoUnlink => self.unlink_task(),
+            Message::ForgetLocalPairing => {
+                if self.confirm_unlink && self.can_unlink() {
+                    self.settings.token = None;
+                    self.settings.discord_id = None;
+                    self.reset_account();
+                    self.pair_code.clear();
+                    self.confirm_unlink = false;
+                    self.save_settings();
+                    self.log(ToastKind::Info,"Pairing forgotten on this PC. Use /workbench unlink in Discord to revoke it on the server.");
+                }
+                Task::none()
+            }
             Message::OpenTransparencyModal => {
                 self.open_transparency();
                 Task::none()
@@ -3051,6 +3216,12 @@ impl AppState {
                     if !self.pair_code.trim().is_empty() {
                         return self.pair_task();
                     }
+                    if self.linked() && !self.runner_busy() {
+                        return Task::batch([
+                            self.site_builds_task(false),
+                            self.assignments_task(),
+                        ]);
+                    }
                 } else {
                     self.transparency_modal.open = false;
                 }
@@ -3069,6 +3240,16 @@ impl AppState {
                     SettingToggle::IdlePreflight => self.settings.idle_preflight = v,
                 }
                 self.save_settings();
+                if which == SettingToggle::Connect && v {
+                    if !self.settings.transparency_accepted {
+                        self.open_transparency();
+                    } else if self.linked() && !self.runner_busy() {
+                        return Task::batch([
+                            self.site_builds_task(false),
+                            self.assignments_task(),
+                        ]);
+                    }
+                }
                 Task::none()
             }
             Message::ToggleAdvanced => {
@@ -3093,7 +3274,14 @@ impl AppState {
                 Task::none()
             }
             Message::ApiBaseUrlChanged(v) => {
-                self.settings.api_base_url = v;
+                if self.settings.token.is_some() || self.active_ops.contains("pair") {
+                    self.log(
+                        ToastKind::Warning,
+                        "Unlink this device before changing the server.",
+                    );
+                    return Task::none();
+                }
+                self.settings.api_base_url = v.trim().to_string();
                 self.health_text = "not checked".to_string();
                 self.health_ok = None;
                 self.save_settings();
@@ -3182,6 +3370,14 @@ impl AppState {
                 Task::none()
             }
             Message::RunCodeChanged(v) => {
+                if !self.run_code.eq_ignore_ascii_case(v.trim()) {
+                    self.fairbench_exe.clear();
+                }
+                self.build_expires_at = self
+                    .assignments
+                    .iter()
+                    .find(|a| a.run_code.eq_ignore_ascii_case(v.trim()))
+                    .map(|a| a.expires_at);
                 self.run_code = v;
                 // Pasting/typing a run code that matches a loaded
                 // single-console claim auto-switches both console
@@ -3222,6 +3418,10 @@ impl AppState {
                 Task::none()
             }
             Message::UseAssignment(spec) => {
+                self.active_tab = Tab::Single;
+                if self.run_code != spec.run_code || self.console_choice != spec.console {
+                    self.reset_selection();
+                }
                 self.run_code = spec.run_code.clone();
                 // Single-console spec: the claim sets the console, so
                 // sync the runner console and the draft choice to it.
@@ -3276,9 +3476,18 @@ impl AppState {
             Message::BatchSendPending => self.batch_send_task(),
             Message::DeleteEntry(QueueKind::Drafts, id) => self.delete_draft_task(id),
             Message::SendDirtyRun(path_key) => self.send_dirty_task(&path_key),
+            Message::ReviewFailure(path) => {
+                if !self.runner_busy() {
+                    self.reset_selection();
+                    self.input_path = path.display().to_string();
+                    self.crashed = true;
+                    self.active_tab = Tab::Single;
+                }
+                Task::none()
+            }
             Message::FileDropped(path) => {
                 self.input_path = path.display().to_string();
-                self.active_tab = Tab::AssignmentsRun;
+                self.active_tab = Tab::Single;
                 self.log(
                     ToastKind::Info,
                     format!("dropped path loaded: {}", self.input_path),
@@ -3288,209 +3497,27 @@ impl AppState {
         }
     }
 
-    fn view(&self) -> Element<'_, Message> {
-        if self.transparency_modal.open {
-            return self.transparency_view();
-        }
-        let mut sidebar = column![
-            text("actiVIty Workbench").size(22),
-            text("Pure-Rust telemetry & FairBench runner").size(12),
-            hrule(),
-        ]
-        .spacing(8)
-        .padding(12)
-        .width(Length::Fixed(235.0));
-        for (tab, label) in [
-            (Tab::AssignmentsRun, "Assignments & Run"),
-            (Tab::Drafts, "Scrubbed Drafts"),
-            (Tab::Dirty, "Dirty / Failed Runs"),
-            (Tab::Gates, "Gates & Results"),
-            (Tab::Settings, "Settings & Pairing"),
-        ] {
-            let selected = self.active_tab == tab;
-            sidebar = sidebar.push(
-                button(text(label).width(Length::Fill))
-                    .width(Length::Fill)
-                    .on_press(Message::TabSelected(tab))
-                    .style(move |theme: &Theme, status| {
-                        if selected {
-                            iced::widget::button::primary(theme, status)
-                        } else {
-                            iced::widget::button::secondary(theme, status)
-                        }
-                    }),
-            );
-        }
-        sidebar = sidebar.push(hrule());
-        sidebar = sidebar.push(status_row(self.settings.connect_activity, "Connect"));
-        sidebar = sidebar.push(status_row(self.settings.token.is_some(), "Paired"));
-        let health_color = match self.health_ok {
-            Some(true) => Color::from_rgb8(80, 200, 110),
-            Some(false) => Color::from_rgb8(220, 80, 70),
-            None => Color::from_rgb8(130, 130, 140),
-        };
-        sidebar = sidebar.push(status_row_color(health_color, "Health"));
-        if !self.active_ops.is_empty() {
-            let ops: Vec<String> = self.active_ops.iter().cloned().collect();
-            sidebar = sidebar
-                .push(text(format!("Working: {}", ops.join(", "))))
-                .spacing(8);
-        }
-        if let Some(saved) = &self.saved_at {
-            sidebar = sidebar
-                .push(
-                    text(format!("Saved {saved}"))
-                        .color(Color::from_rgb8(90, 200, 120))
-                        .size(12),
-                )
-                .spacing(8);
-        }
-
-        let mut main = column![].spacing(10).padding(12).width(Length::Fill);
-        if let Some((kind, toast_text)) = &self.toast {
-            let (bg, fg) = toast_colors(*kind);
-            main = main.push(
-                container(text(toast_text.as_str()).color(fg))
-                    .width(Length::Fill)
-                    .padding(8)
-                    .style(move |_| container::Style {
-                        background: Some(iced::Background::Color(bg)),
-                        ..Default::default()
-                    }),
-            );
-        }
-        if let Some(info) = &self.update_info {
-            main = main.push(
-                container(
-                    row![
-                        text(update_banner_text(&info.tag_name))
-                            .color(Color::from_rgb8(255, 235, 160)),
-                        button(text("Open release page")).on_press(Message::OpenReleasePage),
-                    ]
-                    .spacing(10),
-                )
-                .width(Length::Fill)
-                .padding(8)
-                .style(|_| container::Style {
-                    background: Some(iced::Background::Color(Color::from_rgb8(120, 95, 20))),
-                    ..Default::default()
-                }),
-            );
-        }
-        main = main.push(match self.active_tab {
-            Tab::AssignmentsRun => self.assignments_view(),
-            Tab::Drafts => self.drafts_view(),
-            Tab::Dirty => self.dirty_view(),
-            Tab::Gates => self.gates_view(),
-            Tab::Settings => self.settings_view(),
-        });
-        main = main.push(hrule());
-        let log_button_label = if self.activity_log_open {
-            "Activity Log [-]".to_string()
-        } else {
-            "Activity Log [+]".to_string()
-        };
-        main = main.push(
-            row![
-                button(text(log_button_label)).on_press(Message::ToggleActivityLog),
-                button(text("Open log folder")).on_press(Message::OpenLogFolder),
-            ]
-            .spacing(8),
-        );
-        if self.activity_log_open {
-            main = main.push(text(format!("log file: {}", self.log_path.display())).size(11));
-            let mut log_col = column![].spacing(2).width(Length::Fill);
-            if self.log_lines.is_empty() {
-                log_col = log_col.push(text("No activity yet."));
-            }
-            for line in &self.log_lines {
-                log_col = log_col.push(text(line.as_str()).font(Font::MONOSPACE).size(11));
-            }
-            main = main.push(
-                scrollable(log_col)
-                    .height(Length::Fixed(140.0))
-                    .width(Length::Fill),
-            );
-        }
-
-        row![sidebar, main]
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .into()
-    }
-
-    fn assignments_view(&self) -> Element<'_, Message> {
+    fn single_view(&self) -> Element<'_, Message> {
         let now = self.now_unix;
         let mut col = column![
-            text("Assignments & Run").size(24),
-            hrule(),
-            container(
-                text(
-                    "Claiming happens in Discord #tester-claims - never auto-claimed in this app. \
-                     Fetch shows claims already made for your paired Discord ID.",
-                )
-                .color(Color::from_rgb8(255, 235, 160))
-                .width(Length::Fill),
-            )
-            .width(Length::Fill)
-            .padding(8)
-            .style(|_| container::Style {
-                background: Some(iced::Background::Color(Color::from_rgb8(120, 95, 20))),
-                ..Default::default()
-            }),
-        ]
-        .spacing(10)
-        .width(Length::Fill);
-
-        let mut fetch_row =
-            row![button("Fetch assignments").on_press(Message::RefreshAssignments)].spacing(10);
-        if !self.assignments_discord.is_empty() {
-            fetch_row = fetch_row.push(text(format!("discord_id: {}", self.assignments_discord)));
-        }
-        col = col.push(fetch_row);
-        col = col.push(hrule());
-        col = col.push(text("Assignments").size(16));
-
-        let mut list = column![].spacing(4).width(Length::Fill);
-        list = list.push(
             row![
-                text("Run code").width(Length::Fixed(110.0)),
-                text("Console").width(Length::Fixed(70.0)),
-                text("Build").width(Length::Fixed(220.0)),
-                text("Snapshot").width(Length::Fixed(260.0)),
-                text("Countdown").width(Length::Fixed(120.0)),
-                text("").width(Length::Fixed(70.0)),
-            ]
-            .spacing(8),
-        );
-        for spec in &self.assignments {
-            list = list.push(
-                row![
-                    text(spec.run_code.as_str()).width(Length::Fixed(110.0)),
-                    text(spec.console.as_str()).width(Length::Fixed(70.0)),
-                    text(format!("{}/{}", spec.owner, spec.repo)).width(Length::Fixed(220.0)),
-                    text(format!("{} @ {}", spec.snapshot_tag, spec.snapshot_commit))
-                        .width(Length::Fixed(260.0)),
-                    text(fmt_countdown(spec.expires_at - now)).width(Length::Fixed(120.0)),
-                    button("Use")
-                        .width(Length::Fixed(70.0))
-                        .on_press(Message::UseAssignment(spec.clone())),
-                ]
-                .spacing(8),
-            );
-        }
-        if self.assignments.is_empty() {
-            list = list.push(text(
-                "No assignments loaded. Pair first (Settings), enable Connect, then Fetch. \
-                 BOTH claims appear as separate S and X rows.",
-            ));
-        }
-        col = col.push(
-            scrollable(list)
-                .height(Length::Fixed(200.0))
-                .width(Length::Fill),
-        );
-        col = col.push(hrule());
+                text("Single run").size(25),
+                space().width(Length::Fill),
+                button("Clear selection").on_press(Message::Queue(QueueAction::ClearSelection))
+            ].spacing(10),
+            text("Leave the code empty for a local run. Use your Discord claim code to link a result.").size(14),
+            row![
+                text("Game executable"),
+                text_input("Choose the game .exe", &self.settings.game_exe)
+                    .on_input(|v| Message::Queue(QueueAction::Game(v))).width(Length::Fill),
+                button("Browse").on_press(Message::Queue(QueueAction::BrowseGame))
+            ].spacing(8),
+            row![
+                text("Run code"),
+                text_input("Optional for a local run", &self.run_code)
+                    .on_input(Message::RunCodeChanged).width(290),
+            ].spacing(8)
+        ].width(Length::Fill).spacing(12);
 
         // FairBench runner card.
         let kit_path = self.effective_kit_path();
@@ -3514,7 +3541,7 @@ impl AppState {
         if let Some(p) = &kit_path {
             kit_row = kit_row.push(text(p.display().to_string()).size(12));
         }
-        let launch_enabled = kit_found && !self.fairbench_exe.trim().is_empty();
+        let launch_enabled = self.manual_issue().is_none() && !self.runner_busy();
         // Single source of truth for the runner console: a claim
         // matching the loaded run code forces it (read-only badge);
         // no claim / a both-consoles claim leaves a manual picker.
@@ -3528,8 +3555,8 @@ impl AppState {
             .unwrap_or_else(|| normalized_console_or_s(&self.fairbench_console));
         let profile_label = fairbench_profile_label(&effective_runner_console);
         let mut exe_row = row![
-            text("Executable:"),
-            text_input("C:\\path\\game.exe", &self.fairbench_exe)
+            text("Build executable"),
+            text_input("Choose or compile the build .exe", &self.fairbench_exe)
                 .on_input(Message::FairbenchExeChanged)
                 .width(Length::Fill),
             button("Browse...").on_press(Message::BrowseFairbenchExe),
@@ -3643,8 +3670,8 @@ impl AppState {
             } else {
                 "last telemetry"
             };
-            runner = runner
-                .push(text(format!("{label}: {}", live_telemetry_line(sample))).size(12));
+            runner =
+                runner.push(text(format!("{label}: {}", live_telemetry_line(sample))).size(12));
         }
         if let Some(run) = &self.active_run {
             runner = runner.push(text(format!(
@@ -3666,20 +3693,26 @@ impl AppState {
                     .width(Length::Fill),
             );
         }
+        if let Some(issue) = self.manual_issue() {
+            runner = runner.push(text(issue).size(14).color(Color::from_rgb8(255, 198, 109)));
+        }
         col = col.push(card(runner));
 
         // Build scrubbed draft card.
-        let build_valid = !self.input_path.trim().is_empty() && !self.run_code.trim().is_empty();
+        let build_valid = !self.input_path.trim().is_empty()
+            && !self.run_code.trim().is_empty()
+            && !self.runner_busy()
+            && !self.draft_busy();
         // Same claim derivation as the runner card: a single-console
         // claim matching the run code pins the draft console too
         // (read-only badge, value synced by Use/paste/Fetch); a
         // both/no claim keeps the manual draft picker.
         let mut draft_code_row = row![
-            text("run code AV-...:"),
-            text_input("AV-XXXXXX", &self.run_code)
+            text("Run code"),
+            text_input("Code from Discord", &self.run_code)
                 .on_input(Message::RunCodeChanged)
-                .width(Length::Fixed(160.0)),
-            text("console:"),
+                .width(Length::Fixed(235.0)),
+            text("Console"),
         ]
         .spacing(8);
         if let Some(forced) = &forced_console {
@@ -3730,7 +3763,13 @@ impl AppState {
                         "expires_at {exp} - countdown {}",
                         fmt_countdown(exp - now)
                     )),
-                    button("Clear expiry").on_press(Message::ClearBuildExpiry),
+                    button("Clear expiry").on_press_maybe(
+                        (!self
+                            .assignments
+                            .iter()
+                            .any(|s| s.run_code.eq_ignore_ascii_case(self.run_code.trim())))
+                        .then_some(Message::ClearBuildExpiry)
+                    ),
                 ]
                 .spacing(8),
             );
@@ -3748,10 +3787,13 @@ impl AppState {
         );
         builder = builder.push(text(
             "Dumps (.dmp/.mdmp/.etl/.evtx) are always stripped; screenshots are stripped unless \
-             Send screenshots is on in Settings.",
+             screenshot capture is on in Settings.",
         ));
         col = col.push(card(builder));
-        col.into()
+        scrollable(col.padding([4, 14]))
+            .height(Length::Fill)
+            .width(Length::Fill)
+            .into()
     }
 
     fn drafts_view(&self) -> Element<'_, Message> {
@@ -3765,23 +3807,30 @@ impl AppState {
             .selected_draft
             .as_ref()
             .and_then(|id| self.drafts.iter().find(|d| &d.id == id));
-        let can_send = matches!(selected.map(|d| &d.status), Some(DraftStatus::Pending));
+        let available = !self.draft_busy();
+        let can_send = available
+            && self.linked()
+            && selected.is_some_and(|d| {
+                d.status == DraftStatus::Pending && d.expires_at.is_none_or(|expiry| expiry > now)
+            });
         let mut col = column![
             text("Scrubbed Drafts").size(24),
             hrule(),
             row![
-                button("Refresh").on_press(Message::RefreshDrafts),
+                button("Refresh").on_press_maybe(available.then_some(Message::RefreshDrafts)),
                 button("Send Selected").on_press_maybe(if can_send {
                     selected.map(|d| Message::SendDraft(d.id.clone()))
                 } else {
                     None
                 }),
-                button(text(format!("Batch Send Pending ({pending_count})")))
-                    .on_press(Message::BatchSendPending),
+                button(text(format!("Batch Send Pending ({pending_count})"))).on_press_maybe(
+                    (available && self.linked() && pending_count > 0)
+                        .then_some(Message::BatchSendPending)
+                ),
                 button("Delete").on_press_maybe(
-                    self.selected_draft
-                        .clone()
-                        .map(|id| Message::DeleteEntry(QueueKind::Drafts, id))
+                    selected
+                        .filter(|_| available)
+                        .map(|d| Message::DeleteEntry(QueueKind::Drafts, d.id.clone()))
                 ),
             ]
             .spacing(8),
@@ -3789,6 +3838,14 @@ impl AppState {
         .spacing(10)
         .width(Length::Fill);
 
+        if !self.linked() && pending_count > 0 {
+            col = col.push(
+                text("Link your account and turn on Connect in Settings to send pending drafts.")
+                    .size(14),
+            );
+        } else if !available {
+            col = col.push(text("Updating drafts...").size(14));
+        }
         let mut list = column![].spacing(6).width(Length::Fill);
         for d in &self.drafts {
             let is_selected = self.selected_draft.as_deref() == Some(d.id.as_str());
@@ -3815,7 +3872,9 @@ impl AppState {
             list = list.push(r);
         }
         if self.drafts.is_empty() {
-            list = list.push(text("No drafts yet. Build one in Assignments & Run."));
+            list = list.push(text(
+                "Claimed runs save drafts here. You can also import a ZIP from Single run.",
+            ));
         }
         if let Some(draft) = selected {
             list = list.push(hrule());
@@ -3995,12 +4054,14 @@ impl AppState {
             ]
             .spacing(6);
             let path_key = entry.path.display().to_string();
-            match &entry.run_code {
-                Some(_) => {
+            match (&entry.run_code, &entry.console) {
+                (Some(_), Some(_)) => {
                     card_col = card_col.push(
                         row![
-                            button("Send for Quota & Dev Diagnostics")
-                                .on_press(Message::SendDirtyRun(path_key)),
+                            button("Send for Quota & Dev Diagnostics").on_press_maybe(
+                                (self.linked() && !self.active_ops.contains("send-dirty"))
+                                    .then_some(Message::SendDirtyRun(path_key))
+                            ),
                             text(
                                 "Uses the existing crashed-draft upload path only (build crashed \
                                  draft, then send). NON-SCORING server-side.",
@@ -4010,12 +4071,14 @@ impl AppState {
                         .spacing(8),
                     );
                 }
-                None => {
+                _ => {
                     card_col = card_col.push(
                         row![
-                            button("Send for Quota & Dev Diagnostics")
-                                .on_press_maybe(None::<Message>),
-                            text("Send disabled: no AV- run code parseable from the filename.")
+                            button("Review in Single run").on_press_maybe(
+                                (entry.kind == DirtyKind::FailedRun && !self.runner_busy())
+                                    .then(|| Message::ReviewFailure(entry.path.clone()))
+                            ),
+                            text("Choose the run code and console before sending diagnostics.")
                                 .size(12),
                         ]
                         .spacing(8),
@@ -4038,8 +4101,10 @@ impl AppState {
     fn gates_view(&self) -> Element<'_, Message> {
         let logs_display = match self.gate_logs_dir() {
             Some(p) => p.display().to_string(),
-            None => "assets/fairbench-kit/logs (kit not detected; set a kit path override in Settings)"
-                .to_string(),
+            None => {
+                "assets/fairbench-kit/logs (kit not detected; set a kit path override in Settings)"
+                    .to_string()
+            }
         };
         let mut col = column![
             text("Gates & Results").size(24),
@@ -4062,12 +4127,14 @@ impl AppState {
         } else if self.gate_runs.is_empty() {
             col = col.push(text(format!(
                 "No gate runs found under {logs_display}. Run FairBench first \
-                 (see Assignments & Run) so a gate_receipt.json is written, or \
+                 (see Run queue or Single run) so a gate_receipt.json is written, or \
                  check the kit path override in Settings."
             )));
         } else {
             // Left: run list (name + overall badge).
-            let mut left = column![text("Runs").size(16)].spacing(6).width(Length::Fixed(320.0));
+            let mut left = column![text("Runs").size(16)]
+                .spacing(6)
+                .width(Length::Fixed(320.0));
             for listing in &self.gate_runs {
                 let is_selected = self.selected_gate_run.as_deref() == Some(listing.name.as_str());
                 let overall_label = gate_run_overall_label(listing);
@@ -4106,20 +4173,19 @@ impl AppState {
                     ]
                     .spacing(8);
                     if receipt.is_legacy() {
-                        heading = heading.push(badge(
-                            "legacy receipt",
-                            Color::from_rgb8(90, 90, 100),
-                        ));
+                        heading =
+                            heading.push(badge("legacy receipt", Color::from_rgb8(90, 90, 100)));
                     }
                     right = right.push(heading);
                     let parity = receipt.parity();
-                    right = right
-                        .push(text(gate_parity_line(parity.as_ref(), loaded.parity_status.as_deref())));
+                    right = right.push(text(gate_parity_line(
+                        parity.as_ref(),
+                        loaded.parity_status.as_deref(),
+                    )));
                     right = right.push(text(console_values_held_line(loaded.console_values_held)));
                     if let Some(summary) = &loaded.run_summary_overall {
-                        right = right.push(
-                            text(format!("run_summary overall: {summary}")).size(12),
-                        );
+                        right =
+                            right.push(text(format!("run_summary overall: {summary}")).size(12));
                     }
                     let entries: Vec<GateEntryView> = receipt.gate_entries();
                     let any_manual = entries.iter().any(|e| e.effective_manual_review);
@@ -4132,8 +4198,8 @@ impl AppState {
                         .spacing(8)
                         .width(Length::Fill);
                         if disp == "MANUAL" {
-                            head_row = head_row
-                                .push(text(format!("raw: {}", entry.status)).size(12));
+                            head_row =
+                                head_row.push(text(format!("raw: {}", entry.status)).size(12));
                         }
                         let detail = if entry.detail.trim().is_empty() {
                             "-".to_string()
@@ -4175,7 +4241,9 @@ impl AppState {
 
     fn settings_view(&self) -> Element<'_, Message> {
         let mut col = column![].spacing(10).width(Length::Fill);
-        let mut heading = row![text("Settings & Pairing").size(24)].spacing(10);
+        let mut heading = row![text("Settings").size(24)]
+            .align_y(iced::Alignment::Center)
+            .spacing(10);
         if let Some(saved) = &self.saved_at {
             heading = heading.push(
                 text(format!("Saved {saved}"))
@@ -4188,20 +4256,114 @@ impl AppState {
         if let Some(w) = &self.settings_warning {
             col = col.push(text(w.as_str()).color(Color::from_rgb8(230, 180, 80)));
         }
-        col = col.push(text("Opt-in switches (all default OFF, saved instantly)").size(16));
+        col = col.push(text("Connect to the testing server").size(18));
         col = col.push(
-            toggler(self.settings.connect_activity)
-                .label("Connect to actiVIty (master switch; OFF = no socket ever opened)")
-                .on_toggle(|v| Message::ToggleSetting(SettingToggle::Connect, v)),
+            text(if self.settings.token.is_some() {
+                "Unlink this device to change the server address."
+            } else {
+                "Use the server address from staff. The default address works for a local bot."
+            })
+            .size(14),
+        );
+        let address = text_input("Server URL", &self.settings.api_base_url).width(Length::Fill);
+        let address = if self.settings.token.is_some() || self.active_ops.contains("pair") {
+            address
+        } else {
+            address.on_input(Message::ApiBaseUrlChanged)
+        };
+        col = col.push(
+            row![
+                address,
+                button("Test connection").on_press_maybe(
+                    (self.settings.connect_activity && self.settings.transparency_accepted)
+                        .then_some(Message::TestHealth)
+                ),
+                text(truncate_status_line(&self.health_text, 55)).size(14)
+            ]
+            .spacing(10),
         );
         col = col.push(
+            toggler(self.settings.connect_activity)
+                .label("Connect to actiVIty")
+                .on_toggle(|v| Message::ToggleSetting(SettingToggle::Connect, v)),
+        );
+        col = col
+            .push(text("Get a code with /workbench link in Discord and enter it here.").size(15));
+        col = col.push(
+            row![
+                text("Pairing code"),
+                text_input("10-minute code", &self.pair_code)
+                    .secure(true)
+                    .on_input(Message::PairCodeChanged)
+                    .on_submit(Message::SubmitPair)
+                    .width(Length::Fixed(220.0)),
+                button(if self.active_ops.contains("pair") {
+                    "Linking..."
+                } else {
+                    "Link"
+                })
+                .on_press_maybe(
+                    (self.settings.connect_activity
+                        && !self.active_ops.contains("pair")
+                        && !self.pair_code.trim().is_empty()
+                        && !self.runner_busy())
+                    .then_some(Message::SubmitPair)
+                ),
+                button("View Transparency").on_press(Message::OpenTransparencyModal),
+            ]
+            .spacing(8),
+        );
+        if self.confirm_unlink {
+            col = col.push(
+                row![
+                    text("Both options clear this queue and pairing. Forget locally leaves the server link active.")
+                        .size(14).width(Length::Fill).color(Color::from_rgb8(255,198,109)),
+                    button("Forget locally").on_press_maybe(self.can_unlink().then_some(Message::ForgetLocalPairing))
+                        .style(iced::widget::button::secondary),
+                    button("Unlink on server")
+                        .on_press_maybe((self.can_unlink() && self.linked()).then_some(Message::DoUnlink))
+                        .style(|theme: &Theme, status| iced::widget::button::danger(theme, status)),
+                    button("Cancel").on_press(Message::CancelUnlink),
+                ]
+                .spacing(8),
+            );
+        } else if self.settings.token.is_some() {
+            col = col.push(
+                row![
+                    button("Unlink")
+                        .on_press_maybe(self.can_unlink().then_some(Message::ConfirmUnlinkClicked))
+                        .style(|theme: &Theme, status| iced::widget::button::danger(theme, status)),
+                    text(format!(
+                        "paired discord_id: {}",
+                        self.settings
+                            .discord_id
+                            .clone()
+                            .unwrap_or_else(|| "-".to_string())
+                    )),
+                    text(format!(
+                        "transparency accepted: {}",
+                        if self.settings.transparency_accepted {
+                            "yes"
+                        } else {
+                            "no"
+                        }
+                    ))
+                    .size(12),
+                ]
+                .spacing(8),
+            );
+        }
+
+        col = col.push(hrule());
+        col = col.push(text("Run preferences").size(18));
+        col = col.push(
             toggler(self.settings.send_screenshots)
-                .label("Send screenshots in scrubbed drafts")
+                .label("Capture screenshots and include them in local result ZIPs")
                 .on_toggle(|v| Message::ToggleSetting(SettingToggle::Screenshots, v)),
         );
         col = col.push(
             toggler(self.settings.auto_send_runs)
-                .label("Auto-send runs (build+send FairBench result on finish when a run code is loaded; retry network/5xx failures)")
+                .label("Send claimed runs automatically after saving a scrubbed draft")
                 .on_toggle(|v| Message::ToggleSetting(SettingToggle::AutoSend, v)),
         );
         col = col.push(
@@ -4218,7 +4380,7 @@ impl AppState {
         col = col.push(text("FairBench idle preflight").size(16));
         col = col.push(
             toggler(self.settings.idle_preflight)
-                .label("Idle preflight (default ON; wait for a quiet machine before the first pass, kit -IdlePreflight / -NoIdlePreflight)")
+                .label("Wait for idle CPU and GPU before starting a run")
                 .on_toggle(|v| Message::ToggleSetting(SettingToggle::IdlePreflight, v)),
         );
         col = col.push(
@@ -4243,59 +4405,6 @@ impl AppState {
                 .size(12),
         );
         col = col.push(hrule());
-        col = col.push(text("Pairing").size(16));
-        col = col.push(
-            row![
-                text("pairing code:"),
-                text_input("10-minute code", &self.pair_code)
-                    .secure(true)
-                    .on_input(Message::PairCodeChanged)
-                    .on_submit(Message::SubmitPair)
-                    .width(Length::Fixed(220.0)),
-                button("Link").on_press(Message::SubmitPair),
-                button("View Transparency").on_press(Message::OpenTransparencyModal),
-            ]
-            .spacing(8),
-        );
-        if self.confirm_unlink {
-            col = col.push(
-                row![
-                    text("Unlink this device? The locally stored token will be removed.")
-                        .color(Color::from_rgb8(230, 110, 90)),
-                    button("Confirm Unlink")
-                        .on_press(Message::DoUnlink)
-                        .style(|theme: &Theme, status| iced::widget::button::danger(theme, status)),
-                    button("Cancel").on_press(Message::CancelUnlink),
-                ]
-                .spacing(8),
-            );
-        } else {
-            col = col.push(
-                row![
-                    button("Unlink")
-                        .on_press(Message::ConfirmUnlinkClicked)
-                        .style(|theme: &Theme, status| iced::widget::button::danger(theme, status)),
-                    text(format!(
-                        "paired discord_id: {}",
-                        self.settings
-                            .discord_id
-                            .clone()
-                            .unwrap_or_else(|| "-".to_string())
-                    )),
-                    text(format!(
-                        "transparency accepted: {}",
-                        if self.settings.transparency_accepted {
-                            "yes"
-                        } else {
-                            "no"
-                        }
-                    ))
-                    .size(12),
-                ]
-                .spacing(8),
-            );
-        }
-
         // Hardware probe card (privacy-clean snapshot, sent once on pairing).
         col = col.push(hrule());
         col = col.push(text("Hardware probe (hw-probe)").size(16));
@@ -4350,16 +4459,6 @@ impl AppState {
         if self.advanced_open {
             col = col.push(
                 row![
-                    text("API base URL:"),
-                    text_input("http://127.0.0.1:8765", &self.settings.api_base_url)
-                        .on_input(Message::ApiBaseUrlChanged)
-                        .width(Length::Fill),
-                ]
-                .spacing(8)
-                .width(Length::Fill),
-            );
-            col = col.push(
-                row![
                     text("Device label:"),
                     text_input("activity-workbench", &self.settings.device_label)
                         .on_input(Message::DeviceLabelChanged)
@@ -4379,17 +4478,10 @@ impl AppState {
                 .spacing(8)
                 .width(Length::Fill),
             );
-            col = col.push(
-                row![
-                    button("Test Connection (/health)").on_press(Message::TestHealth),
-                    text(format!("health: {}", self.health_text)),
-                ]
-                .spacing(8),
-            );
         }
         col = col.push(text(format!("settings file: {}", self.settings_path.display())).size(12));
         col = col.push(text(format!("log file: {}", self.log_path.display())).size(12));
-        scrollable(col.width(Length::Fill).padding(4))
+        scrollable(col.width(Length::Fill).padding([4, 14]))
             .height(Length::Fill)
             .width(Length::Fill)
             .into()
@@ -4448,9 +4540,14 @@ impl AppState {
                 ),
             ]
             .spacing(8),
+        ]
+        .spacing(10)
+        .width(Length::Fill);
+        let controls = row![
             checkbox(self.transparency_modal.check)
                 .label("I have read this screen and accept it")
                 .on_toggle(Message::TransparencyCheckChanged),
+            space().width(Length::Fill),
             row![
                 button("Accept")
                     .on_press_maybe(if self.transparency_modal.check {
@@ -4463,14 +4560,23 @@ impl AppState {
             ]
             .spacing(8),
         ]
-        .spacing(10)
-        .width(Length::Fixed(980.0));
-        let card_el = container(scrollable(card_col.padding(16)).height(Length::Fixed(620.0)))
-            .style(|_| container::Style {
-                background: Some(iced::Background::Color(Color::from_rgb8(32, 34, 42))),
-                ..Default::default()
-            })
-            .padding(4);
+        .align_y(iced::Alignment::Center)
+        .spacing(12);
+        let card_el = container(
+            column![
+                scrollable(card_col.padding([12, 18])).height(Length::Fill),
+                hrule(),
+                controls.padding([10, 16]),
+            ]
+            .spacing(8)
+            .width(Length::Fixed(970.0))
+            .height(Length::Fixed(610.0)),
+        )
+        .style(|_| container::Style {
+            background: Some(iced::Background::Color(Color::from_rgb8(32, 34, 42))),
+            ..Default::default()
+        })
+        .padding(4);
         container(card_el)
             .width(Length::Fill)
             .height(Length::Fill)
@@ -4491,21 +4597,6 @@ fn source_link_button(label: &'static str, rel: &'static str) -> Element<'static
         .into()
 }
 
-fn status_row(on: bool, label: &str) -> Element<'_, Message> {
-    let color = if on {
-        Color::from_rgb8(80, 200, 110)
-    } else {
-        Color::from_rgb8(130, 130, 140)
-    };
-    status_row_color(color, label)
-}
-
-fn status_row_color(color: Color, label: &str) -> Element<'_, Message> {
-    row![text("\u{25CF}").color(color), text(label.to_string()),]
-        .spacing(8)
-        .into()
-}
-
 fn badge(label: &str, bg: Color) -> Element<'static, Message> {
     container(text(label.to_string()).color(Color::WHITE).size(12))
         .padding(4)
@@ -4521,7 +4612,7 @@ fn card<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
         .width(Length::Fill)
         .padding(10)
         .style(|_| container::Style {
-            background: Some(iced::Background::Color(Color::from_rgb8(38, 40, 48))),
+            background: Some(iced::Background::Color(Color::from_rgb8(26, 32, 43))),
             ..Default::default()
         })
         .into()
@@ -4554,8 +4645,14 @@ mod tests {
 
     #[test]
     fn console_values_held_line_formats_all_states() {
-        assert_eq!(console_values_held_line(Some(true)), "consoleValuesHeld: true");
-        assert_eq!(console_values_held_line(Some(false)), "consoleValuesHeld: false");
+        assert_eq!(
+            console_values_held_line(Some(true)),
+            "consoleValuesHeld: true"
+        );
+        assert_eq!(
+            console_values_held_line(Some(false)),
+            "consoleValuesHeld: false"
+        );
         assert_eq!(console_values_held_line(None), "consoleValuesHeld: unknown");
     }
 
@@ -4563,9 +4660,7 @@ mod tests {
         ReleaseInfo {
             tag_name: tag.to_string(),
             name: None,
-            html_url: format!(
-                "https://github.com/DatUub/activity-workbench/releases/tag/{tag}"
-            ),
+            html_url: format!("https://github.com/DatUub/activity-workbench/releases/tag/{tag}"),
             published_at: None,
             prerelease: false,
             draft: false,
@@ -4602,7 +4697,7 @@ mod tests {
         let dir = temp_log_test_dir("update-newer");
         let (mut state, _task) =
             AppState::boot_with_log_path(dir.join("logs").join("workbench.log"));
-        // APP_VERSION is 0.6.0 (workbench-ui package); v9.9.9 is newer.
+        // v9.9.9 is newer than the current package.
         let _ = state.update(Message::UpdateChecked(Ok(release_info("v9.9.9"))));
         assert!(!state.active_ops.contains("update-check"));
         let info = state.update_info.expect("banner info stored");
@@ -4611,13 +4706,18 @@ mod tests {
             info.html_url,
             "https://github.com/DatUub/activity-workbench/releases/tag/v9.9.9"
         );
-        assert_eq!(update_banner_text(&info.tag_name), "Update available: v9.9.9");
+        assert_eq!(
+            update_banner_text(&info.tag_name),
+            "Update available: v9.9.9"
+        );
         let (kind, toast) = state.toast.clone().expect("toast");
         assert_eq!(kind, ToastKind::Info);
         assert_eq!(
             toast,
-            "Update available: v9.9.9 (you have v0.6.0) — \
+            format!(
+                "Update available: v9.9.9 (you have v{APP_VERSION}) — \
              https://github.com/DatUub/activity-workbench/releases/tag/v9.9.9"
+            )
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -4636,7 +4736,10 @@ mod tests {
         assert!(state.update_info.is_none());
         let (kind, toast) = state.toast.clone().expect("toast");
         assert_eq!(kind, ToastKind::Info);
-        assert_eq!(toast, format!("activity-workbench v{APP_VERSION} is up to date"));
+        assert_eq!(
+            toast,
+            format!("activity-workbench v{APP_VERSION} is up to date")
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4675,7 +4778,10 @@ mod tests {
         assert!(!state.active_ops.contains("update-check"));
         let (kind, toast) = state.toast.clone().expect("toast");
         assert_eq!(kind, ToastKind::Warning);
-        assert!(toast.contains("Check GitHub for updates is OFF"), "toast={toast}");
+        assert!(
+            toast.contains("Check GitHub for updates is OFF"),
+            "toast={toast}"
+        );
 
         // Toggle ON but Connect OFF: network_allowed toasts, no task.
         state.settings.check_github_updates = true;
@@ -4741,7 +4847,8 @@ mod tests {
     #[test]
     fn parse_fairbench_zip_line_extracts_path_with_spaces() {
         assert_eq!(
-            parse_fairbench_zip_line(r"FAIRBENCH_ZIP=C:\Users\A\One Drive\fairbench_run.zip").as_deref(),
+            parse_fairbench_zip_line(r"FAIRBENCH_ZIP=C:\Users\A\One Drive\fairbench_run.zip")
+                .as_deref(),
             Some(r"C:\Users\A\One Drive\fairbench_run.zip")
         );
         assert_eq!(
@@ -4750,7 +4857,10 @@ mod tests {
         );
         assert_eq!(parse_fairbench_zip_line("no marker here"), None);
         assert_eq!(parse_fairbench_zip_line("FAIRBENCH_ZIP=  "), None);
-        assert_eq!(parse_fairbench_zip_line("FAIRBENCH_SCRUB_FAILED=run1"), None);
+        assert_eq!(
+            parse_fairbench_zip_line("FAIRBENCH_SCRUB_FAILED=run1"),
+            None
+        );
     }
 
     #[test]
@@ -4842,10 +4952,7 @@ mod tests {
     #[test]
     fn parse_fairbench_line_ignores_non_telemetry_lines() {
         assert_eq!(parse_fairbench_line("no marker here"), None);
-        assert_eq!(
-            parse_fairbench_line(r"FAIRBENCH_ZIP=C:\runs\a.zip"),
-            None
-        );
+        assert_eq!(parse_fairbench_line(r"FAIRBENCH_ZIP=C:\runs\a.zip"), None);
         // Non-numeric fps and non-boundary `xfps=` do not count.
         assert_eq!(parse_fairbench_line("Telemetry fps=abc"), None);
         assert_eq!(parse_fairbench_line("xfps=60"), None);
@@ -4910,25 +5017,19 @@ mod tests {
 
     #[test]
     fn console_from_profile_maps_series_profiles() {
-        assert_eq!(console_from_fairbench_profile("series-s").as_deref(), Some("S"));
-        assert_eq!(console_from_fairbench_profile("series-x").as_deref(), Some("X"));
-        assert_eq!(console_from_fairbench_profile("Series-X").as_deref(), Some("X"));
+        assert_eq!(
+            console_from_fairbench_profile("series-s").as_deref(),
+            Some("S")
+        );
+        assert_eq!(
+            console_from_fairbench_profile("series-x").as_deref(),
+            Some("X")
+        );
+        assert_eq!(
+            console_from_fairbench_profile("Series-X").as_deref(),
+            Some("X")
+        );
         assert_eq!(console_from_fairbench_profile("both"), None);
-    }
-
-    #[test]
-    fn assignment_for_run_prefers_loaded_then_console_match() {
-        let both = vec![spec("AV-SSSS", "S"), spec("AV-XXXX", "X")];
-        // Already-loaded code (clicked Use) wins over the profile match.
-        let picked = assignment_for_fairbench_run(&both, "X", "AV-SSSS").unwrap();
-        assert_eq!(picked.run_code, "AV-SSSS");
-        // No typed code: console match wins.
-        let picked = assignment_for_fairbench_run(&both, "X", "").unwrap();
-        assert_eq!(picked.run_code, "AV-XXXX");
-        // Manually typed unknown code is preserved (no prefill).
-        assert!(assignment_for_fairbench_run(&both, "X", "AV-MANUAL1").is_none());
-        // Nothing loaded.
-        assert!(assignment_for_fairbench_run(&[], "S", "").is_none());
     }
 
     #[test]
@@ -5174,7 +5275,11 @@ mod tests {
         }
     }
 
-    fn write_ready_marker_for(base: &Path, target: &BuildTarget, exe_rel: &str) -> PathBuf {
+    pub(super) fn write_ready_marker_for(
+        base: &Path,
+        target: &BuildTarget,
+        exe_rel: &str,
+    ) -> PathBuf {
         let dir = build_dir_for(base, target);
         let exe = dir.join(exe_rel);
         if let Some(parent) = exe.parent() {
@@ -5190,6 +5295,7 @@ mod tests {
                 "tag": target.version,
                 "exe": exe_rel,
                 "built_at": "2026-12-20T00:00:00Z",
+                "strict_checkout": true,
                 "tool": "cargo"
             })
             .to_string(),
@@ -5200,28 +5306,62 @@ mod tests {
 
     #[test]
     fn buildable_site_builds_filters_unverified_removed_and_repocless() {
-        let mut removed = ui_site_build("gone", Some("https://github.com/a/gone"), true, Some("v1"), None);
+        let mut removed = ui_site_build(
+            "gone",
+            Some("https://github.com/a/gone"),
+            true,
+            Some("v1"),
+            None,
+        );
         removed.removed = true;
         let builds = vec![
-            ui_site_build("mothercore", Some("https://github.com/motherforge/mothercore"), true, Some("v0.3.6"), Some("f0e9a92")),
-            ui_site_build("larp-rtx", Some("https://github.com/cixxwastaken/larp-rtx"), false, Some("v0.3.2"), None),
+            ui_site_build(
+                "mothercore",
+                Some("https://github.com/motherforge/mothercore"),
+                true,
+                Some("v0.3.6"),
+                Some("f0e9a92"),
+            ),
+            ui_site_build(
+                "larp-rtx",
+                Some("https://github.com/cixxwastaken/larp-rtx"),
+                false,
+                Some("v0.3.2"),
+                None,
+            ),
             removed,
             ui_site_build("whiplash", None, true, None, None),
         ];
         let kept = buildable_site_builds(&builds);
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0].id, "mothercore");
-        assert_eq!(truncate_status_line("error: first\nsecond line", 120), "error: first");
+        assert_eq!(
+            truncate_status_line("error: first\nsecond line", 120),
+            "error: first"
+        );
         assert!(truncate_status_line("error: a very long failure message here", 10).ends_with('…'));
     }
 
     #[test]
     fn site_builds_loaded_defaults_selection_to_first_buildable() {
         let dir = temp_log_test_dir("sitebuildsloaded");
-        let (mut state, _task) = AppState::boot_with_log_path(dir.join("logs").join("workbench.log"));
+        let (mut state, _task) =
+            AppState::boot_with_log_path(dir.join("logs").join("workbench.log"));
         let _ = state.update(Message::SiteBuildsLoaded(Ok(vec![
-            ui_site_build("larp-rtx", Some("https://github.com/cixxwastaken/larp-rtx"), false, Some("v0.3.2"), None),
-            ui_site_build("vodka", Some("https://github.com/skuza-oss/vodka"), true, Some("v0.7.7"), Some("6a4f304")),
+            ui_site_build(
+                "larp-rtx",
+                Some("https://github.com/cixxwastaken/larp-rtx"),
+                false,
+                Some("v0.3.2"),
+                None,
+            ),
+            ui_site_build(
+                "vodka",
+                Some("https://github.com/skuza-oss/vodka"),
+                true,
+                Some("v0.7.7"),
+                Some("6a4f304"),
+            ),
         ])));
         assert_eq!(state.site_builds.len(), 2);
         assert_eq!(
@@ -5234,7 +5374,10 @@ mod tests {
     #[test]
     fn use_assignment_with_repo_url_starts_build_and_selects_site_match() {
         let dir = temp_log_test_dir("useassignmentbuilds");
-        let (mut state, _task) = AppState::boot_with_log_path(dir.join("logs").join("workbench.log"));
+        let (mut state, _task) =
+            AppState::boot_with_log_path(dir.join("logs").join("workbench.log"));
+        state.settings.connect_activity = true;
+        state.settings.transparency_accepted = true;
         state.builds_base_dir = dir.join("portable");
         state.site_builds = vec![ui_site_build(
             "mothercore",
@@ -5258,7 +5401,10 @@ mod tests {
     #[test]
     fn use_assignment_reuses_ready_marker_without_starting_build() {
         let dir = temp_log_test_dir("useassignmentreuse");
-        let (mut state, _task) = AppState::boot_with_log_path(dir.join("logs").join("workbench.log"));
+        let (mut state, _task) =
+            AppState::boot_with_log_path(dir.join("logs").join("workbench.log"));
+        state.settings.connect_activity = true;
+        state.settings.transparency_accepted = true;
         state.builds_base_dir = dir.join("portable");
         let claimed = spec_with_repo("AV-XXXX", "X", "https://github.com/owner/repo");
         let target = build_target_for_spec(&claimed, &[]).unwrap();
@@ -5281,15 +5427,18 @@ mod tests {
     #[test]
     fn use_assignment_while_build_running_does_not_double_start() {
         let dir = temp_log_test_dir("useassignmentdouble");
-        let (mut state, _task) = AppState::boot_with_log_path(dir.join("logs").join("workbench.log"));
+        let (mut state, _task) =
+            AppState::boot_with_log_path(dir.join("logs").join("workbench.log"));
+        state.settings.connect_activity = true;
+        state.settings.transparency_accepted = true;
         state.builds_base_dir = dir.join("portable");
         let first = spec_with_repo("AV-FIRST", "S", "https://github.com/owner/repo");
         let _ = state.update(Message::UseAssignment(first));
         assert_eq!(state.build_status, "building from claim AV-FIRST…");
         let second = spec_with_repo("AV-SECOND", "X", "https://github.com/owner/other");
         let _ = state.update(Message::UseAssignment(second));
-        // Run code still loads; the running build is untouched.
-        assert_eq!(state.run_code, "AV-SECOND");
+        // Selection stays attached to the in-flight build.
+        assert_eq!(state.run_code, "AV-FIRST");
         assert_eq!(state.build_status, "building from claim AV-FIRST…");
         assert!(state.active_ops.contains("fetch-build"));
         let _ = std::fs::remove_dir_all(&dir);
@@ -5298,10 +5447,16 @@ mod tests {
     #[test]
     fn run_code_pasted_matching_claim_starts_build() {
         let dir = temp_log_test_dir("pastebuilds");
-        let (mut state, _task) = AppState::boot_with_log_path(dir.join("logs").join("workbench.log"));
+        let (mut state, _task) =
+            AppState::boot_with_log_path(dir.join("logs").join("workbench.log"));
+        state.settings.connect_activity = true;
+        state.settings.transparency_accepted = true;
         state.builds_base_dir = dir.join("portable");
-        state.assignments =
-            vec![spec_with_repo("AV-XXXX", "X", "https://github.com/owner/repo")];
+        state.assignments = vec![spec_with_repo(
+            "AV-XXXX",
+            "X",
+            "https://github.com/owner/repo",
+        )];
         let _ = state.update(Message::RunCodeChanged("AV-XXXX".to_string()));
         assert!(state.active_ops.contains("fetch-build"));
         assert_eq!(state.build_status, "building from claim AV-XXXX…");
@@ -5311,7 +5466,10 @@ mod tests {
     #[test]
     fn manual_clone_and_build_without_selection_starts_nothing() {
         let dir = temp_log_test_dir("manualbuildnone");
-        let (mut state, _task) = AppState::boot_with_log_path(dir.join("logs").join("workbench.log"));
+        let (mut state, _task) =
+            AppState::boot_with_log_path(dir.join("logs").join("workbench.log"));
+        state.settings.connect_activity = true;
+        state.settings.transparency_accepted = true;
         state.builds_base_dir = dir.join("portable");
         let _ = state.update(Message::CloneAndBuildClicked);
         assert!(!state.active_ops.contains("fetch-build"));
@@ -5322,7 +5480,10 @@ mod tests {
     #[test]
     fn manual_clone_and_build_reuses_ready_marker() {
         let dir = temp_log_test_dir("manualbuildreuse");
-        let (mut state, _task) = AppState::boot_with_log_path(dir.join("logs").join("workbench.log"));
+        let (mut state, _task) =
+            AppState::boot_with_log_path(dir.join("logs").join("workbench.log"));
+        state.settings.connect_activity = true;
+        state.settings.transparency_accepted = true;
         state.builds_base_dir = dir.join("portable");
         state.site_builds = vec![ui_site_build(
             "mothercore",
@@ -5348,7 +5509,8 @@ mod tests {
     #[test]
     fn build_fetch_finished_fills_exe_and_error_sets_status() {
         let dir = temp_log_test_dir("buildfinished");
-        let (mut state, _task) = AppState::boot_with_log_path(dir.join("logs").join("workbench.log"));
+        let (mut state, _task) =
+            AppState::boot_with_log_path(dir.join("logs").join("workbench.log"));
         state.active_ops.insert("fetch-build".to_string());
         push_shared_line(
             &state.build_log_buffer,
@@ -5373,7 +5535,9 @@ mod tests {
             "command failed: cargo build --release\nerror[E0432]: boom".to_string(),
         )));
         assert!(
-            state.build_status.starts_with("error: command failed: cargo build"),
+            state
+                .build_status
+                .starts_with("error: command failed: cargo build"),
             "status={}",
             state.build_status
         );
@@ -5398,7 +5562,10 @@ mod tests {
         };
         assert_eq!(display_status(&entry), "MANUAL");
         assert_eq!(entry.status, "HOLD");
-        assert_eq!(gate_status_color(&display_status(&entry)), gate_status_color("MANUAL"));
+        assert_eq!(
+            gate_status_color(&display_status(&entry)),
+            gate_status_color("MANUAL")
+        );
     }
 
     #[test]
@@ -5469,11 +5636,23 @@ mod tests {
             "series-x",
             &s,
         );
-        assert!(args.iter().any(|a| a == "-NoIdlePreflight"), "args={args:?}");
+        assert!(
+            args.iter().any(|a| a == "-NoIdlePreflight"),
+            "args={args:?}"
+        );
         assert!(!args.iter().any(|a| a == "-IdlePreflight"), "args={args:?}");
-        assert!(!args.iter().any(|a| a == "-MaxBackgroundCpuPct"), "args={args:?}");
-        assert!(!args.iter().any(|a| a == "-MaxBackgroundGpuPct"), "args={args:?}");
-        assert!(!args.iter().any(|a| a == "-IdleTimeoutSec"), "args={args:?}");
+        assert!(
+            !args.iter().any(|a| a == "-MaxBackgroundCpuPct"),
+            "args={args:?}"
+        );
+        assert!(
+            !args.iter().any(|a| a == "-MaxBackgroundGpuPct"),
+            "args={args:?}"
+        );
+        assert!(
+            !args.iter().any(|a| a == "-IdleTimeoutSec"),
+            "args={args:?}"
+        );
     }
 
     #[test]
@@ -5489,7 +5668,8 @@ mod tests {
             &s,
         );
         assert!(
-            args.windows(2).any(|w| w == ["-MaxBackgroundCpuPct", "12.5"]),
+            args.windows(2)
+                .any(|w| w == ["-MaxBackgroundCpuPct", "12.5"]),
             "args={args:?}"
         );
         assert!(
@@ -5500,7 +5680,10 @@ mod tests {
             args.windows(2).any(|w| w == ["-IdleTimeoutSec", "45"]),
             "args={args:?}"
         );
-        assert!(!args.iter().any(|a| a == "-NoIdlePreflight"), "args={args:?}");
+        assert!(
+            !args.iter().any(|a| a == "-NoIdlePreflight"),
+            "args={args:?}"
+        );
 
         // Out-of-range stored values clamp into the kit ValidateRange.
         let mut s2 = Settings::default();
@@ -5514,7 +5697,9 @@ mod tests {
             &s2,
         );
         assert!(
-            args2.windows(2).any(|w| w == ["-MaxBackgroundCpuPct", "100"]),
+            args2
+                .windows(2)
+                .any(|w| w == ["-MaxBackgroundCpuPct", "100"]),
             "args={args2:?}"
         );
         assert!(
@@ -5654,7 +5839,10 @@ mod tests {
             state.log_lines
         );
         assert!(
-            state.log_lines.iter().any(|l| l.contains("raw runner stdout")),
+            state
+                .log_lines
+                .iter()
+                .any(|l| l.contains("raw runner stdout")),
             "log_lines={:?}",
             state.log_lines
         );
@@ -5760,8 +5948,12 @@ fn main() -> iced::Result {
     install_panic_hook(workbench_log_path());
     iced::application(AppState::boot, AppState::update, AppState::view)
         .title("actiVIty Workbench")
-        .theme(Theme::Dark)
-        .window_size(iced::Size::new(1150.0, 780.0))
+        .theme(workspace::theme)
+        .window(iced::window::Settings {
+            size: iced::Size::new(1180.0, 790.0),
+            min_size: Some(iced::Size::new(1040.0, 690.0)),
+            ..Default::default()
+        })
         .centered()
         .subscription(AppState::subscription)
         .run()
