@@ -541,9 +541,17 @@ fn marker_matches_target(marker: &BuildReadyMarker, target: &BuildTarget) -> boo
     }
 }
 
+fn is_tequila(target: &BuildTarget) -> bool {
+    normalize_repo_url(&target.repo_url) == "https://github.com/recompdev/tequila"
+}
+
 fn ready_exe_in_dir(dir: &Path, target: &BuildTarget) -> Option<PathBuf> {
     let marker = read_build_ready_marker(dir)?;
     if !marker_matches_target(&marker, target) {
+        return None;
+    }
+    // Older clients could cache a helper instead of the engine.
+    if is_tequila(target) && Path::new(&marker.exe) != Path::new("target/release/tequila.exe") {
         return None;
     }
     if marker.exe.trim().is_empty() {
@@ -1156,7 +1164,24 @@ fn build_with_cargo(
     if !runner.which("cargo") {
         return Err(BuildFetchError::ToolMissing(tool_missing_message("cargo")));
     }
-    // Real builds (mothercore/tequila/vodka/clancy-larp) are virtual
+    // The official Tequila workspace also builds tools and a mod manager.
+    // Select the engine binary explicitly, including when stale tools exist.
+    if is_tequila(target) {
+        let args = ["build", "--release", "--locked", "-p", "larp", "--bin", "tequila"]
+            .map(str::to_owned);
+        on_line(format!("build: cargo {}", args.join(" ")));
+        let result = run_step(runner, "cargo", &args, Some(dir), target, on_line)?;
+        if !result.success {
+            return Err(command_failed("cargo", &args, target, &result));
+        }
+        let exe = dir.join("target/release/tequila.exe");
+        return if exe.is_file() {
+            Ok(exe)
+        } else {
+            Err(BuildFetchError::ExeNotFound(exe))
+        };
+    }
+    // Real builds (mothercore/vodka/clancy-larp) are virtual
     // workspaces with members `crates/*` + `apps/*` and no
     // `default-members`, where plain `cargo build --release`
     // already builds every member including the game bin. The
@@ -1770,6 +1795,49 @@ mod tests {
         let other_dir = build_dir_for(tmp.path(), &other);
         assert_ne!(other_dir, dir);
         assert!(ready_exe_for_target(tmp.path(), &other).is_none());
+    }
+
+    #[test]
+    fn tequila_build_requires_the_locked_engine_and_ignores_stale_helpers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let target = BuildTarget {
+            site_id: Some("tequila".into()),
+            name: "Tequila".into(),
+            repo_url: "https://github.com/RecompDev/Tequila.git".into(),
+            version: None,
+            commit: None,
+        };
+        write_file(&dir.join("Cargo.lock"), "# fixture");
+        write_file(&dir.join("apps/larp/Cargo.toml"), "[[bin]]\nname = \"tequila\"");
+        write_file(&dir.join("target/release/tequila-mods.exe"), "stale helper");
+        let cached = |exe: &str| {
+            write_file(
+                &dir.join("build_ready.json"),
+                &serde_json::json!({
+                    "repo_url": target.repo_url,
+                    "exe": exe,
+                    "built_at": "2026-12-20T00:00:00Z",
+                    "tool": "cargo"
+                }).to_string(),
+            );
+            ready_exe_in_dir(dir, &target)
+        };
+        assert!(cached("target/release/tequila-mods.exe").is_none());
+        let mut runner = FakeRunner::succeeding(&["cargo"]);
+        let missing = build_with_cargo(&mut runner, dir, &target, &mut |_| {});
+        assert!(matches!(missing, Err(BuildFetchError::ExeNotFound(_))));
+        let engine = dir.join("target/release/tequila.exe");
+        write_file(&engine, "engine");
+        assert_eq!(cached("target/release/tequila.exe"), Some(engine.clone()));
+        assert_eq!(
+            build_with_cargo(&mut runner, dir, &target, &mut |_| {}).unwrap(),
+            engine
+        );
+        assert_eq!(runner.calls.len(), 2);
+        for (_, args, _) in runner.calls {
+            assert_eq!(args.join(" "), "build --release --locked -p larp --bin tequila");
+        }
     }
 
     #[test]

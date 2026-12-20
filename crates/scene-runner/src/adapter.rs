@@ -173,6 +173,9 @@ pub struct LaunchPlan {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModScanReport {
     pub truekeys_detected: bool,
+    /// The loader itself looks replaced, independent of old logs or settings.
+    #[serde(default)]
+    pub suspected_truekeys_loader: bool,
     pub truekeys_markers: Vec<String>,
     pub stray_dlls: Vec<String>,
     pub leftover_virage_dll: bool,

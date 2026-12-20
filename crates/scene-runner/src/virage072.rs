@@ -386,6 +386,10 @@ pub struct Virage072Failure {
     pub code: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub game_exit_code: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pass: Option<u64>,
 }
 
 /// One pass from `run.json`. Every field is optional in the source and
@@ -546,8 +550,8 @@ fn parse_failure(value: Option<&Value>) -> Option<Virage072Failure> {
             None
         } else {
             Some(Virage072Failure {
-                code: None,
                 reason: Some(trimmed.to_string()),
+                ..Default::default()
             })
         };
     }
@@ -562,10 +566,20 @@ fn parse_failure(value: Option<&Value>) -> Option<Virage072Failure> {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
     let reason = text(obj, &["reason", "message", "error"]);
-    if code.is_none() && reason.is_none() {
+    // Windows exception codes can appear as signed or unsigned 32-bit values.
+    let game_exit_code = obj.get("game_exit_code")
+        .and_then(Value::as_i64)
+        .filter(|n| (i32::MIN as i64..=u32::MAX as i64).contains(n))
+        .map(|n| n as u32);
+    if code.is_none() && reason.is_none() && game_exit_code.is_none() {
         None
     } else {
-        Some(Virage072Failure { code, reason })
+        Some(Virage072Failure {
+            code,
+            reason,
+            game_exit_code,
+            pass: obj.get("pass").and_then(Value::as_u64),
+        })
     }
 }
 

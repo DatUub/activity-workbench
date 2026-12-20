@@ -678,6 +678,16 @@ fn recorded_flight(root: &Path) -> workbench_core::flight::FlightResult {
 }
 
 #[test]
+fn contaminated_camera_names_the_zone_and_keeps_the_share_button_disabled() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut flight = recorded_flight(dir.path());
+    flight.envelope.status = serde_json::from_str(r#""contaminated""#).unwrap();
+    flight.envelope.passes[4].status = Some(flight.envelope.status.clone());
+    assert!(flight.receipt().is_none());
+    assert!(flight.label().contains("Background load exceeded the limit in zone 5"));
+}
+
+#[test]
 fn camera_delivery_never_submits_a_draft_or_loses_the_queue() {
     let dir = tempfile::tempdir().unwrap();
     let mut app = state(dir.path());

@@ -453,14 +453,27 @@ $g2 = [ordered]@{
 # A normal present count does not prove any of the three unmet counters
 # were reported. Keep the evidence separate for every measured pass.
 $g3Patterns = [ordered]@{
-    waits_passed_unmet = '\b(?:waits_passed_unmet|unmet_waits)[=:\s]+(\d+)\b'
-    forced_submissions = '\bforced_submissions[=:\s]+(\d+)\b'
-    presents_waited_unmet = '\bpresents_waited_unmet[=:\s]+(\d+)\b'
+    waits_passed_unmet = '\b(?:waits_passed_unmet|unmet_waits)[=:\t ]+(\d+)\b(?!\.\d)'
+    forced_submissions = '\bforced_submissions[=:\t ]+(\d+)\b(?!\.\d)'
+    presents_waited_unmet = '\bpresents_waited_unmet[=:\t ]+(\d+)\b(?!\.\d)'
 }
 $g3Max = @{}
 $g3Missing = @()
 $g3CounterLines = 0
 $g3BypassLogHits    = [regex]::Matches($measuredLog, '(?im)^.*(a wait on the presenting queue was not met|held submission runs anyway|forced_wait).*$').Count
+
+# Tequila's forced_report logs a WARN when a held wait was passed,
+# even when both per-frame rates round down to 0.00. INFO or a rounded
+# zero does not supply any of the three required integer counters.
+$waitRatePattern = '(?im)^(?<prefix>[^\r\n]*?)queues: waits a present passed unmet per frame: fence (?<fence>\d+\.\d+), memory value (?<memory>\d+\.\d+)(?=\s|$)'
+$g3WaitRateWarnings = 0
+foreach ($sample in [regex]::Matches($measuredLog, $waitRatePattern)) {
+    if ($sample.Groups['prefix'].Value -match '\bWARN(?:ING)?\b' -or
+        $sample.Groups['fence'].Value -match '[1-9]' -or
+        $sample.Groups['memory'].Value -match '[1-9]') {
+        $g3WaitRateWarnings++
+    }
+}
 
 $pmPassSummaries = @()
 $pmRatioOk = $true
@@ -509,6 +522,7 @@ if ($maxWaitsUnmet -gt 0) { $g3Violations += "waits_passed_unmet=$maxWaitsUnmet"
 if ($maxForcedSub -gt 0) { $g3Violations += "forced_submissions=$maxForcedSub" }
 if ($maxPresentsUnmet -gt 0) { $g3Violations += "presents_waited_unmet=$maxPresentsUnmet" }
 if ($g3BypassLogHits -gt 0) { $g3Violations += "present_bypass_warnings=$g3BypassLogHits" }
+if ($g3WaitRateWarnings -gt 0) { $g3Violations += "unmet_wait_rate_warnings=$g3WaitRateWarnings" }
 if ($pmHasFrames -and -not $pmAppPctOk) { $g3Violations += 'applicationFramePct must be 100%' }
 if ($pmHasFrames -and -not $pmRatioOk) { $g3Violations += 'median display/present ratio outside 0.97-1.03' }
 
@@ -538,6 +552,7 @@ $g3 = [ordered]@{
         forced_submissions    = $maxForcedSub
         presents_waited_unmet = $maxPresentsUnmet
         bypass_warnings       = $g3BypassLogHits
+        wait_rate_warnings    = $g3WaitRateWarnings
     }
 }
 

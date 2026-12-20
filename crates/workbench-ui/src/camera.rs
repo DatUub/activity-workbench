@@ -10,6 +10,66 @@ pub(super) struct CameraState {
     pub cancel: Arc<AtomicBool>,
     pub history: Vec<FlightResult>,
     pub last_line: String,
+    started: Option<std::time::Instant>,
+    recorded: u8,
+    phase: Option<&'static str>,
+}
+
+impl CameraState {
+    // The track list is a preview. Only a finish event advances the
+    // counter. The final report still decides validity.
+    pub(super) fn observe(&mut self, line: &str) {
+        let line = line.trim();
+        if line.starts_with("Run: ") {
+            self.started.get_or_insert_with(std::time::Instant::now);
+        }
+        if let Some((index, event)) = line
+            .strip_prefix("Flyover: pass ")
+            .and_then(|s| s.split_once("/6 "))
+            .and_then(|(n, event)| Some((n.parse::<u8>().ok()?, event)))
+            .filter(|(n, _)| *n == self.recorded + 1 && *n <= 6)
+        {
+            self.phase = match event {
+                "setup teleport" => Some("Setting up"),
+                "phase warmup" => Some("Warming up"),
+                "phase flight" => Some("Flying"),
+                "checkpoint quarter" => Some("Flying 25%"),
+                "checkpoint half" => Some("Flying 50%"),
+                "checkpoint three_quarters" => Some("Flying 75%"),
+                "finish flyover" => {
+                    self.recorded = index;
+                    None
+                }
+                _ => self.phase,
+            };
+        }
+        if let Some(index) = line
+            .strip_prefix("Pass ")
+            .and_then(|s| s.strip_suffix("/6 recorded"))
+            .and_then(|s| s.parse::<u8>().ok())
+            .filter(|n| *n == self.recorded + 1 && *n <= 6)
+        {
+            self.recorded = index;
+            self.phase = None;
+        }
+        self.last_line = truncate_status_line(line, 135);
+    }
+
+    pub(super) fn progress(&self) -> String {
+        let Some(started) = self.started.filter(|_| self.active) else {
+            return self.last_line.clone();
+        };
+        let elapsed = started.elapsed().as_secs();
+        let time = format!("{}:{:02} elapsed", elapsed / 60, elapsed % 60);
+        if let Some(phase) = self.phase {
+            return format!("{time}  |  Zone {}/6  |  {phase}", self.recorded + 1);
+        }
+        match self.recorded {
+            0 => format!("{time}  |  Waiting for zone 1/6. First launch can take longer while shaders compile."),
+            6 => format!("{time}  |  6/6 zones finished. Checking results."),
+            n => format!("{time}  |  {n}/6 zones finished. Waiting for zone {}/6.", n + 1),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -214,6 +274,9 @@ impl AppState {
         }
         self.fairbench_live_telemetry = None;
         self.camera.active = true;
+        self.camera.started = None;
+        self.camera.recorded = 0;
+        self.camera.phase = None;
         self.camera.last_line = "Preparing freecam and verifying its tools".into();
         self.camera.cancel = Arc::new(AtomicBool::new(false));
         self.runner.aborting = false;
@@ -234,9 +297,14 @@ impl AppState {
         let settings = self.settings.clone();
         Task::perform(
             blocking(move || {
-                let mut flight = Flight::prepare(&home, &exe, &settings, &profile, &mut |line| {
-                    push_shared_line(&log, line)
-                })?;
+                let mut flight = Flight::prepare_for_run(
+                    &home,
+                    &exe,
+                    &settings,
+                    &profile,
+                    claim.is_some(),
+                    &mut |line| push_shared_line(&log, line),
+                )?;
                 if cancel.load(Ordering::SeqCst) {
                     return Err("Cancelled".into());
                 }
@@ -349,5 +417,40 @@ fn read_lines(reader: impl Read, buffer: &Arc<Mutex<VecDeque<String>>>) {
             buffer,
             String::from_utf8_lossy(&bytes).trim_end().to_owned(),
         );
+    }
+}
+
+#[cfg(test)]
+mod progress_tests {
+    use super::CameraState;
+
+    #[test]
+    fn freecam_elapsed_time_counts_only_acknowledged_zones() {
+        let mut state = CameraState::default();
+        state.active = true;
+        state.observe("Track virage-reference: pass 6/6 fast-drive/day-night");
+        assert_eq!(state.recorded, 0);
+        state.observe("Run: C:/local/private");
+        state.started = Some(std::time::Instant::now() - std::time::Duration::from_secs(743));
+        let line = state.progress();
+        assert!(line.contains("12:") && line.contains("zone 1/6") && !line.contains("private"));
+        state.observe("Pass 6/6 recorded");
+        assert_eq!(state.recorded, 0);
+        for i in 1..=6 {
+            state.observe(&format!("Flyover: pass {i}/6 phase warmup"));
+            assert!(state.progress().contains("Warming up"));
+            state.observe(&format!("Flyover: pass {i}/6 phase flight"));
+            assert!(state.progress().contains(&format!("Zone {i}/6")));
+            state.observe(&format!("Flyover: pass {i}/6 checkpoint half"));
+            assert!(state.progress().contains("Flying 50%"));
+            state.observe(&format!("Flyover: pass {i}/6 finish flyover"));
+            assert_eq!(state.recorded, i);
+            state.observe(&format!("Pass {i}/6 recorded"));
+            assert!(state.progress().contains(&format!("{i}/6 zones finished")));
+        }
+        assert!(state.progress().contains("Checking results"));
+        state.active = false;
+        state.last_line = "Run stopped".into();
+        assert_eq!(state.progress(), "Run stopped");
     }
 }

@@ -1737,7 +1737,7 @@ impl AppState {
                     .merge(sample);
             }
             if self.camera.active && !line.trim().is_empty() {
-                self.camera.last_line = truncate_status_line(&line, 135);
+                self.camera.observe(&line);
             }
             self.push_log_line(format!("{} {line}", now_hms()));
         }
@@ -3838,7 +3838,7 @@ impl AppState {
         col = col
             .push(exe_row)
             .push(self.downloads_control())
-            .push(text("Freecam flies six VIrage zones without loading a save. Only the standard run creates an official draft.").size(14))
+            .push(text("The VIrage camera plug-in flies six zones without a save or gamepad. Only standard runs create official drafts.").size(14))
             .push(text(workspace::RUN_PLAN).size(14).color(appearance::MUTED));
         let mut actions = row![
             button("Start freecam")
@@ -3939,6 +3939,9 @@ impl AppState {
                 run.profile,
                 run.pid.map(|p| format!(" pid {p}")).unwrap_or_default()
             )));
+            if self.camera.active {
+                runner = runner.push(text(self.camera.progress()).size(14));
+            }
             let mut pane = column![text("Live log").size(14)]
                 .spacing(2)
                 .width(Length::Fill);

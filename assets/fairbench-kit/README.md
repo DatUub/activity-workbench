@@ -61,12 +61,17 @@ Run from an **Administrator** PowerShell (required for Intel PresentMon ETW fram
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File ".\run_fairbench.ps1" `
-  -ExePath "D:\builds\mothercore-run\mothercore.exe" `
+  -ExePath "D:\builds\tequila-run\tequila.exe" `
   -GameExe "F:\GTA VI\game_scarlett_master.exe" `
   -Profile series-s `
-  -BuildName mothercore `
-  -CommitId 64f700e
+  -BuildName tequila `
+  -CommitId b24b3df
 ```
+
+Use the actual build commit for `-CommitId`. Keep Tequila's SDL3 and
+D3D12 runtime files with the selected build. The kit recognizes its LARP
+environment prefix. No external input mod or virtual controller is needed.
+The official movement loop sends keyboard input to the game window.
 
 That command runs the official protocol, which is the default. Official durations are fixed by
 the schedule, so `-PassDurationSec` is rejected in official mode. For the legacy schedule add
@@ -217,6 +222,9 @@ frames and a median Display/Present ratio between 0.97 and 1.03 inclusive.
 Missing measurements produce `HOLD` with the pass and field in
 `gates.G3.missingEvidence`. A measured violation still produces `FAIL` if
 another field is missing. Warmups cannot fill gaps in measured passes.
+Tequila reports unmet fence and memory waits as rounded rates. A nonzero
+rate or a warning from that report fails G3. A zero rate proves none of
+the required counts, so these reports alone cannot earn a pass.
 Run `powershell.exe -NoProfile -File tests/test_g3.ps1` from the kit
 directory to check these cases without launching a game.
 

@@ -9,7 +9,7 @@ gate receipts use schema v1 (`schemas/gate_receipt.schema.json`, fixtures in
 
 ## Windows build
 
-The v0.9.2 portable bundle includes `activity-workbench.exe` and the
+The v0.9.3 portable bundle includes `activity-workbench.exe` and the
 `fairbench-kit/` folder with its scripts, saves, PresentMon and scrubber.
 Keep them together in a writable folder. Published builds are listed on
 [GitHub Releases](https://github.com/DatUub/activity-workbench/releases).
@@ -56,13 +56,20 @@ Quarantined and mismatched results still require correction.
 ## Choose a benchmark
 
 **Start freecam** runs VIrage 0.7.2's six-zone reference track. The camera
-flies without loading the prison-yard save. It needs the Windows CPU and
+uses the port's plug-in interface and flies without loading a save. It
+requires no virtual controller or TrueKeys. It needs the Windows CPU and
 GPU performance counters. If they are disabled or missing, Workbench
 reports the failure and leaves the standard run under your control.
+First launch may spend several minutes compiling shaders. The elapsed
+timer includes startup. Live checkpoints show warmup and flight progress.
+Each zone counts once when VIrage reports its finish. Check Results for
+the final verdict.
 
 **Start standard** launches the official FairBench schedule. It begins in
-the prison yard and uses scripted movement for two warmups and three
-measured passes. Crash recovery may repeat a save. Only this route produces
+the prison yard and sends keyboard input for two warmups and three
+measured passes. Mouse panning belongs to the legacy city test. Neither
+protocol uses a virtual gamepad. A loader already installed in the game
+can still load its own mods when the process starts. Crash recovery may repeat a save. Only this route produces
 a ranked-claim draft. **Results** shows the gate verdict separately from
 completion and console parity. Missing evidence can leave a completed run
 on hold.
@@ -75,12 +82,24 @@ on hold.
   Workbench checks the release and file hashes. For offline use, extract
   the verified VIrage release to `tools/virage-v0.7.2-win-x64/` beside
   Workbench and supply the port's normal runtime files beside its executable.
-  Mothercore builds without their own D3D12Core or SDL3 get a separate
-  copy in `runtimes/`. This leaves the selected build and game unchanged.
+  For Tequila and Mothercore, missing D3D12Core and SDL3 files can also
+  come from `tools/runtime-packages/microsoft.direct3d.d3d12.1.620.2.nupkg`
+  and `tools/runtime-packages/SDL3-3.4.22-win32-x64.zip`. Workbench verifies
+  the cached archives before extraction. Each engine gets its own folder
+  under `runtimes/`. Tequila's cache key includes both the executable and
+  the compiled shaders.
 - **Results** lists local flights and their output folders. For a completed
   flight on a linked assignment's matching build, **Share with bot** sends
   a separate unranked summary. View it privately with `/workbench status`.
   Workbench never auto-sends camera results. A local flight needs no claim.
+
+When compiling [Tequila](https://github.com/recompdev/tequila), Workbench
+builds `larp` with `--locked --bin tequila`. Select `tequila.exe` for a
+local run. Keep its `shader-replace/` folder beside the executable. Workbench
+copies and verifies the shader files when it stages a runtime. A leaderboard position can change and does not identify the
+tested commit. For G3, a missed wait in a Tequila queue report fails the
+measured run even when the warning rounds down to zero. Rounded rates
+cannot replace missing integer counters.
 
 For a local benchmark, select **Single run**, leave the code blank and
 choose both executables. The resulting ZIP stays local. You can also
@@ -141,7 +160,11 @@ Nothing is fetched until Connect + the Transparency Screen are accepted
 Workbench checks the game and build folders for mod files before launching a
 claim. If it finds TrueKeys files or logs, ViceRPF, a leftover camera plug-in
 or extra mod DLLs, it stops and leaves the folders alone. Use a clean install
-for a claim. A local run without a code can still run with a warning.
+for a claim. Local diagnostics can proceed with a warning for old logs.
+Freecam also stops locally when the game folder's
+`amd_fidelityfx_loader_xbox.dll` has a TrueKeys signature or exceeds the
+stock size threshold. Size alone cannot identify a mod. Workbench leaves
+the DLL in place so you can choose a clean installation.
 
 For kit results, Workbench compresses the scrubbed text files shown in Drafts
 and sends that snapshot to `POST /api/v1/drafts/zip`. It never reopens the

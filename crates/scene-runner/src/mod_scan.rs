@@ -125,6 +125,7 @@ pub fn scan_mods_read_only(
         let loader_path = game_dir.join(TRUEKEYS_LOADER_DLL);
         if let Some(reason) = check_loader_dll_signature(&loader_path) {
             report.truekeys_detected = true;
+            report.suspected_truekeys_loader = true;
             report.truekeys_markers.push(reason);
         }
         if let Ok(entries) = std::fs::read_dir(game_dir) {

@@ -2584,7 +2584,7 @@ function Get-DetectedFamily([string]$exeFull, $buildInfoHint = $null) {
     if ($buildInfoHint -and $buildInfoHint.family -in @('larp', 'victory')) { return [string]$buildInfoHint.family }
     $leaf = (Split-Path -Leaf $exeFull).ToLowerInvariant()
     if ($leaf -match 'victory|vertex|qfv') { return 'victory' }
-    if ($leaf -match 'larp|mothercore|kaixabank|bogdy|dagorhir|clancy|oreo|aura|xcl|darner|funk') { return 'larp' }
+    if ($leaf -match 'larp|tequila|mothercore|kaixabank|bogdy|dagorhir|clancy|oreo|aura|xcl|darner|funk') { return 'larp' }
     try {
         $bytes = [IO.File]::ReadAllBytes($exeFull)
         $len = [math]::Min($bytes.Length, 8MB)
@@ -2604,6 +2604,7 @@ function Get-DetectedPrefix([string]$exeFull, [string]$fam, $buildInfoHint = $nu
         }
     }
     $leaf = [IO.Path]::GetFileNameWithoutExtension($exeFull).ToUpperInvariant()
+    if ($leaf -match 'TEQUILA') { return 'LARP' }
     if ($leaf -match 'MOTHERCORE') { return 'MOTHERCORE' }
     if ($leaf -match 'VICTYX') { return 'VICTYX' }
     if ($leaf -match 'VICTORY|QFV') { return 'VICTORY' }
@@ -3548,7 +3549,7 @@ if ($RunCode) {
 
 # Auto-detect runtime dir (dlss/fsr/streamline/SDL3.dll) if not supplied
 if (-not $RuntimeDir) {
-    foreach ($cand in @($exeDir, (Join-Path (Split-Path -Parent $KitRoot) "$BuildName-run"), (Join-Path (Split-Path -Parent $KitRoot) 'mothercore-run'))) {
+    foreach ($cand in @($exeDir, (Join-Path (Split-Path -Parent $KitRoot) "$BuildName-run"))) {
         if ($cand -and (Test-Path -LiteralPath (Join-Path $cand 'SDL3.dll'))) { $RuntimeDir = $cand; break }
     }
 }

@@ -181,8 +181,28 @@ impl FlightResult {
                 format!(
                     "The build lost its GPU device ({code}). See victory.log in the flight folder."
                 )
+            } else if let Some((exit, zone)) = self.envelope.failure.as_ref()
+                .and_then(|f| Some((f.game_exit_code?, f.pass)))
+            {
+                let location = zone.filter(|n| (1..=6).contains(n))
+                    .map(|n| format!(" in zone {n}")).unwrap_or_default();
+                let diagnosis = if exit == 0xC0000005 { " (access violation)" } else { "" };
+                format!("{} exited{location} with 0x{exit:08X}{diagnosis}. See victory.log.", self.build)
             } else if reason.contains("Windows load counters") {
                 "Windows CPU/GPU counters are unavailable. Check Windows performance counters before retrying.".into()
+            } else if self.envelope.status == Virage072Status::Contaminated {
+                let zones = self.envelope.passes.iter().enumerate()
+                    .filter(|(_, p)| p.status == Some(Virage072Status::Contaminated))
+                    .map(|(i, _)| (i + 1).to_string())
+                    .collect::<Vec<_>>();
+                let scope = match zones.len() {
+                    0 => "during capture".to_owned(),
+                    1 => format!("in zone {}", zones[0]),
+                    _ => format!("in zones {}", zones.join(", ")),
+                };
+                format!("Background load exceeded the limit {scope}. Pause other work and retry the flight.")
+            } else if reason.trim().is_empty() {
+                "See run.json and victory.log in the flight folder.".to_owned()
             } else {
                 reason
             }
@@ -264,6 +284,17 @@ impl Flight {
         profile: &str,
         log: &mut impl FnMut(String),
     ) -> Result<Self, String> {
+        Self::prepare_for_run(home, exe, settings, profile, false, log)
+    }
+
+    pub fn prepare_for_run(
+        home: &Path,
+        exe: &Path,
+        settings: &Settings,
+        profile: &str,
+        claimed: bool,
+        log: &mut impl FnMut(String),
+    ) -> Result<Self, String> {
         let console = match profile {
             "series-s" => "S",
             "series-x" => "X",
@@ -281,19 +312,26 @@ impl Flight {
             .ok_or("Invalid build name")?
             .to_ascii_lowercase();
         // Use the port's normal plugin interface only. Unsupported builds must not spawn an unrelated scene.
-        let prefix=match build.as_str(){
-            "mothercore"=>"MOTHERCORE_",
-            "larp"|"minixs"=>"LARP_",
-            "victory"=>"VICTORY_",
-            "kelvaroq"=>"KELVAROQ_",
-            _=>return Err(format!("No VIrage adapter for {build}. Select Mothercore, MiniXS, LARP, Victory or Kelvaroq.")),
+        let prefix = match build.as_str() {
+            "mothercore" => "MOTHERCORE_",
+            "larp" | "minixs" | "tequila" => "LARP_",
+            "victory" => "VICTORY_",
+            "kelvaroq" => "KELVAROQ_",
+            _ => return Err(format!(
+                "No VIrage adapter for {build}. Select Tequila, Mothercore, MiniXS, LARP, Victory or Kelvaroq."
+            )),
         };
-        let exe = crate::runtime::prepare_build_runtime(
+        crate::runtime::check_folders(&game, exe, claimed, true, log)?;
+        let staged = crate::runtime::prepare_build_runtime(
             home,
             exe,
             settings.tool_downloads_enabled(),
             log,
         )?;
+        if staged != exe {
+            crate::runtime::check_folders(&game, &staged, claimed, true, log)?;
+        }
+        let exe = staged;
         let tools = install(home, settings.tool_downloads_enabled(), log)?;
         verify_windows_counters()?;
         let dir = home
@@ -303,7 +341,7 @@ impl Flight {
         fs::create_dir_all(&cache).map_err(|e| e.to_string())?;
         fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let mut mods = None;
-        if build == "mothercore" {
+        if matches!(build.as_str(), "mothercore" | "tequila") {
             let folder = exe.parent().unwrap().join("mods");
             fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
             if folder.join("virage.dll").exists() {
@@ -354,6 +392,8 @@ impl Flight {
                 "VICTORY_",
                 "KELVAROQ_",
                 "LARP_",
+                "TEQUILA_",
+                "VODKA_",
                 "MOTHERCORE_",
                 "ACTIVITY_",
                 "DISCORD_",
@@ -479,6 +519,30 @@ mod tests {
         report["launch"]["mods_dir"]["present"] = serde_json::json!(["unrelated.dll"]);
         cleanup_loader(tmp.path(), &report, &hash).unwrap();
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn game_exit_names_the_selected_build_and_failing_zone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let raw = tmp.path().join("raw");
+        fs::create_dir(&raw).unwrap();
+        let flight = Flight {
+            command: Command::new("unused"),
+            dir: tmp.path().to_owned(),
+            build: "tequila".into(),
+            console: "S".into(),
+        };
+        for code in [3221225477_i64, -1073741819] {
+            let report = serde_json::json!({
+                "status":"failed","track_sha256":VIRAGE_0_7_2_TRACK_SHA256,
+                "reason":"Victory exited during flyover (3221225477)",
+                "failure":{"code":"game_exited","game_exit_code":code,"pass":2}
+            });
+            fs::write(raw.join("run.json"), report.to_string()).unwrap();
+            let label = flight.finish(false).unwrap().label();
+            assert!(label.contains("tequila exited in zone 2 with 0xC0000005 (access violation)"), "{label}");
+            assert!(!label.contains("Victory"));
+        }
     }
 
     #[test]

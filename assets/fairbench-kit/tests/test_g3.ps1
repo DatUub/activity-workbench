@@ -39,6 +39,20 @@ try {
     Write-Fixture 'runtime_pass2.log' $zero
     Write-Fixture 'runtime_pass4.log' ($zero -replace 'waits_passed_unmet','unmet_waits')
     Test-Gate PASS 'Counter alias accepted'
+    $rates = 'queues: waits a present passed unmet per frame: fence 0.00, memory value 0.00 (0 means every held submission ran after what it waited for)'
+    Write-Fixture 'runtime_pass0.log' "WARN $rates"
+    Write-Fixture 'runtime_pass4.log' "INFO $rates"
+    Test-Gate HOLD 'Rounded per-frame rates cannot supply counters' openworld-rtoff forced_submissions
+    Write-Fixture 'runtime_pass4.log' "WARN larp_gpu::queue: $rates"
+    Test-Gate FAIL 'A Tequila warning survives rounding and missing evidence'
+    Write-Fixture 'runtime_pass4.log' ($rates -replace 'fence 0.00','fence 0.01')
+    Test-Gate FAIL 'Nonzero unmet fence rate without level'
+    Write-Fixture 'runtime_pass4.log' ("$zero`n$rates" -replace 'value 0.00','value 1.00')
+    Test-Gate FAIL 'Nonzero unmet memory rate overrules zeros'
+    Write-Fixture 'runtime_pass4.log' ($zero -replace 'forced_submissions=0','forced_submissions=0.01')
+    Test-Gate HOLD 'Decimals cannot supply integer counter evidence' openworld-rtoff forced_submissions
+    Write-Fixture 'runtime_pass4.log' "$zero`nINFO $rates"
+    Test-Gate PASS 'Quiet rate report with full counters, warmup warning excluded'
     Write-Fixture 'metrics_pass3.json' '{}'
     Test-Gate HOLD 'PresentMon missing on one pass' openworld 'PresentMon frames'
     Write-Fixture 'metrics_pass3.json' '{"presentmon":{"validFrames":40,"applicationFramePct":100}}'

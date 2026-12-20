@@ -112,3 +112,78 @@ fn local_preparation_never_downloads_without_opt_in() {
             .contains("Unverified VIrage")
     );
 }
+
+
+#[test]
+fn tequila_is_recognized_offline_and_does_not_reuse_a_different_ports_runtime() {
+    use std::fs;
+    use workbench_core::{flight::Flight, runtime::prepare_build_runtime, Settings};
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let exe = home.join("tequila.exe");
+    let game = home.join("game.exe");
+    fs::write(&exe, b"local tequila test").unwrap();
+    fs::write(&game, b"test game").unwrap();
+    let settings = Settings {
+        game_exe: game.display().to_string(),
+        ..Settings::default()
+    };
+    let mut no_network = |_: String| panic!("No downloads for local work");
+    let missing = Flight::prepare(home, &exe, &settings, "series-s", &mut no_network)
+        .err().unwrap();
+    assert!(missing.contains("shader-replace"), "{missing}");
+    fs::create_dir(home.join("shader-replace")).unwrap();
+    fs::write(home.join("shader-replace/stock.compute.dxil"), b"shader").unwrap();
+    let err = Flight::prepare(home, &exe, &settings, "series-s", &mut no_network)
+        .err().unwrap();
+    assert!(err.contains("D3D12Core.dll"), "{err}");
+    let cache = home.join("tools/runtime-packages");
+    fs::create_dir_all(&cache).unwrap();
+    fs::write(cache.join("microsoft.direct3d.d3d12.1.620.2.nupkg"), b"broken").unwrap();
+    let err = prepare_build_runtime(home, &exe, false, &mut |_| {}).unwrap_err();
+    assert!(err.contains("Cached package verification failed"), "{err}");
+    assert_eq!(fs::read_dir(home.join("runtimes/tequila")).unwrap().count(), 0);
+    fs::create_dir(home.join("D3D12")).unwrap();
+    fs::write(home.join("D3D12/D3D12Core.dll"), b"fixture").unwrap();
+    fs::write(home.join("SDL3.dll"), b"fixture").unwrap();
+    let err = Flight::prepare(home, &exe, &settings, "series-x", &mut no_network)
+        .err().unwrap();
+    assert!(err.contains("VIrage 0.7.2"), "{err}");
+    assert!(!home.join("mods").exists());
+    assert!(!home.join("flights").exists());
+}
+
+#[test]
+fn freecam_checks_the_actual_loader_before_downloading_or_launching() {
+    use std::fs;
+    use workbench_core::{flight::Flight, Settings};
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let exe = home.join("tequila.exe");
+    let game = home.join("game.exe");
+    let loader = home.join("amd_fidelityfx_loader_xbox.dll");
+    fs::write(&exe, b"engine").unwrap();
+    fs::write(&game, b"game").unwrap();
+    let settings = Settings {
+        game_exe: game.display().to_string(),
+        ..Settings::default()
+    };
+    let prepare = |claimed| {
+        Flight::prepare_for_run(home, &exe, &settings, "series-s", claimed, &mut |_| {})
+            .err()
+            .unwrap()
+    };
+    for bytes in [b"truekeys-runtime".to_vec(), vec![0; 65537]] {
+        fs::write(&loader, &bytes).unwrap();
+        for claimed in [true, false] {
+            let reason = prepare(claimed);
+            assert!(reason.contains("TrueKeys") && reason.contains("loader_xbox.dll"), "{reason}");
+            assert!(!home.join("runtimes").exists() && !home.join("flights").exists());
+            assert_eq!(fs::read(&loader).unwrap(), bytes);
+        }
+    }
+    fs::write(&loader, b"stock fixture").unwrap();
+    fs::write(home.join("truekeys-run2.log"), b"old").unwrap();
+    assert!(prepare(true).contains("TrueKeys files or logs"));
+    assert!(prepare(false).contains("shader-replace"));
+}

@@ -10,7 +10,7 @@ use appearance::{
     SURFACE, TEXT, UI,
 };
 pub(super) const RUN_PLAN: &str =
-    "Standard starts in the prison yard with scripted movement. \u{00b7} 2 warmups \u{00b7} 3 measured passes";
+    "Standard starts in the prison yard with keyboard input. \u{00b7} 2 warmups \u{00b7} 3 measured passes";
 
 fn eyebrow<'a>(label: &'static str, c: Color) -> iced::widget::Text<'a> {
     text(label).font(LABEL).size(11).color(c)
@@ -416,7 +416,7 @@ impl AppState {
                     ),
             )
             .push(note(
-                "Six VIrage zones. Share a flight separately from Results.",
+                "VIrage flies six zones through the camera plug-in. Share from Results.",
             ))
             .push(
                 checkbox(self.settings.idle_preflight)
@@ -581,7 +581,7 @@ impl AppState {
         let mut list = stack();
         if n > 0 || count > 0 {
             if self.camera.active {
-                list = list.push(note(self.camera.last_line.clone()).color(accent));
+                list = list.push(note(self.camera.progress()).color(accent));
             } else {
                 list = list.push(note(RUN_PLAN));
             }
