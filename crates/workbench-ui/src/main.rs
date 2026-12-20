@@ -736,6 +736,174 @@ fn assignment_for_fairbench_run(
         .or_else(|| assignments.first().cloned())
 }
 
+/// Single-console letter (`"S"`/`"X"`, trimmed, case-insensitive) for a
+/// spec console value; `None` for `"BOTH"`, empty, or unknown values.
+fn single_console_letter(console: &str) -> Option<String> {
+    match console.trim().to_ascii_uppercase().as_str() {
+        "S" => Some("S".to_string()),
+        "X" => Some("X".to_string()),
+        _ => None,
+    }
+}
+
+/// A stored console value normalized to a valid picker value: `"S"`/`"X"`
+/// pass through (trimmed/uppercased), anything else falls back to `"S"`.
+fn normalized_console_or_s(console: &str) -> String {
+    single_console_letter(console).unwrap_or_else(|| "S".to_string())
+}
+
+/// What a loaded claim (matched by the current run code) dictates for
+/// the runner console. This is the single source of truth shared by
+/// the runner card UI, the draft builder, and FairBench launch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ClaimRunnerConsole {
+    /// The claim sets exactly one console; the runner must use it.
+    Forced(String),
+    /// The matched claim allows both consoles (a literal `"BOTH"` spec,
+    /// or the expanded S+X spec pair sharing one run code): free choice.
+    Both,
+    /// No run code, or no loaded assignment matches it: free choice.
+    NoClaim,
+}
+
+/// Derive the runner-console source for the claim matching `run_code`
+/// among the loaded (expanded) `assignments`. Matching is trimmed and
+/// case-insensitive, so pasting a run code from `/claim` matches even
+/// before the user clicks **Use**. `"BOTH"` is always expanded into
+/// separate S and X specs carrying the same run code
+/// (`expand_assignments`), so a both-consoles claim shows up either as
+/// a literal `"BOTH"` spec or as both letters for one code; both leave
+/// the console a free choice.
+fn claim_runner_console(assignments: &[RunSpec], run_code: &str) -> ClaimRunnerConsole {
+    let current = run_code.trim();
+    if current.is_empty() {
+        return ClaimRunnerConsole::NoClaim;
+    }
+    let (mut seen_s, mut seen_x, mut seen_both, mut seen_unknown, mut matched) =
+        (false, false, false, false, false);
+    for a in assignments
+        .iter()
+        .filter(|a| a.run_code.trim().eq_ignore_ascii_case(current))
+    {
+        matched = true;
+        match a.console.trim().to_ascii_uppercase().as_str() {
+            "S" => seen_s = true,
+            "X" => seen_x = true,
+            "BOTH" => seen_both = true,
+            _ => seen_unknown = true,
+        }
+    }
+    if !matched {
+        ClaimRunnerConsole::NoClaim
+    } else if seen_both || (seen_s && seen_x) {
+        ClaimRunnerConsole::Both
+    } else if seen_unknown {
+        // Unrecognized console on the matched claim: never force.
+        ClaimRunnerConsole::NoClaim
+    } else if seen_s {
+        ClaimRunnerConsole::Forced("S".to_string())
+    } else if seen_x {
+        ClaimRunnerConsole::Forced("X".to_string())
+    } else {
+        ClaimRunnerConsole::NoClaim
+    }
+}
+
+/// The console letter forced by the claim matching `run_code`, if any
+/// (`"S"`/`"X"`); `None` leaves the runner console a free choice.
+fn forced_console_for_run_code(assignments: &[RunSpec], run_code: &str) -> Option<String> {
+    match claim_runner_console(assignments, run_code) {
+        ClaimRunnerConsole::Forced(c) => Some(c),
+        _ => None,
+    }
+}
+
+/// Console fields to store after **Use** loads `spec`: a single-console
+/// spec syncs both the runner console and the draft `console_choice`
+/// to its console; a `"BOTH"`/unknown spec leaves both fields at their
+/// current (normalized) values so the pickers stay usable.
+fn consoles_after_using_assignment(
+    spec: &RunSpec,
+    fairbench_console: &str,
+    console_choice: &str,
+) -> (String, String) {
+    if let Some(c) = single_console_letter(&spec.console) {
+        (c.clone(), c)
+    } else {
+        (
+            normalized_console_or_s(fairbench_console),
+            normalized_console_or_s(console_choice),
+        )
+    }
+}
+
+/// Console fields after the run-code field changes: when the new code
+/// matches a single-console claim, sync both fields to the claim
+/// console; otherwise (no match, both-consoles claim, cleared field)
+/// leave both fields untouched so manual picks are never fought.
+fn sync_consoles_for_run_code(
+    assignments: &[RunSpec],
+    run_code: &str,
+    fairbench_console: &str,
+    console_choice: &str,
+) -> (String, String) {
+    match forced_console_for_run_code(assignments, run_code) {
+        Some(c) => (c.clone(), c),
+        None => (fairbench_console.to_string(), console_choice.to_string()),
+    }
+}
+
+/// FairBench launch profile (`series-s`/`series-x`) for a console
+/// letter; anything other than `"X"` launches Series S, as before.
+fn fairbench_profile_for_console(console: &str) -> &'static str {
+    if single_console_letter(console).as_deref() == Some("X") {
+        "series-x"
+    } else {
+        "series-s"
+    }
+}
+
+/// Human label for a console letter, as shown next to the runner picker.
+fn fairbench_profile_label(console: &str) -> &'static str {
+    match fairbench_profile_for_console(console) {
+        "series-x" => "Series X 4K (series-x)",
+        _ => "Series S 1080p (series-s)",
+    }
+}
+
+/// Read-only badge text for a claim-forced runner console, e.g.
+/// `S — Series S 1080p (series-s) (from claim)`.
+fn forced_console_badge_label(console: &str) -> String {
+    let c = normalized_console_or_s(console);
+    format!("{c} — {} (from claim)", fairbench_profile_label(&c))
+}
+
+/// Effective runner console for a launch: the claim-forced console
+/// when the current run code matches a single-console claim, else the
+/// (normalized) dropdown/manual console.
+fn resolve_fairbench_console(
+    assignments: &[RunSpec],
+    run_code: &str,
+    dropdown_console: &str,
+) -> String {
+    forced_console_for_run_code(assignments, run_code)
+        .unwrap_or_else(|| normalized_console_or_s(dropdown_console))
+}
+
+/// Effective FairBench launch profile: the forced claim console wins
+/// over the dropdown whenever a single-console claim matches.
+fn resolve_fairbench_launch_profile(
+    assignments: &[RunSpec],
+    run_code: &str,
+    dropdown_console: &str,
+) -> &'static str {
+    fairbench_profile_for_console(&resolve_fairbench_console(
+        assignments,
+        run_code,
+        dropdown_console,
+    ))
+}
+
 /// Upper bounds mirroring the kit script's `ValidateRange` attributes
 /// (`-MaxBackgroundCpuPct`/`-MaxBackgroundGpuPct` 0-100,
 /// `-IdleTimeoutSec` 0-3600).
@@ -1375,6 +1543,26 @@ impl AppState {
         }
     }
 
+    /// Runner-console source for the claim matching the current run
+    /// code (see the free `claim_runner_console` helper).
+    fn current_claim_runner_console(&self) -> ClaimRunnerConsole {
+        claim_runner_console(&self.assignments, &self.run_code)
+    }
+
+    /// Console letter forced by the claim matching the current run
+    /// code, if any; the thing sets it itself, the user does not pick.
+    fn forced_runner_console(&self) -> Option<String> {
+        forced_console_for_run_code(&self.assignments, &self.run_code)
+    }
+
+    /// Console a draft build must use: the claim-forced console when
+    /// one matches the current run code, else the draft picker's
+    /// `console_choice` as-is.
+    fn effective_draft_console(&self) -> String {
+        self.forced_runner_console()
+            .unwrap_or_else(|| self.console_choice.clone())
+    }
+
     fn effective_kit_path(&self) -> Option<PathBuf> {
         if let Some(o) = &self.settings.kit_path_override {
             let t = o.trim();
@@ -1559,11 +1747,27 @@ impl AppState {
                 return Task::none();
             }
         };
-        let profile: &'static str = if self.fairbench_console == "X" {
-            "series-x"
-        } else {
-            "series-s"
-        };
+        // A single-console claim matching the loaded run code forces
+        // the launch profile regardless of the dropdown; a both/no
+        // claim leaves the dropdown (normalized) in charge.
+        let dropdown_console = normalized_console_or_s(&self.fairbench_console);
+        let effective_console =
+            resolve_fairbench_console(&self.assignments, &self.run_code, &dropdown_console);
+        let profile: &'static str = fairbench_profile_for_console(&effective_console);
+        if let Some(forced) = self.forced_runner_console() {
+            if forced != dropdown_console {
+                self.log(
+                    ToastKind::Warning,
+                    format!(
+                        "runner console forced by claim {}: launching {forced} ({profile}) \
+                         instead of dropdown {dropdown_console}",
+                        self.run_code.trim()
+                    ),
+                );
+            }
+            self.fairbench_console = forced.clone();
+            self.console_choice = forced;
+        }
         if let Ok(mut slot) = self.fairbench_pid.lock() {
             *slot = None;
         }
@@ -1712,7 +1916,7 @@ impl AppState {
         let queue_dir = self.queue.dir.clone();
         let input = PathBuf::from(self.input_path.clone());
         let code = self.run_code.clone();
-        let console = self.console_choice.clone();
+        let console = self.effective_draft_console();
         let crashed = self.crashed;
         let expires_at = self.build_expires_at;
         let include = self.settings.send_screenshots;
@@ -1754,7 +1958,7 @@ impl AppState {
         let queue_dir = self.queue.dir.clone();
         let input = PathBuf::from(self.input_path.clone());
         let code = self.run_code.clone();
-        let console = self.console_choice.clone();
+        let console = self.effective_draft_console();
         let crashed = self.crashed;
         let expires_at = self.build_expires_at;
         let include = self.settings.send_screenshots;
@@ -2084,6 +2288,18 @@ impl AppState {
                     Ok(resp) => {
                         self.assignments_discord = resp.discord_id.clone();
                         self.assignments = expand_assignments(&resp.assignments);
+                        // A run code pasted before Fetch now matches its
+                        // claim: a single-console claim syncs both
+                        // console fields to itself (see the view/launch
+                        // derivation, which uses the same helper).
+                        let (fairbench_console, console_choice) = sync_consoles_for_run_code(
+                            &self.assignments,
+                            &self.run_code,
+                            &self.fairbench_console,
+                            &self.console_choice,
+                        );
+                        self.fairbench_console = fairbench_console;
+                        self.console_choice = console_choice;
                         self.log(
                             ToastKind::Success,
                             format!("loaded {} run spec(s)", self.assignments.len()),
@@ -2233,6 +2449,7 @@ impl AppState {
                         self.input_path = zip_path.clone();
                         if let Some(c) = &profile_console {
                             self.console_choice = c.clone();
+                            self.fairbench_console = c.clone();
                         }
                         // Prefill the run code (and expiry) from the
                         // loaded/active assignment when one matches; the
@@ -2491,6 +2708,19 @@ impl AppState {
             }
             Message::RunCodeChanged(v) => {
                 self.run_code = v;
+                // Pasting/typing a run code that matches a loaded
+                // single-console claim auto-switches both console
+                // fields to the claim console; when the code stops
+                // matching (or is cleared) the fields are left alone
+                // so manual picks are never fought.
+                let (fairbench_console, console_choice) = sync_consoles_for_run_code(
+                    &self.assignments,
+                    &self.run_code,
+                    &self.fairbench_console,
+                    &self.console_choice,
+                );
+                self.fairbench_console = fairbench_console;
+                self.console_choice = console_choice;
                 Task::none()
             }
             Message::ConsoleChoiceChanged(v) => {
@@ -2507,7 +2737,17 @@ impl AppState {
             }
             Message::UseAssignment(spec) => {
                 self.run_code = spec.run_code.clone();
-                self.console_choice = spec.console.clone();
+                // Single-console spec: the claim sets the console, so
+                // sync the runner console and the draft choice to it.
+                // BOTH spec: leave both fields (normalized) so the
+                // pickers remain the user's choice.
+                let (fairbench_console, console_choice) = consoles_after_using_assignment(
+                    &spec,
+                    &self.fairbench_console,
+                    &self.console_choice,
+                );
+                self.fairbench_console = fairbench_console;
+                self.console_choice = console_choice;
                 self.build_expires_at = Some(spec.expires_at);
                 self.log(
                     ToastKind::Info,
@@ -2769,31 +3009,49 @@ impl AppState {
             kit_row = kit_row.push(text(p.display().to_string()).size(12));
         }
         let launch_enabled = kit_found && !self.fairbench_exe.trim().is_empty();
-        let profile_label = if self.fairbench_console == "X" {
-            "Series X 4K (series-x)"
-        } else {
-            "Series S 1080p (series-s)"
+        // Single source of truth for the runner console: a claim
+        // matching the loaded run code forces it (read-only badge);
+        // no claim / a both-consoles claim leaves a manual picker.
+        let claim_console = self.current_claim_runner_console();
+        let forced_console = match &claim_console {
+            ClaimRunnerConsole::Forced(c) => Some(c.clone()),
+            _ => None,
         };
+        let effective_runner_console = forced_console
+            .clone()
+            .unwrap_or_else(|| normalized_console_or_s(&self.fairbench_console));
+        let profile_label = fairbench_profile_label(&effective_runner_console);
+        let mut exe_row = row![
+            text("Executable:"),
+            text_input("C:\\path\\game.exe", &self.fairbench_exe)
+                .on_input(Message::FairbenchExeChanged)
+                .width(Length::Fill),
+            button("Browse...").on_press(Message::BrowseFairbenchExe),
+            text("console:"),
+        ]
+        .spacing(8);
+        if let Some(forced) = &forced_console {
+            exe_row = exe_row.push(badge(
+                &forced_console_badge_label(forced),
+                Color::from_rgb8(35, 95, 55),
+            ));
+        } else {
+            exe_row = exe_row
+                .push(
+                    pick_list(
+                        vec!["S".to_string(), "X".to_string()],
+                        Some(&self.fairbench_console),
+                        Message::FairbenchConsoleChanged,
+                    )
+                    .width(Length::Fixed(80.0)),
+                )
+                .push(text(profile_label).size(12));
+        }
+        let exe_row = exe_row.width(Length::Fill);
         let mut runner = column![
             text("FairBench runner").size(16),
             kit_row,
-            row![
-                text("Executable:"),
-                text_input("C:\\path\\game.exe", &self.fairbench_exe)
-                    .on_input(Message::FairbenchExeChanged)
-                    .width(Length::Fill),
-                button("Browse...").on_press(Message::BrowseFairbenchExe),
-                text("console:"),
-                pick_list(
-                    vec!["S".to_string(), "X".to_string()],
-                    Some(&self.fairbench_console),
-                    Message::FairbenchConsoleChanged,
-                )
-                .width(Length::Fixed(80.0)),
-                text(profile_label).size(12),
-            ]
-            .spacing(8)
-            .width(Length::Fill),
+            exe_row,
             row![
                 checkbox(self.settings.idle_preflight)
                     .label("Idle preflight")
@@ -2827,6 +3085,9 @@ impl AppState {
             .spacing(8),
         ]
         .spacing(8);
+        if matches!(claim_console, ClaimRunnerConsole::Both) {
+            runner = runner.push(text("claim allows both — choose console").size(12));
+        }
         if let Some(sample) = self
             .fairbench_live_telemetry
             .as_ref()
@@ -2864,6 +3125,40 @@ impl AppState {
 
         // Build scrubbed draft card.
         let build_valid = !self.input_path.trim().is_empty() && !self.run_code.trim().is_empty();
+        // Same claim derivation as the runner card: a single-console
+        // claim matching the run code pins the draft console too
+        // (read-only badge, value synced by Use/paste/Fetch); a
+        // both/no claim keeps the manual draft picker.
+        let mut draft_code_row = row![
+            text("run code AV-...:"),
+            text_input("AV-XXXXXX", &self.run_code)
+                .on_input(Message::RunCodeChanged)
+                .width(Length::Fixed(160.0)),
+            text("console:"),
+        ]
+        .spacing(8);
+        if let Some(forced) = &forced_console {
+            draft_code_row = draft_code_row.push(badge(
+                &forced_console_badge_label(forced),
+                Color::from_rgb8(35, 95, 55),
+            ));
+        } else {
+            draft_code_row = draft_code_row.push(
+                pick_list(
+                    vec!["S".to_string(), "X".to_string()],
+                    Some(&self.console_choice),
+                    Message::ConsoleChoiceChanged,
+                )
+                .width(Length::Fixed(80.0)),
+            );
+        }
+        let draft_code_row = draft_code_row
+            .push(
+                checkbox(self.crashed)
+                    .label("crashed run (failed_runs)")
+                    .on_toggle(Message::CrashedChanged),
+            )
+            .width(Length::Fill);
         let mut builder = column![
             text("Build scrubbed draft").size(16),
             row![
@@ -2880,23 +3175,7 @@ impl AppState {
                 text("(or drag and drop a folder/ZIP)").size(12),
             ]
             .spacing(8),
-            row![
-                text("run code AV-...:"),
-                text_input("AV-XXXXXX", &self.run_code)
-                    .on_input(Message::RunCodeChanged)
-                    .width(Length::Fixed(160.0)),
-                text("console:"),
-                pick_list(
-                    vec!["S".to_string(), "X".to_string()],
-                    Some(&self.console_choice),
-                    Message::ConsoleChoiceChanged,
-                )
-                .width(Length::Fixed(80.0)),
-                checkbox(self.crashed)
-                    .label("crashed run (failed_runs)")
-                    .on_toggle(Message::CrashedChanged),
-            ]
-            .spacing(8),
+            draft_code_row,
         ]
         .spacing(8);
         if let Some(exp) = self.build_expires_at {
@@ -3964,6 +4243,220 @@ mod tests {
         assert!(assignment_for_fairbench_run(&both, "X", "AV-MANUAL1").is_none());
         // Nothing loaded.
         assert!(assignment_for_fairbench_run(&[], "S", "").is_none());
+    }
+
+    #[test]
+    fn forced_console_single_console_claim_forces_s_and_x() {
+        let assignments = vec![spec("AV-SSSS", "S"), spec("AV-XXXX", "X")];
+        assert_eq!(
+            forced_console_for_run_code(&assignments, "AV-SSSS").as_deref(),
+            Some("S")
+        );
+        assert_eq!(
+            forced_console_for_run_code(&assignments, "AV-XXXX").as_deref(),
+            Some("X")
+        );
+        assert_eq!(
+            claim_runner_console(&assignments, "AV-XXXX"),
+            ClaimRunnerConsole::Forced("X".to_string())
+        );
+        // Pasting a run code (trimmed, case-insensitive) also matches.
+        assert_eq!(
+            forced_console_for_run_code(&assignments, "  av-xxxx ").as_deref(),
+            Some("X")
+        );
+        assert_eq!(
+            forced_console_badge_label("S"),
+            "S — Series S 1080p (series-s) (from claim)"
+        );
+        assert_eq!(
+            forced_console_badge_label("X"),
+            "X — Series X 4K (series-x) (from claim)"
+        );
+    }
+
+    #[test]
+    fn forced_console_both_claim_leaves_free_choice() {
+        // Literal BOTH spec (unexpanded).
+        let literal = vec![spec("AV-BOTH1", "BOTH")];
+        assert_eq!(forced_console_for_run_code(&literal, "AV-BOTH1"), None);
+        assert_eq!(
+            claim_runner_console(&literal, "AV-BOTH1"),
+            ClaimRunnerConsole::Both
+        );
+        // Expanded BOTH: separate S and X specs sharing one run code.
+        let expanded = vec![spec("AV-BOTH1", "S"), spec("AV-BOTH1", "X")];
+        assert_eq!(forced_console_for_run_code(&expanded, "av-both1"), None);
+        assert_eq!(
+            claim_runner_console(&expanded, "AV-BOTH1"),
+            ClaimRunnerConsole::Both
+        );
+    }
+
+    #[test]
+    fn forced_console_no_match_or_empty_code_leaves_free_choice() {
+        let assignments = vec![spec("AV-XXXX", "X")];
+        assert_eq!(
+            forced_console_for_run_code(&assignments, "AV-UNKNOWN"),
+            None
+        );
+        assert_eq!(
+            claim_runner_console(&assignments, "AV-UNKNOWN"),
+            ClaimRunnerConsole::NoClaim
+        );
+        assert_eq!(forced_console_for_run_code(&assignments, ""), None);
+        assert_eq!(forced_console_for_run_code(&assignments, "   "), None);
+        assert_eq!(forced_console_for_run_code(&[], "AV-XXXX"), None);
+        assert_eq!(
+            claim_runner_console(&[], "AV-XXXX"),
+            ClaimRunnerConsole::NoClaim
+        );
+    }
+
+    #[test]
+    fn consoles_after_using_assignment_syncs_single_and_leaves_both() {
+        // Single-console spec syncs runner + draft to the claim console.
+        assert_eq!(
+            consoles_after_using_assignment(&spec("AV-XXXX", "X"), "S", "S"),
+            ("X".to_string(), "X".to_string())
+        );
+        assert_eq!(
+            consoles_after_using_assignment(&spec("AV-SSSS", " s "), "X", "X"),
+            ("S".to_string(), "S".to_string())
+        );
+        // BOTH spec leaves the current picks (normalized) usable.
+        assert_eq!(
+            consoles_after_using_assignment(&spec("AV-BOTH1", "BOTH"), "X", "X"),
+            ("X".to_string(), "X".to_string())
+        );
+        assert_eq!(
+            consoles_after_using_assignment(&spec("AV-BOTH1", "both"), "bogus", ""),
+            ("S".to_string(), "S".to_string())
+        );
+    }
+
+    #[test]
+    fn sync_consoles_for_pasted_run_code_only_when_single_claim_matches() {
+        let assignments = vec![spec("AV-SSSS", "S"), spec("AV-XXXX", "X")];
+        // Paste of an X-claim run code auto-switches both fields.
+        assert_eq!(
+            sync_consoles_for_run_code(&assignments, " av-xxxx ", "S", "S"),
+            ("X".to_string(), "X".to_string())
+        );
+        // Stops matching / cleared: manual picks are left alone.
+        assert_eq!(
+            sync_consoles_for_run_code(&assignments, "AV-UNKNOWN", "S", "S"),
+            ("S".to_string(), "S".to_string())
+        );
+        assert_eq!(
+            sync_consoles_for_run_code(&assignments, "", "X", "S"),
+            ("X".to_string(), "S".to_string())
+        );
+    }
+
+    #[test]
+    fn launch_profile_resolution_uses_forced_console_over_dropdown() {
+        let single_x = vec![spec("AV-XXXX", "X")];
+        assert_eq!(
+            resolve_fairbench_launch_profile(&single_x, "AV-XXXX", "S"),
+            "series-x"
+        );
+        let single_s = vec![spec("AV-SSSS", "S")];
+        assert_eq!(
+            resolve_fairbench_launch_profile(&single_s, "AV-SSSS", "X"),
+            "series-s"
+        );
+        // BOTH-expanded code: the dropdown decides again.
+        let both = vec![spec("AV-BOTH1", "S"), spec("AV-BOTH1", "X")];
+        assert_eq!(
+            resolve_fairbench_launch_profile(&both, "AV-BOTH1", "X"),
+            "series-x"
+        );
+        assert_eq!(
+            resolve_fairbench_launch_profile(&both, "AV-BOTH1", "S"),
+            "series-s"
+        );
+        // No claim: dropdown as before.
+        assert_eq!(
+            resolve_fairbench_launch_profile(&single_x, "AV-MANUAL", "X"),
+            "series-x"
+        );
+        assert_eq!(resolve_fairbench_launch_profile(&[], "", "S"), "series-s");
+        assert_eq!(resolve_fairbench_console(&single_x, "AV-XXXX", "S"), "X");
+    }
+
+    #[test]
+    fn use_assignment_message_syncs_runner_and_draft_consoles() {
+        let dir = temp_log_test_dir("useassignment");
+        let log_path = dir.join("logs").join("workbench.log");
+        let (mut state, _task) = AppState::boot_with_log_path(log_path);
+        state.assignments = vec![spec("AV-SSSS", "S"), spec("AV-XXXX", "X")];
+        state.fairbench_console = "S".to_string();
+        state.console_choice = "S".to_string();
+
+        let _ = state.update(Message::UseAssignment(spec("AV-XXXX", "X")));
+        assert_eq!(state.run_code, "AV-XXXX");
+        assert_eq!(state.fairbench_console, "X");
+        assert_eq!(state.console_choice, "X");
+        assert_eq!(state.build_expires_at, Some(4102444800));
+
+        // BOTH spec leaves both fields at their current picks.
+        let _ = state.update(Message::UseAssignment(spec("AV-BOTH1", "BOTH")));
+        assert_eq!(state.run_code, "AV-BOTH1");
+        assert_eq!(state.fairbench_console, "X");
+        assert_eq!(state.console_choice, "X");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_code_changed_message_paste_autosyncs_and_clear_leaves_manual() {
+        let dir = temp_log_test_dir("pastecode");
+        let log_path = dir.join("logs").join("workbench.log");
+        let (mut state, _task) = AppState::boot_with_log_path(log_path);
+        state.assignments = vec![spec("AV-SSSS", "S"), spec("AV-XXXX", "X")];
+        state.fairbench_console = "S".to_string();
+        state.console_choice = "S".to_string();
+
+        // Pasted X-claim code (lowercase, padded) auto-switches both.
+        let _ = state.update(Message::RunCodeChanged(" av-xxxx ".to_string()));
+        assert_eq!(state.fairbench_console, "X");
+        assert_eq!(state.console_choice, "X");
+
+        // Code stops matching: fields are not rewritten.
+        let _ = state.update(Message::RunCodeChanged("AV-UNKNOWN".to_string()));
+        assert_eq!(state.fairbench_console, "X");
+        assert_eq!(state.console_choice, "X");
+
+        // Manual pick returns for the no-claim code...
+        let _ = state.update(Message::FairbenchConsoleChanged("S".to_string()));
+        assert_eq!(state.fairbench_console, "S");
+        // ...and clearing the code does not fight it.
+        let _ = state.update(Message::RunCodeChanged(String::new()));
+        assert_eq!(state.fairbench_console, "S");
+        assert_eq!(state.console_choice, "X");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_code_changed_message_both_expanded_code_leaves_free_choice() {
+        let dir = temp_log_test_dir("bothcode");
+        let log_path = dir.join("logs").join("workbench.log");
+        let (mut state, _task) = AppState::boot_with_log_path(log_path);
+        // BOTH claim expanded into S+X specs sharing one run code.
+        state.assignments = vec![spec("AV-BOTH1", "S"), spec("AV-BOTH1", "X")];
+        state.fairbench_console = "X".to_string();
+        state.console_choice = "X".to_string();
+
+        let _ = state.update(Message::RunCodeChanged("AV-BOTH1".to_string()));
+        // Free choice: the manual X pick is preserved, not forced to S.
+        assert_eq!(state.fairbench_console, "X");
+        assert_eq!(state.console_choice, "X");
+        assert_eq!(state.forced_runner_console(), None);
+        assert_eq!(
+            state.current_claim_runner_console(),
+            ClaimRunnerConsole::Both
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
