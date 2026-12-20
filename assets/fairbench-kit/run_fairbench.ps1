@@ -893,7 +893,7 @@ function Write-ResultsScreenArtifacts {
         Write-Host "  amd-smi skipped (not elevated): VRAM total falls back to registry/CIM"
     }
     if (-not $gpuMemMb -and $amdSmiPresent -and (Test-FairBenchElevated)) {
-        $amdOut = [IO.Path]::GetTempFileName(); $amdErr = [IO.Path]::GetTempFileName(); $amdProc = $null
+        $amdCacheDir = Join-Path $KitRoot 'cache'; New-Item -ItemType Directory -Force -Path $amdCacheDir | Out-Null; $amdTag = [Guid]::NewGuid().ToString('N').Substring(0, 8); $amdOut = Join-Path $amdCacheDir "amd-smi-out-$PID-$amdTag.txt"; $amdErr = Join-Path $amdCacheDir "amd-smi-err-$PID-$amdTag.txt"; $amdProc = $null
         try {
             $amdProc = Start-Process -FilePath (Get-Command amd-smi).Path -ArgumentList @('metric', '--gpu', '0', '--mem-usage', '--json') -NoNewWindow -PassThru -RedirectStandardOutput $amdOut -RedirectStandardError $amdErr -ErrorAction Stop
             if ($amdProc.WaitForExit(2000)) {
@@ -3443,7 +3443,7 @@ $runLogsDir = Join-Path $runDir 'logs'
 $outDir = Join-Path $KitRoot 'out'
 $zipsDir = Join-Path $KitRoot 'zips'
 $failedRunsDir = Join-Path $KitRoot 'failed_runs'
-$tempLatestDir = Join-Path $env:TEMP 'fairbench-latest'
+$latestDir = Join-Path $KitRoot 'latest'
 New-Item -ItemType Directory -Force -Path $runDir, $runLogsDir | Out-Null
 
 $fullLogPath = Join-Path $runLogsDir 'runtime_full.log'
@@ -4305,7 +4305,7 @@ finally {
     $isPublishable = ($overallStatus -eq 'COMPLETED' -and $allScheduledCompleted)
     # Owner ruling 2026-12-19: a crash is a result. A CRASHED run (one of the
     # reasons a pass aborts) still becomes a normal result ZIP through the same
-    # atomic delivery path (out, zips, temp latest, optional StudioZipDir, .ready).
+    # atomic delivery path (out, zips, latest, optional StudioZipDir, .ready).
     # An out-of-memory run (memory watchdog stopped the build) is delivered the
     # same way: OUT-OF-MEMORY.json is its result, with no probe or retry after it.
     $isCrashResult = ($failureKind -eq 'CRASHED')
@@ -4543,13 +4543,13 @@ finally {
     #    OUT_OF_MEMORY run (watchdog stopped the build) -> the same normal result ZIP delivery.
     #    Other CANCELLED / broken runs -> archive logs & forensics to failed_runs\<run_id>\, NO zip/.ready in Luna watch dirs.
     if ($deliverResultZip) {
-        New-Item -ItemType Directory -Force -Path $outDir, $zipsDir, $tempLatestDir | Out-Null
+        New-Item -ItemType Directory -Force -Path $outDir, $zipsDir, $latestDir, (Join-Path $KitRoot 'cache') | Out-Null
         Add-Type -AssemblyName System.IO.Compression.FileSystem
-        $stageZipDir = Join-Path $env:TEMP "fairbench_stage_$runId"
+        $stageZipDir = Join-Path $KitRoot "cache\fairbench_stage_$runId"
         $tmpZip = Join-Path $outDir "$runId.zip.tmp"
         $finalOutZip = Join-Path $outDir $zipFileName
         $finalStudioZip = Join-Path $zipsDir $zipFileName
-        $finalTempZip = Join-Path $tempLatestDir $zipFileName
+        $finalLatestZip = Join-Path $latestDir $zipFileName
 
         # Stage result artifacts excluding staging data_pass* directories and huge
         # dumps, then zip with the Gap 3 JPEG shrink loop. Screenshots and contact
@@ -4573,7 +4573,7 @@ finally {
             Write-Output "FAIRBENCH_SCRUB_FAILED=$runId"
         } else {
             Copy-AtomicFile $finalOutZip $finalStudioZip
-            Copy-AtomicFile $finalOutZip $finalTempZip
+            Copy-AtomicFile $finalOutZip $finalLatestZip
             if ($StudioZipDir) {
                 Copy-AtomicFile $finalOutZip (Join-Path $StudioZipDir $zipFileName)
             }
@@ -4651,7 +4651,7 @@ finally {
                 measuredPasses = @($saveMap | Where-Object { $_.measured } | ForEach-Object { $_.name })
                 zipPath       = $finalOutZip
                 studioZipPath = $finalStudioZip
-                tempZipPath   = $finalTempZip
+                tempZipPath   = $finalLatestZip
                 sha256        = $zipSha
                 sizeBytes     = $zipLen
                 overallStatus = $overallStatus
@@ -4722,7 +4722,7 @@ finally {
         } catch { }
 
         Write-Host "Run CANCELLED ($failureKind). Audit logs: $failedRunDir" -ForegroundColor Red
-        Write-Host "No .zip or .ready placed in out\, zips\ or %TEMP%\fairbench-latest." -ForegroundColor Yellow
+        Write-Host "No .zip or .ready placed in out\, zips\ or latest\." -ForegroundColor Yellow
         Write-Output "FAIRBENCH_CANCELLED=$failedRunDir"
     }
 }

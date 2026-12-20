@@ -36,6 +36,7 @@ param(
 
 $ErrorActionPreference = 'Continue'
 $Inv = [Globalization.CultureInfo]::InvariantCulture
+$script:KitRoot = $PSScriptRoot
 
 function Test-Elevated {
     try {
@@ -106,8 +107,11 @@ function Get-Percentile([double[]]$sorted, [double]$q) {
 }
 
 function Invoke-CaptureWithTimeout([string]$FilePath, [string[]]$Arguments, [int]$TimeoutMs = 2000) {
-    $outFile = [System.IO.Path]::GetTempFileName()
-    $errFile = [System.IO.Path]::GetTempFileName()
+    $captureCacheDir = Join-Path $script:KitRoot 'cache'
+    New-Item -ItemType Directory -Force -Path $captureCacheDir | Out-Null
+    $captureTag = [Guid]::NewGuid().ToString('N')
+    $outFile = Join-Path $captureCacheDir "capture-out-$PID-$captureTag.txt"
+    $errFile = Join-Path $captureCacheDir "capture-err-$PID-$captureTag.txt"
     $proc = $null
     try {
         $proc = Start-Process -FilePath $FilePath -ArgumentList $Arguments -NoNewWindow -PassThru -RedirectStandardOutput $outFile -RedirectStandardError $errFile -ErrorAction Stop

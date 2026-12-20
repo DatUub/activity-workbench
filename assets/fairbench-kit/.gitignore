@@ -3,5 +3,6 @@ out/
 logs/
 failed_runs/
 zips/
+latest/
 cache/
 *.zip.tmp

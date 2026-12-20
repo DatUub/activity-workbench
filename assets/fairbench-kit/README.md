@@ -49,6 +49,10 @@ official schedule. The legacy 4-pass schedule stays selectable for comparison ru
   (flushed `logs\runtime_full.log`, `logs\runtime_pass<N>.log`, `pass<N>_status.json`,
   `crash_report.json`, `run_summary.json`, `fair.json`, `gate_receipt.json`, `CANCELLED.json`, etc.).
 
+Runtime layout (portable): everything runtime stays inside the kit folder - `logs\`, `out\`,
+`zips\`, `latest\` (latest result zip mirror), `cache\` (staging, safe to delete),
+`failed_runs\`, and `saves\`. Production scripts write nothing to `%TEMP%` or `%APPDATA%`.
+
 ## Quick Start
 
 Run from an **Administrator** PowerShell (required for Intel PresentMon ETW frame capture; pass
@@ -379,7 +383,7 @@ with `failureKind` and `stoppedAtPass`).
 **Crash is a result (owner ruling 2026-12-19).** When the run stops because of a crash
 (`failureKind: "CRASHED"`), `finally` builds the normal result archive through the same atomic
 path as a clean run: `out\<run_id>.zip.tmp` -> `out\fairbench_<build>_<commit>_<profile>.zip`,
-scrub, mirror to `zips\`, `%TEMP%\fairbench-latest\` and `-StudioZipDir` when set, write
+scrub, mirror to `zips\`, `latest\` and `-StudioZipDir` when set, write
 `out\<run_id>.ready` (with `failureKind` and `crashedResult: true`), and print
 `FAIRBENCH_ZIP=<full_path>`. The ZIP contains the crash report, pass statuses and summary so the
 result is inspectable without a separate folder.
@@ -393,7 +397,7 @@ use this one delivery path.
 
 Any other cancellation (hang/timeout, setup failure, incomplete pass set) is fail-closed: the full
 audit set is copied to `failed_runs\<run_id>\`, no `.zip` or `.ready` is written into `out\`,
-`zips\`, `%TEMP%\fairbench-latest\` or `-StudioZipDir` (prior clean ZIPs are left untouched), and
+`zips\`, `latest\` or `-StudioZipDir` (prior clean ZIPs are left untouched), and
 the run prints `FAIRBENCH_CANCELLED=<failed_runs path>`.
 
 A clean run completes with **every scheduled pass at `COMPLETED` and `consoleValuesHeld=true`**.

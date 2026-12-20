@@ -691,7 +691,9 @@ $botLimitBytes = 32MB
 $acceptedCandidate = $null
 $acceptedError = $null
 $workId = "official_$PID`_$([Guid]::NewGuid().ToString('N').Substring(0, 8))"
-$workRoot = Join-Path $env:TEMP $workId
+$workCacheDir = Join-Path $script:KitRoot 'cache'
+New-Item -ItemType Directory -Force -Path $workCacheDir | Out-Null
+$workRoot = Join-Path $workCacheDir $workId
 
 try {
     for ($stepIdx = 0; $stepIdx -lt $steps.Count; $stepIdx++) {
