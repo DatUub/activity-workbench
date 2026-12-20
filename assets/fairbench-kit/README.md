@@ -36,7 +36,10 @@ official schedule. The legacy 4-pass schedule stays selectable for comparison ru
   `<run_id>.ready` markers. Written when all scheduled passes complete cleanly with
   `consoleValuesHeld=true`, when a run crashes (`failureKind: "CRASHED"`), and when the memory
   watchdog stops a build (`failureKind: "out_of_memory"`): a crash and an out-of-memory stop are
-  both results and are delivered as normal ZIPs. The ZIP carries `crash_report.json`, per-pass
+  both results and are delivered as normal ZIPs, with `publishable=false` in the marker. A
+  completed run with dropped or skipped-draw shortcut evidence also delivers here, with
+  `publishable=false`; the marker carries `publishable=true` only when the run is clean on
+  console parity and shortcut draws alike. The ZIP carries `crash_report.json`, per-pass
   statuses, `run_summary.json`, `build-info.json` when a manifest exists, and for an out-of-memory
   stop also `OUT-OF-MEMORY.json`.
 - `zips\` (created at runtime) - Mirrored result ZIP copy for Luna Benchmark Studio
@@ -163,15 +166,29 @@ their pipeline is missing. The last pattern is averaged over every reading in th
 recorded only when the mean reaches 0.05 dropped per frame, with the average and reading counts
 stored on the finding.
 
-What is recorded and what is enforced stays as it was. A cut match is recorded in `fair.json`
-as a `shortcut_or_override` finding and in the pass result as `logCutFindings`, and it appears
-in the parity detail text when parity already fails. A generic cut alone does not flip
-`consoleValuesHeld`. Only the pre-existing downscale and shader-replacement cuts flip it, and
-the G1-G4 plus Item 5 gates keep their own counter rules in `audit_gates.ps1`. The gate receipt
-counts the two newest lines as evidence under G1 without changing any gate status, and
-dropped-per-frame counts remain tolerated evidence under the non-strict drop policy. Three
-FairBench-only cuts remain in the profile configs: resolution downscale below the console
-target, shader replacement active, and frame generation active.
+A cut match is recorded in `fair.json` as a `shortcut_or_override` finding and in the pass
+result as `logCutFindings`, and it appears in the parity detail text when parity already
+fails. A generic cut alone does not flip `consoleValuesHeld`. Only the pre-existing downscale
+and shader-replacement cuts flip it, and the G1-G4 plus Item 5 gates keep their own counter
+rules in `audit_gates.ps1`.
+
+Dropped and skipped draws follow kit 4. Skipped or dropped draws are log cuts, so dropped
+evidence is shortcut evidence, not tolerated evidence: a dropped-per-frame reading (the mean
+reaching the 0.05 averaging threshold, or any single reading at or above it), a dropped count
+above zero, draws skipped while their pipeline is made, or a matching cut finding sets
+`shortcutDrawsFound=true` in `fair.json`, `run_summary.json` and `manifest.json`, with a
+finding recorded when one is not already present. G1 PASS/FAIL is unchanged: the strict
+not-ready, draws-not-run counters and skip warnings still fail G1, and drops alone do not
+flip it. What changes is clean publishability. A completed run with shortcut-draw evidence
+still delivers its normal result ZIP through the delivery branch, but its `.ready` marker
+carries `publishable=false`. `publishable=true` requires a completed run with every scheduled
+pass done, `consoleValuesHeld=true`, and no shortcut-draw evidence. Crash and out-of-memory
+results are delivered the same way as before and are never clean publishable. Trade-off: one
+dropped draw is enough to block clean publishable, so the recorded clancy pass0 reading
+(`dropped per frame: 1 without a host pipeline`, bounded run
+`fairbench_clancy-larp_c20f5e1a_series-s_20261219_023511`) now blocks clean publishable even
+though G1 still passes. Three FairBench-only cuts remain in the profile configs: resolution
+downscale below the console target, shader replacement active, and frame generation active.
 
 ### Memory watchdog
 
@@ -348,7 +365,11 @@ the run prints `FAIRBENCH_CANCELLED=<failed_runs path>`.
 
 A clean run completes with **every scheduled pass at `COMPLETED` and `consoleValuesHeld=true`**.
 That is all five official passes including warm-ups, or all four fairbench passes. Clean runs,
-crash results and out-of-memory results use the same atomic delivery path.
+crash results and out-of-memory results use the same atomic delivery path. The `.ready`
+marker carries `publishable=true` only for a clean run with no dropped or skipped-draw shortcut
+evidence (`shortcutDrawsFound=false`). A completed run with such evidence still delivers its
+normal ZIP, with `publishable=false` in the marker and `shortcutDrawsFound=true` in
+`fair.json`, `run_summary.json` and `manifest.json`.
 
 ## Timeouts, Warm Cache & Dry-Run Options
 

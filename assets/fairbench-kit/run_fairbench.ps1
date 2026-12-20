@@ -2884,6 +2884,8 @@ function Test-ConsoleParity([string]$logText, [switch]$RtLow) {
         # and the pass result. As before, a generic cut alone does not flip
         # consoleValuesHeld: only the downscale and shader-replacement cuts
         # do, and G1 keeps its own counter rules in audit_gates.ps1.
+        # Dropped/skipped draws block clean publishable on a separate axis
+        # (shortcutDrawsFound, computed in the finally leg below).
         $allCuts = if ($script:AllCuts -and $script:AllCuts.Count) { $script:AllCuts } else { $cfg.cuts }
         foreach ($cut in $allCuts) {
             $m = [regex]::Match($logText, $cut.pattern, [Text.RegularExpressions.RegexOptions]::IgnoreCase)
@@ -2922,6 +2924,77 @@ function Test-ConsoleParity([string]$logText, [switch]$RtLow) {
         downscaleDetected = [bool]$downscaleDetected
         shaderReplacementDetected = [bool]$shaderReplacementDetected
         findings = @($findingsList.ToArray())
+    }
+}
+
+function Get-ShortcutDrawEvidence([string]$LogText, $Findings) {
+    # Kit4-aligned dropped/skipped-draw evidence. Per kit 4, skipped or
+    # dropped draws are log cuts (fair.json shortcut findings), so any of
+    # the following blocks clean publishable on its own axis:
+    #   - dropped-per-frame readings whose mean reaches the 0.05 kit4
+    #     averaging threshold, or any single reading at or above it
+    #     (one recorded "dropped per frame: 1" reading is enough),
+    #   - a dropped count above zero (same counter shape audit_gates.ps1
+    #     reads into G1 counts.dropped),
+    #   - draws skipped while their pipeline is made,
+    #   - a matching shortcut_or_override cut finding already recorded.
+    # This never flips consoleValuesHeld; parity and shortcut evidence
+    # stay separate axes. G1 PASS/FAIL is unchanged (audit_gates.ps1).
+    $reasons = New-Object System.Collections.Generic.List[string]
+    $dropFrameVals = New-Object System.Collections.Generic.List[double]
+    $droppedMax = 0L
+    $drawsSkippedCount = 0L
+    $matchSnippet = ''
+    if ($LogText) {
+        $invLocal = [Globalization.CultureInfo]::InvariantCulture
+        foreach ($dm in [regex]::Matches($LogText, 'dropped per frame:\s*([0-9.]+)\s+without a host pipeline', [Text.RegularExpressions.RegexOptions]::IgnoreCase)) {
+            $parsed = 0.0
+            if ([double]::TryParse($dm.Groups[1].Value, [Globalization.NumberStyles]::Float, $invLocal, [ref]$parsed)) {
+                $dropFrameVals.Add($parsed)
+                if (-not $matchSnippet) { $matchSnippet = $dm.Value.Substring(0, [math]::Min(180, $dm.Value.Length)) }
+            }
+        }
+        foreach ($dm in [regex]::Matches($LogText, '(?:pipelines\s+being\s+made[^\r\n]*dropped|(?<!indirect_)dropped)[=:\s]+(\d+)', [Text.RegularExpressions.RegexOptions]::IgnoreCase)) {
+            $parsedLong = 0L
+            if ([long]::TryParse($dm.Groups[1].Value, [Globalization.NumberStyles]::Integer, $invLocal, [ref]$parsedLong)) {
+                if ($parsedLong -gt $droppedMax) { $droppedMax = $parsedLong }
+                if (-not $matchSnippet -and $parsedLong -gt 0) { $matchSnippet = $dm.Value.Substring(0, [math]::Min(180, $dm.Value.Length)) }
+            }
+        }
+        $drawsSkippedCount = @([regex]::Matches($LogText, '(?i)draws skipped while their pipeline is made')).Count
+    }
+    $dropFrameMean = if ($dropFrameVals.Count) { ($dropFrameVals | Measure-Object -Average).Average } else { 0.0 }
+    $dropFrameMax = if ($dropFrameVals.Count) { ($dropFrameVals | Measure-Object -Maximum).Maximum } else { 0.0 }
+    $readingsDropping = @($dropFrameVals | Where-Object { $_ -gt 0 }).Count
+    if ($dropFrameMax -ge 0.05) {
+        $reasons.Add(("dropped per frame evidence (mean={0}, max={1}, readings={2}, dropping={3})" -f [math]::Round($dropFrameMean, 4), $dropFrameMax, $dropFrameVals.Count, $readingsDropping))
+    }
+    if ($droppedMax -gt 0) {
+        $reasons.Add("dropped=$droppedMax")
+        if (-not $matchSnippet) { $matchSnippet = "dropped=$droppedMax" }
+    }
+    if ($drawsSkippedCount -gt 0) {
+        $reasons.Add("draws_skipped_while_pipeline_made=$drawsSkippedCount")
+        if (-not $matchSnippet) { $matchSnippet = 'draws skipped while their pipeline is made' }
+    }
+    $drawCutWhats = @('draws dropped while their pipeline is missing', 'draws skipped while their pipeline is made (missing draws)', 'pipelines dropped while compiling (missing draws)')
+    foreach ($f in @($Findings)) {
+        if ($f -and $f.kind -eq 'shortcut_or_override' -and ([string]$f.what) -in $drawCutWhats) {
+            $reasonText = "cut finding: $($f.what)"
+            if ($reasons -notcontains $reasonText) { $reasons.Add($reasonText) }
+            if (-not $matchSnippet -and $f.match) { $matchSnippet = [string]$f.match }
+        }
+    }
+    return [pscustomobject]@{
+        found               = [bool]($reasons.Count -gt 0)
+        droppedPerFrameMean = [double]$dropFrameMean
+        droppedPerFrameMax  = [double]$dropFrameMax
+        droppedMax          = [long]$droppedMax
+        drawsSkippedCount   = [long]$drawsSkippedCount
+        readings            = [int]$dropFrameVals.Count
+        readingsDropping    = [int]$readingsDropping
+        matchSnippet        = [string]$matchSnippet
+        reasons             = @($reasons.ToArray())
     }
 }
 
@@ -3732,6 +3805,38 @@ finally {
         } catch { }
     }
 
+    # Kit4-aligned shortcut-draw evidence (separate axis from parity):
+    # dropped/skipped draws are log cuts, so they block clean publishable
+    # without flipping consoleValuesHeld or G1. Scanned over the full log
+    # (every pass, matching audit_gates.ps1) plus the parity cut findings.
+    $shortcutLogText = $allLogText
+    try {
+        if ($fullLogPath -and (Test-Path -LiteralPath $fullLogPath)) { $shortcutLogText = [IO.File]::ReadAllText($fullLogPath) }
+    } catch { }
+    $shortcutEvidence = Get-ShortcutDrawEvidence $shortcutLogText $parityFinal.findings
+    $shortcutDrawsFound = [bool]$shortcutEvidence.found
+    if ($shortcutDrawsFound) {
+        Write-Host ("  SHORTCUT_DRAWS_FOUND: {0}; clean publishable blocked (publishable=false), result ZIP delivery unchanged." -f ($shortcutEvidence.reasons -join '; ')) -ForegroundColor Yellow
+        $existingCutWhats = @($findingsList | Where-Object { $_ -and $_.kind -eq 'shortcut_or_override' } | ForEach-Object { [string]$_.what })
+        if (($shortcutEvidence.droppedPerFrameMax -ge 0.05 -or $shortcutEvidence.droppedMax -gt 0) -and ('draws dropped while their pipeline is missing' -notin $existingCutWhats)) {
+            $findingsList.Add([pscustomobject]@{
+                kind              = 'shortcut_or_override'
+                what              = 'draws dropped while their pipeline is missing'
+                match             = [string]$shortcutEvidence.matchSnippet
+                averagePerFrame   = [math]::Round([double]$shortcutEvidence.droppedPerFrameMean, 2)
+                readingsDropping  = [int]$shortcutEvidence.readingsDropping
+                readings          = [int]$shortcutEvidence.readings
+            })
+        }
+        if ($shortcutEvidence.drawsSkippedCount -gt 0 -and ('draws skipped while their pipeline is made (missing draws)' -notin $existingCutWhats)) {
+            $findingsList.Add([pscustomobject]@{
+                kind = 'shortcut_or_override'
+                what = 'draws skipped while their pipeline is made (missing draws)'
+                match = 'draws skipped while their pipeline is made'
+            })
+        }
+    }
+
     $fairObj = New-Object System.Collections.Specialized.OrderedDictionary
     $fairObj['protocol'] = $Protocol
     $fairObj['standard'] = [string]$cfg.standard
@@ -3742,6 +3847,7 @@ finally {
     $fairObj['fps'] = [int]$cfg.frameRate
     $fairObj['frameGeneration'] = $false
     $fairObj['consoleValuesHeld'] = [bool]$held
+    $fairObj['shortcutDrawsFound'] = [bool]$shortcutDrawsFound
     $fairObj['parityUnverified'] = [bool]$parityUnverifiedOnly
     $fairObj['parityMismatch'] = [bool]$parityMismatch
     $fairObj['parityStatus'] = if ($held) { 'PASS' } elseif ($parityUnverifiedOnly) { 'HOLD' } else { 'FAIL' }
@@ -3969,6 +4075,7 @@ finally {
         stoppedAtPass  = $stoppedAtPass
         stopReason     = $stopReason
         consoleValuesHeld = [bool]$held
+        shortcutDrawsFound = [bool]$shortcutDrawsFound
         completedPasses = $completedList
         skippedPasses  = $skippedList
         passes         = $passResults
@@ -4118,11 +4225,16 @@ finally {
     $manifest['ranOnOwnSettings'] = [bool]$script:RanOnOwnSettings
     if ($script:EffectiveRunCode -and -not $NoScreenshots) { $manifest['runCode'] = [string]$script:EffectiveRunCode }
     $manifest['screenshotsIncludedInZip'] = [bool]$script:IncludeScreenshotsEffective
+    $manifest['shortcutDrawsFound'] = [bool]$shortcutDrawsFound
     Write-AtomicJson $manifest (Join-Path $runDir 'manifest.json') 6
     try { Write-ResultsScreenArtifacts } catch { Write-Host "WARNING: results_screen generation failed: $($_.Exception.Message)" -ForegroundColor Yellow }
 
     # 6. Delivery decision:
-    #    COMPLETED (all scheduled passes clean + consoleValuesHeld=true) -> atomic zip.tmp -> zip in out/ + mirrors + .ready.
+    #    COMPLETED (all scheduled passes completed) -> atomic zip.tmp -> zip in out/ + mirrors + .ready.
+    #    The .ready marker carries publishable=true only when that run is also
+    #    clean on both axes: consoleValuesHeld=true and no dropped/skipped-draw
+    #    shortcut evidence. A shortcut-blocked completed run still delivers its
+    #    normal ZIP here (publishable=false); it never falls to failed_runs.
     #    CRASHED run (owner ruling 2026-12-19: a crash is a result) -> the same normal result ZIP delivery.
     #    OUT_OF_MEMORY run (watchdog stopped the build) -> the same normal result ZIP delivery.
     #    Other CANCELLED / broken runs -> archive logs & forensics to failed_runs\<run_id>\, NO zip/.ready in Luna watch dirs.
@@ -4224,6 +4336,11 @@ finally {
 
             $zipSha = (Get-FileHash -LiteralPath $finalOutZip -Algorithm SHA256).Hash
             $zipLen = (Get-Item -LiteralPath $finalOutZip).Length
+            # Clean publishable: completed with every scheduled pass done
+            # ($isPublishable), console parity held, and no dropped/skipped-draw
+            # shortcut evidence. Crash and out-of-memory results are delivered
+            # through this same branch but are never clean publishable.
+            $readyPublishable = [bool]($isPublishable -and $held -and -not $shortcutDrawsFound)
             $readyObj = [ordered]@{
                 runId         = $runId
                 protocol      = $Protocol
@@ -4237,6 +4354,8 @@ finally {
                 failureKind   = $failureKind
                 crashedResult = [bool]$isCrashResult
                 outOfMemoryResult = [bool]$isOomResult
+                publishable = [bool]$readyPublishable
+                shortcutDrawsFound = [bool]$shortcutDrawsFound
                 screenshotsIncludedInZip = [bool]$script:IncludeScreenshotsEffective
                 readyUtc      = ([DateTime]::UtcNow.ToString('o'))
                 officialZipName = $officialResult.officialZipName

@@ -13,7 +13,11 @@
   Gates:
     G1 (Pipelines)    : Cold first-scheduled-pass window ((N being made) > 0)
                         has not_ready_skips=0, draws_and_dispatches_not_run=0,
-                        dropped=0, zero skip warnings. The cold pass is
+                        zero skip warnings. Dropped/skipped draw evidence
+                        (dropped per frame, dropped counts, draws skipped
+                        while their pipeline is made) does not change G1
+                        PASS/FAIL; it blocks clean publishable instead
+                        (kit4-aligned, see logCutPolicy). The cold pass is
                         prologue-warm under official and pass0_prologue
                         under fairbench.
     G2 (RT Geometry)  : All 10s RT lines across passes (RT memory scoped to
@@ -212,11 +216,11 @@ foreach ($pat in $g1SkipWarnPatterns) {
     $hits = [regex]::Matches($combinedLog, "(?im)^.*$pat.*$")
     foreach ($h in $hits) { $g1SkipWarnings += $h.Value.Trim() }
 }
-# 19 Dec log cuts (fair\cuts.json): counted here as recorded evidence only.
+# 19 Dec log cuts (fair\cuts.json): counted here as recorded evidence.
 # They land in fair.json as shortcut_or_override findings and do not by
 # themselves change G1 PASS/FAIL; the counter and skip-warning rules above
-# stand, and dropped-per-frame counts stay tolerated evidence under the
-# non-strict drop policy below.
+# stand. Dropped/skipped draw evidence blocks clean publishable instead
+# (kit4-aligned drop policy below; the runner records shortcutDrawsFound).
 $g1DrawsSkippedMadeCount = @([regex]::Matches($combinedLog, '(?i)draws skipped while their pipeline is made')).Count
 $g1ScreenEffectsLeftOutCount = @([regex]::Matches($combinedLog, '(?i)vignette left out|screen effects left out.*=false')).Count
 
@@ -237,16 +241,18 @@ $maxDropped    = if ($g1DroppedAll.Count) { ($g1DroppedAll | Measure-Object -Max
 $g1CounterHits = $g1NotReadyP0.Count + $g1DrawsNotRunP0List.Count + $g1DroppedP0.Count + $g1DroppedFrameP0.Count
 $g1Status = 'PASS'
 $g1Reasons = @()
-# Owner ruling 2026-12-19: NO strict zero-drop rule. A draw dropped because its
-# pipeline was still being made (dropped per frame / dropped counts) is
-# recorded as tolerated evidence, not a G1 failure. The strict skip/no-wait
-# counts and skip warnings still fail G1.
+# Kit4-aligned drop policy: a draw dropped or skipped because its pipeline
+# was still being made (dropped per frame / dropped counts, or draws
+# skipped while their pipeline is made) is shortcut evidence. Per kit 4
+# those are log cuts (fair.json shortcut findings, fidelity deduction), so
+# they block clean publishable. They do not by themselves flip G1: the
+# strict skip/no-wait counts and skip warnings still fail G1.
 if ($maxNotReady -gt 0 -or $maxSinceStart -gt 0 -or $maxDrawsNR -gt 0 -or $g1SkipWarnings.Count -gt 0) {
     $g1Status = 'FAIL'
     if ($maxNotReady -gt 0 -or $maxSinceStart -gt 0) { $g1Reasons += "not_ready_skips=$maxNotReady (since_start=$maxSinceStart)" }
     if ($maxDrawsNR -gt 0) { $g1Reasons += "draws_and_dispatches_not_run=$maxDrawsNR" }
     if ($g1SkipWarnings.Count -gt 0) { $g1Reasons += "skip_warnings=$($g1SkipWarnings.Count)" }
-    if ($maxDropFrame -gt 0 -or $maxDropped -gt 0) { $g1Reasons += "drops tolerated (non-strict zero-drop): dropped_per_frame_max=$maxDropFrame dropped=$maxDropped" }
+    if ($maxDropFrame -gt 0 -or $maxDropped -gt 0) { $g1Reasons += "dropped evidence blocks clean publishable (kit4-aligned): dropped_per_frame_max=$maxDropFrame dropped=$maxDropped" }
 } elseif (-not $p0Text -or $g1CounterHits -eq 0) {
     $g1Status = 'HOLD'
     $g1Reasons += "no G1 counter receipt emitted in $coldScopeName"
@@ -257,7 +263,7 @@ if ($maxNotReady -gt 0 -or $maxSinceStart -gt 0 -or $maxDrawsNR -gt 0 -or $g1Ski
     $g1Status = 'HOLD'
     $g1Reasons += "cold $coldScopeName (N being made > 0) window not observed"
 } else {
-    $g1Reasons += "cold ${coldScopeName} being_made_max=$beingMadeMaxP0, not_ready_skips=0, draws_not_run=0, warnings=0, dropped_per_frame_max=$maxDropFrame (tolerated, non-strict zero-drop), dropped=$maxDropped"
+    $g1Reasons += "cold ${coldScopeName} being_made_max=$beingMadeMaxP0, not_ready_skips=0, draws_not_run=0, warnings=0, dropped_per_frame_max=$maxDropFrame (dropped/skipped evidence blocks clean publishable), dropped=$maxDropped"
 }
 
 $g1 = [ordered]@{
@@ -267,8 +273,8 @@ $g1 = [ordered]@{
     coldWipeApplicable    = $coldWipeApplicable
     coldPass0Window       = $p0ColdWindowObserved
     coldPass0BeingMadeMax = $beingMadeMaxP0
-    dropPolicy            = 'non-strict (drops tolerated per owner ruling 2026-12-19)'
-    logCutPolicy          = '19 Dec cuts are recorded in fair.json findings; they do not by themselves change G1 PASS/FAIL'
+    dropPolicy            = 'kit4-aligned: dropped/skipped draws are shortcut evidence (see logCutPolicy)'
+    logCutPolicy          = '19 Dec cuts are recorded in fair.json findings; dropped/skipped draw evidence does not by itself change G1 PASS/FAIL but blocks clean publishable (shortcutDrawsFound=true, publishable=false)'
     counts                = [ordered]@{
         not_ready_skips              = $maxNotReady
         since_start_max              = $maxSinceStart
