@@ -522,7 +522,7 @@ fn parse_pass(entry: &Value) -> Option<Virage072Pass> {
     };
     Some(Virage072Pass {
         index: uint(obj, &["index", "pass", "pass_index"]),
-        name: text(obj, &["name", "pass_name"]),
+        name: text(obj, &["part", "name", "pass_name"]),
         status: text(obj, &["status"]).map(|s| Virage072Status::from(s.as_str())),
         avg_fps: pick_num(&["avg_fps", "fps_mean", "mean_fps", "fps_avg", "mean"]),
         low_1pct_avg_fps: pick_num(&[
@@ -586,7 +586,11 @@ pub fn parse_virage072_frames_csv(csv_text: &str) -> Option<Virage072FramesSumma
     let col = INTERVAL_COLUMNS
         .iter()
         .find_map(|name| headers.iter().position(|h| h == name))?;
-    let mut samples = Vec::new();
+    // VIrage computes the aggregate from the dominant swap chain. Keep the
+    // first chain in case of ties, matching its capture_summary.
+    let chain_col = headers.iter().position(|h| h == "swap_chain");
+    let mut by_chain = std::collections::HashMap::new();
+    let mut streams: Vec<Vec<f64>> = Vec::new();
     for line in lines {
         if line.trim().is_empty() {
             continue;
@@ -596,10 +600,22 @@ pub fn parse_virage072_frames_csv(csv_text: &str) -> Option<Virage072FramesSumma
             continue;
         };
         let cell = cell.trim().trim_matches('"');
-        if let Ok(v) = cell.parse::<f64>() {
-            samples.push(v);
-        }
+        let Ok(v) = cell.parse::<f64>() else { continue };
+        if !v.is_finite() || v <= 0.0 { continue; }
+        let chain = match chain_col {
+            Some(i) => match cells.get(i).map(|s| s.trim().trim_matches('"')) {
+                Some(c) if !c.is_empty() => c,
+                _ => continue,
+            },
+            None => "",
+        };
+        let index = *by_chain.entry(chain).or_insert_with(|| {
+            streams.push(Vec::new());
+            streams.len() - 1
+        });
+        streams[index].push(v);
     }
+    let samples = streams.into_iter().rev().max_by_key(Vec::len)?;
     Virage072FramesSummary::from_samples(samples)
 }
 
@@ -647,7 +663,13 @@ pub fn parse_virage072_run_json(
             .unwrap_or_default(),
         track_name,
         track_sha256,
-        failure: parse_failure(obj.get("failure")),
+        failure: parse_failure(obj.get("failure")).map(|mut failure| {
+            // VIrage writes its human-readable error at the top level.
+            if failure.reason.is_none() {
+                failure.reason = text(obj, &["reason"]);
+            }
+            failure
+        }),
         passes,
         frames_summary: frames_csv_text.and_then(parse_virage072_frames_csv),
     })

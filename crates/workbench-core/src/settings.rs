@@ -75,6 +75,11 @@ pub struct Settings {
     pub accent: String,
     #[serde(default)]
     pub run_queue: Vec<crate::claims::RunSpec>,
+    /// Explicit opt-in to acquiring pinned tools from GitHub and NuGet.
+    #[serde(default)]
+    pub download_tools: bool,
+    #[serde(default)]
+    pub camera_first: bool,
     /// Idle preflight before a FairBench launch (default on, kit script
     /// `-IdlePreflight`; off passes `-NoIdlePreflight`).
     #[serde(default = "default_idle_preflight")]
@@ -106,6 +111,8 @@ impl Default for Settings {
             game_exe: String::new(),
             accent: default_accent(),
             run_queue: Vec::new(),
+            download_tools: false,
+            camera_first: false,
             idle_preflight: DEFAULT_IDLE_PREFLIGHT,
             max_background_cpu_pct: DEFAULT_MAX_BACKGROUND_CPU_PCT,
             max_background_gpu_pct: DEFAULT_MAX_BACKGROUND_GPU_PCT,
@@ -115,6 +122,10 @@ impl Default for Settings {
 }
 
 impl Settings {
+    pub fn tool_downloads_enabled(&self) -> bool {
+        self.download_tools && self.connect_activity && self.transparency_accepted
+    }
+
     /// Resolve the portable base directory (pure, for tests): a
     /// non-empty override (`ACTIVITY_WORKBENCH_HOME`) wins, then the
     /// executable directory, then `cwd` (the caller passes `"."` when

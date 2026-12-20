@@ -22,6 +22,7 @@ Luna connection behavior is opt-in, never opt-out. Every switch in
 | Switch | Default | Effect when ON |
 | --- | --- | --- |
 | `connect_activity` | OFF | Master switch. Allows fetching claimed assignments and sending drafts. OFF means zero fetching and zero sending: no socket is opened. |
+| `download_tools` | OFF | With Connect and transparency accepted, fetch verified VIrage and Mothercore runtime packages on demand from GitHub and NuGet. |
 | `send_screenshots` | OFF | Screenshots may be included in scrubbed drafts. OFF strips them on-device before a draft is saved. |
 | `auto_send_runs` | OFF | Finished runs send automatically at bench end, with automatic retry of failed sends. OFF means manual retry only, one attempt per Send click. |
 | `check_github_updates` | OFF | Luna may check GitHub releases for Studio updates. OFF means launching Studio makes no GitHub release requests. |
@@ -140,3 +141,13 @@ Testers not using Luna linking can still claim in Discord, run the old kit
 with the claim code, scrub on-device with the standalone `scrub.py` shipped in
 the kit (`python3 scrub.py run.zip -o run-scrubbed.zip`), and upload the ZIP
 by hand. The same validation and Lead publish click apply.
+
+## Optional camera summaries
+
+A camera flight is local until the tester presses **Share with bot** on
+a completed, claim-linked result. `POST /api/v1/flights` accepts a claim ID,
+build ID, console, frame-source label, reference track hash, zone count,
+frame count and mean, p95 and p99 frame times in milliseconds. Raw logs,
+paths, screenshots and per-frame captures stay local. The service retains
+the latest summary for each claim and console independently of official
+drafts. The camera summary never contributes to scoring or claim completion.

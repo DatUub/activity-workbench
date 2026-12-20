@@ -209,6 +209,13 @@ fn two_console_run(port: Option<u16>, start_all: bool) {
         }
         assert!(app.linked(), "{:?}", app.toast);
         assert_eq!(app.assignments.len(), 2, "{:?}", app.toast);
+        if port.is_some() && std::env::var_os("WORKBENCH_E2E_CAMERA").is_some() {
+            let flight = recorded_flight(&app.builds_base_dir);
+            app.camera.history.push(flight);
+            drive(&mut app, Message::Camera(camera::Action::Share(0)), false).await;
+            assert!(app.camera.history[0].sent, "{:?}", app.toast);
+            assert!(app.queue.list().is_empty());
+        }
         let start = if start_all {
             Q::StartAll
         } else {
@@ -337,7 +344,10 @@ fn render_workbench_at_minimum_size() {
             },
             iced::mouse::Cursor::Unavailable,
         );
-        if matches!(name, "queue" | "ready" | "colors" | "pairing") {
+        if matches!(
+            name,
+            "queue" | "ready" | "colors" | "pairing" | "single" | "results"
+        ) {
             use iced::{
                 mouse::{Button, Cursor, Event as Mouse},
                 Event,
@@ -349,6 +359,8 @@ fn render_workbench_at_minimum_size() {
                     Event::Mouse(Mouse::ButtonReleased(Button::Left)),
                 ],
                 Cursor::Available(match name {
+                    "single" => iced::Point::new(113., 489.),
+                    "results" => iced::Point::new(906., 300.),
                     "colors" => iced::Point::new(700., 92.),
                     "pairing" => iced::Point::new(531., 380.),
                     _ => iced::Point::new(570., 94.),
@@ -358,6 +370,20 @@ fn render_workbench_at_minimum_size() {
                 &mut messages,
             );
             match name {
+                "single" => assert!(
+                    matches!(
+                        messages.as_slice(),
+                        [Message::Camera(camera::Action::Launch)]
+                    ),
+                    "{messages:?}"
+                ),
+                "results" => assert!(
+                    matches!(
+                        messages.as_slice(),
+                        [Message::Camera(camera::Action::Share(0))]
+                    ),
+                    "{messages:?}"
+                ),
                 "ready" => assert!(
                     matches!(messages.as_slice(), [Message::Queue(Q::StartAll)]),
                     "{messages:?}"
@@ -400,6 +426,12 @@ fn render_workbench_at_minimum_size() {
     render(&app, "queue");
     let _ = app.update(Message::SelectAccent(appearance::ACCENTS[5]));
     render(&app, "cyan");
+    app.camera
+        .history
+        .push(recorded_flight(&app.builds_base_dir));
+    let preview_exe = dir.path().join("mothercore.exe");
+    fs::write(&preview_exe, b"render fixture").unwrap();
+    app.fairbench_exe = preview_exe.display().to_string();
     for (tab, name) in [
         (Tab::Single, "single"),
         (Tab::Import, "import"),
@@ -611,4 +643,139 @@ fn import_never_triggers_a_clone() {
     assert_eq!(app.build_expires_at, Some(app.assignments[0].expires_at));
     let _ = app.update(Message::LocalRun);
     assert!(app.run_code.is_empty() && app.input_path.is_empty());
+}
+
+fn recorded_flight(root: &Path) -> workbench_core::flight::FlightResult {
+    use workbench_core::flight::Flight;
+    let dir = root.join("flights/20261220T123000.000000Z");
+    let run = dir.join("reference-run");
+    fs::create_dir_all(&run).unwrap();
+    let data = serde_json::json!({
+        "status":"complete",
+        "track":{"name":"virage-reference","sha256":"2bac4a4037b3751c0e63d00b4e2539532c882459bea67dd40f024c6a37cb428c"},
+        "passes":(1..=6).map(|index|serde_json::json!({"index":index,"name":"day-night","part":format!("zone-{index}"),"status":"complete"})).collect::<Vec<_>>()
+    });
+    fs::write(run.join("run.json"), data.to_string()).unwrap();
+    fs::write(
+        run.join("frames.csv"),
+        "pass,frametime_ms\n1,20\n2,21\n3,18\n4,17\n5,23\n6,20\n",
+    )
+    .unwrap();
+    let mut result = Flight {
+        dir,
+        build: "workbench".into(),
+        console: "S".into(),
+        command: Command::new("unused"),
+    }
+    .finish(true)
+    .unwrap();
+    assert!(result.complete());
+    assert!(result.receipt().is_none());
+    result.claim = Some((1, 1));
+    result.save().unwrap();
+    result
+}
+
+#[test]
+fn camera_delivery_never_submits_a_draft_or_loses_the_queue() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = state(dir.path());
+    linked(&mut app);
+    let flight = recorded_flight(&app.builds_base_dir);
+    let report = flight.receipt().unwrap();
+    assert_eq!(report["frames"], 6);
+    assert_eq!(report["zones"], 6);
+    assert!(!report.to_string().contains("reference-run"));
+    assert_eq!(flight.envelope.passes[0].name.as_deref(), Some("zone-1"));
+    app.camera.active = true;
+    let _ = app.update(Message::Camera(camera::Action::Finished(Ok(flight))));
+    assert_eq!(app.active_tab, Tab::Gates);
+    assert!(app.queue.list().is_empty());
+    let _ = app.view();
+    app.settings.run_queue = app.assignments.clone();
+    app.runner.phase = Phase::Running;
+    app.camera.active = true;
+    let _ = app.update(Message::Camera(camera::Action::Finished(Err(
+        "Missing counters".into(),
+    ))));
+    assert!(matches!(app.runner.phase, Phase::Paused(_)));
+    assert_eq!(app.settings.run_queue.len(), 2);
+    assert!(app.queue.list().is_empty());
+}
+
+#[test]
+fn freecam_before_standard_runs_the_claim_exactly_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = state(dir.path());
+    linked(&mut app);
+    let exe = dir.path().join("build.exe");
+    fs::write(&exe, b"fixture").unwrap();
+    app.fairbench_exe = exe.display().to_string();
+    app.settings.run_queue = app.assignments.clone();
+    app.settings.camera_first = true;
+    app.run_code = CODE.into();
+    app.runner.phase = Phase::Running;
+    app.camera.active = true;
+    let _ = app.update(Message::Camera(camera::Action::Finished(Ok(
+        recorded_flight(&app.builds_base_dir),
+    ))));
+    assert!(!app.camera.active);
+    assert_eq!(app.active_run.as_ref().unwrap().code, CODE);
+    assert_eq!(app.settings.run_queue.len(), 2);
+    assert!(app.queue.list().is_empty());
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "requires an isolated portable home, a real Windows game and a supported port"]
+fn full_camera_to_results() {
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let home = PathBuf::from(std::env::var_os("WORKBENCH_FLIGHT_HOME").unwrap());
+        assert!(home.is_absolute());
+        assert_eq!(Settings::app_data_dir(), home);
+        assert!(!home.join("settings.json").exists());
+        let (mut app, boot) = AppState::boot_with_log_path(home.join("logs/camera.log"));
+        drop(boot);
+        app.active_ops.clear();
+        app.settings = Settings {
+            game_exe: std::env::var("WORKBENCH_GAME_EXE").unwrap(),
+            ..Settings::default()
+        };
+        assert!(!app.linked());
+        let _ = app.update(Message::LocalRun);
+        let _ = app.update(Message::FairbenchExeChanged(
+            std::env::var("WORKBENCH_FULL_EXE").unwrap(),
+        ));
+        assert_eq!(app.camera_issue(), None);
+        let mut tasks = vec![app.update(Message::Camera(camera::Action::Launch))];
+        assert!(app.camera.active);
+        let mut delivered = false;
+        while let Some(task) = tasks.pop() {
+            let Some(mut stream) = iced_runtime::task::into_stream(task) else {
+                continue;
+            };
+            loop {
+                match tokio::time::timeout(std::time::Duration::from_secs(1), stream.next()).await {
+                    Ok(Some(iced_runtime::Action::Output(message))) => {
+                        if let Message::Camera(camera::Action::Finished(outcome)) = &message {
+                            let r = outcome
+                                .as_ref()
+                                .expect("camera run failed to produce a report");
+                            println!("VIrage {} {}", r.dir.display(), r.label());
+                            delivered = r.complete();
+                        }
+                        tasks.push(app.update(message));
+                    }
+                    Ok(Some(_)) => {}
+                    Ok(None) => break,
+                    Err(_) => app.drain_fairbench_log(),
+                }
+            }
+        }
+        assert!(app.active_run.is_none() && !app.runner_busy());
+        assert!(app.queue.list().is_empty() && app.input_path.is_empty());
+        assert_eq!(app.active_tab, Tab::Gates);
+        let _ = app.view();
+        assert!(delivered && app.camera.history[0].complete());
+    });
 }

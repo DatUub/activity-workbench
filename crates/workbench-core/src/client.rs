@@ -414,9 +414,22 @@ impl ActivityClient {
         })
     }
 
-    /// POST /luna/drafts. 200/202 map to outcomes; 422 quarantine/hardware
-    /// mismatch also map to outcomes (not errors) so drafts can record them.
-    /// 401/404/409/5xx-after-retries surface as `ClientError::Status`.
+    /// Share only non-ranking frame statistics for a verified assignment.
+    pub fn send_camera_summary(&self, flight: &crate::flight::FlightResult) -> Result<(), ClientError> {
+        self.guard_optin()?;
+        let token = self.require_token()?;
+        let receipt = flight.receipt().ok_or_else(|| ClientError::Json("No shareable camera receipt".into()))?;
+        let req = self.agent.post(&self.url("/api/v1/flights"))
+            .set("Authorization", &format!("Bearer {token}")).set("Content-Type", "application/json");
+        let (_, body) = self.call_with_json(req, &receipt)?;
+        let ack: Value = serde_json::from_str(&body).map_err(|e| ClientError::Json(e.to_string()))?;
+        if ack["status"] != "recorded" || ack["ranking_eligible"] != false || ack["claim_id"] != receipt["claim_id"] || ack["console"] != receipt["console"] {
+            return Err(ClientError::Json("Unrecognized camera acknowledgment".into()));
+        }
+        Ok(())
+    }
+
+    /// POST /luna/drafts. 422 quarantine/hardware mismatch maps to a draft outcome.
     pub fn send_draft(&self, payload: &Value) -> Result<DraftSendResponse, ClientError> {
         self.guard_optin()?;
         let token = self.require_token()?;

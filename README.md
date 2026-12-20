@@ -9,7 +9,7 @@ gate receipts use schema v1 (`schemas/gate_receipt.schema.json`, fixtures in
 
 ## Windows build
 
-The v0.8.1 portable bundle includes `activity-workbench.exe` and the
+The v0.9.0 portable bundle includes `activity-workbench.exe` and the
 `fairbench-kit/` folder with its scripts, saves, PresentMon and scrubber.
 Keep them together in a writable folder. Published builds are listed on
 [GitHub Releases](https://github.com/DatUub/activity-workbench/releases).
@@ -38,15 +38,34 @@ Keep them together in a writable folder. Published builds are listed on
    preparation or the benchmark fails, open **Activity log** for details.
    **Results** shows local gate receipts.
 
-The bundled official schedule uses scripted player movement for two warmups
-and three measured passes. It starts in the prison yard and can repeat that
-save during crash recovery. The four Director camera paths belong to the
-legacy FairBench schedule and require a build with camera support. The
-separate VIrage camera flight is available in source as a `scene-runner`
-integration. Neither **Launch FairBench** nor **Start queue** starts VIrage.
+## Choose a benchmark
 
-Check **Results** for the gate verdict. A completed benchmark can still be
-on hold when the build omits diagnostic counters.
+**Start freecam** runs VIrage 0.7.2's six-zone reference track. The camera
+flies without loading the prison-yard save. It needs the Windows CPU and
+GPU performance counters. If they are disabled or missing, Workbench
+reports the failure and leaves the standard run under your control.
+
+**Start standard** launches the official FairBench schedule. It begins in
+the prison yard and uses scripted movement for two warmups and three
+measured passes. Crash recovery may repeat a save. Only this route produces
+a ranked-claim draft. **Results** shows the gate verdict separately from
+completion and console parity. Missing evidence can leave a completed run
+on hold.
+
+- In **Run setup**, choose **Fly freecam before each queued run** to run
+  both routes. A failed flight pauses that assignment. Uncheck the option
+  and resume to proceed with the standard test alone.
+- To fetch missing packages, enable **Connect**, review the notice and
+  select **Download missing verified tools from GitHub and NuGet**.
+  Workbench checks the release and file hashes. For offline use, extract
+  the verified VIrage release to `tools/virage-v0.7.2-win-x64/` beside
+  Workbench and supply the port's normal runtime files beside its executable.
+  Mothercore builds without their own D3D12Core or SDL3 get a separate
+  copy in `runtimes/`. This leaves the selected build and game unchanged.
+- **Results** lists local flights and their output folders. For a completed
+  flight on a linked assignment's matching build, **Share with bot** sends
+  a separate unranked summary. View it privately with `/workbench status`.
+  Workbench never auto-sends camera results. A local flight needs no claim.
 
 For a local benchmark, select **Single run**, leave the code blank and
 choose both executables. The resulting ZIP stays local. You can also
@@ -99,7 +118,7 @@ Nothing is fetched until Connect + the Transparency Screen are accepted
 | Single run | Launch a local build, compile a verified build or import a result. |
 | Drafts | Preview scrubbed files and send pending results individually or together. |
 | Failed runs | Review failed-run folders and send non-scoring diagnostics for identified runs. |
-| Results | Inspect gate receipts from the FairBench kit. |
+| Results | Review freecam flights and FairBench gate receipts. |
 | Settings | Configure the API address, pairing, privacy, kit location and idle thresholds. |
 
 Cross-cutting behavior:
@@ -125,6 +144,9 @@ directories are created automatically:
 - `settings.json` — opt-in switches, pairing token, accent, game path and pending run order
 - `logs/workbench.log` — persistent Activity Log, full history
 - `logs/workbench.latest.log` — same lines, current session only
+- `flights/` holds local camera captures and unranked summaries.
+- `flight-cache/` stores camera caches separately by build and console.
+- `tools/` and `runtimes/` hold verified dependencies.
 - `drafts/` — scrubbed draft queue
 - `builds/<slug>/` — cloned build repos with compiled exes (`build_ready.json` marks a ready build)
 - `dirty/` — dirty-parity bundles written by parity-auditor
@@ -143,9 +165,10 @@ both files. **Log folder** opens the logs in the file manager. The
 
 ## Privacy defaults
 
-Opt-in, never opt-out. All four switches in `settings.json` default OFF:
+Opt-in, never opt-out. All network and sharing switches in `settings.json` default OFF:
 
 - `connect_activity` — master switch; OFF means no socket is ever opened.
+- `download_tools` requires Connect and accepted transparency. It fetches pinned VIrage, Microsoft Agility SDK and SDL packages on demand.
 - `send_screenshots` — OFF strips screenshots from drafts.
 - `auto_send_runs` — OFF means manual send only, one attempt per click.
 - `check_github_updates` — ON makes one background GitHub

@@ -10,7 +10,7 @@ use appearance::{
     SURFACE, TEXT, UI,
 };
 pub(super) const RUN_PLAN: &str =
-    "The standard run starts in the prison yard with scripted movement. Freecam off \u{00b7} 2 warmups \u{00b7} 3 measured passes";
+    "Standard starts in the prison yard with scripted movement. \u{00b7} 2 warmups \u{00b7} 3 measured passes";
 
 fn eyebrow<'a>(label: &'static str, c: Color) -> iced::widget::Text<'a> {
     text(label).font(LABEL).size(11).color(c)
@@ -407,6 +407,17 @@ impl AppState {
                     .push(tool("Choose", (!busy).then_some(Message::BrowseKitPath))),
             )
             .push(hrule())
+            .push(self.downloads_control())
+            .push(
+                checkbox(self.settings.camera_first)
+                    .label("Fly freecam before each queued run")
+                    .on_toggle_maybe(
+                        (!busy).then_some(|v| Message::Camera(camera::Action::QueueFirst(v))),
+                    ),
+            )
+            .push(note(
+                "Six VIrage zones. Share a flight separately from Results.",
+            ))
             .push(
                 checkbox(self.settings.idle_preflight)
                     .label("Wait for idle CPU and GPU")
@@ -569,7 +580,11 @@ impl AppState {
         }
         let mut list = stack();
         if n > 0 || count > 0 {
-            list = list.push(note(RUN_PLAN));
+            if self.camera.active {
+                list = list.push(note(self.camera.last_line.clone()).color(accent));
+            } else {
+                list = list.push(note(RUN_PLAN));
+            }
         }
         if let Phase::Paused(msg) = &self.runner.phase {
             list = list.push(note(truncate_status_line(msg, 210)).color(AMBER))
@@ -601,7 +616,14 @@ impl AppState {
                         if i == 0 { accent } else { MUTED },
                     ));
                 if active {
-                    item = item.push(chip(self.runner.status(), accent))
+                    item = item.push(chip(
+                        if self.camera.active {
+                            "Freecam"
+                        } else {
+                            self.runner.status()
+                        },
+                        accent,
+                    ))
                 } else {
                     item = item
                         .push(tool(

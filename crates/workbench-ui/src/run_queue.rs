@@ -161,6 +161,12 @@ impl AppState {
         if let Some(issue) = self.common_issue() {
             return Some(issue);
         }
+        self.camera_issue()
+    }
+    pub(super) fn camera_issue(&self) -> Option<&'static str> {
+        if !Path::new(self.settings.game_exe.trim()).is_file() {
+            return Some("Choose a game executable.");
+        }
         if !Path::new(self.fairbench_exe.trim()).is_file() {
             return Some("Choose or compile the build executable.");
         }
@@ -296,7 +302,11 @@ impl AppState {
             return self.pause_run(issue);
         }
         self.runner.phase = Phase::Running;
-        self.launch_fairbench_task()
+        if self.settings.camera_first {
+            self.start_camera()
+        } else {
+            self.launch_fairbench_task()
+        }
     }
     pub(super) fn handle_queue(&mut self, action: QueueAction) -> Task<Message> {
         use QueueAction::*;

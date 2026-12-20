@@ -5,11 +5,11 @@
 //! Queue, single runs, drafts, failures, results, settings and pairing.
 //! All network, disk-heavy, probe, and subprocess work runs through
 //! `iced::Task` + `spawn_blocking`, never on the update/view path.
-//! Zero sockets open until `connect_activity` and
-//! `transparency_accepted` are both on (enforced in `ActivityClient`
-//! and gated again before any UI task is spawned).
+//! Activity API requests require pairing consent. Separate explicit opt-in
+//! permits fetching pinned tools for local runs from GitHub and NuGet.
 
 mod appearance;
+mod camera;
 #[cfg(test)]
 mod flow_tests;
 mod run_queue;
@@ -128,6 +128,7 @@ enum Message {
     SelectAccent(appearance::Accent),
     TogglePalette,
     LocalRun,
+    Camera(camera::Action),
     ConnectAndLink,
     ReviewDraft(String),
     Tick(time::Instant),
@@ -1474,6 +1475,7 @@ struct AppState {
     /// `Settings::app_data_dir()`; tests point it at a temp dir.
     builds_base_dir: PathBuf,
     build_log_buffer: Arc<Mutex<VecDeque<String>>>,
+    camera: camera::CameraState,
     fairbench_exe: String,
     fairbench_console: String,
     input_path: String,
@@ -1559,6 +1561,7 @@ impl AppState {
             build_last_line: None,
             builds_base_dir: Settings::app_data_dir(),
             build_log_buffer: Arc::new(Mutex::new(VecDeque::new())),
+            camera: camera::CameraState::default(),
             fairbench_exe: String::new(),
             fairbench_console: "S".to_string(),
             input_path: String::new(),
@@ -1733,6 +1736,9 @@ impl AppState {
                     .get_or_insert_with(Default::default)
                     .merge(sample);
             }
+            if self.camera.active && !line.trim().is_empty() {
+                self.camera.last_line = truncate_status_line(&line, 135);
+            }
             self.push_log_line(format!("{} {line}", now_hms()));
         }
         if let Some(run) = &mut self.active_run {
@@ -1825,6 +1831,10 @@ impl AppState {
     }
 
     fn refresh_gate_runs_task(&mut self) -> Task<Message> {
+        Task::batch([self.refresh_flights(), self.refresh_standard_gates()])
+    }
+
+    fn refresh_standard_gates(&mut self) -> Task<Message> {
         if self.gate_runs_loading {
             return Task::none();
         }
@@ -2267,17 +2277,41 @@ impl AppState {
             pid: None,
         });
         let script = kit_path.join("run_fairbench.ps1");
-        let launch_args = launch_args_for_run(&script, &exe, profile, &self.settings, &code);
+        let settings = self.settings.clone();
+        let home = self.builds_base_dir.clone();
+        let profile = profile.to_string();
+        self.camera.cancel = Default::default();
+        let cancel = self.camera.cancel.clone();
         let log_buffer = self.fairbench_log_buffer.clone();
         let pid_slot = self.fairbench_pid.clone();
         Task::perform(
             blocking(
                 move || -> Result<(bool, String, Option<String>, FairBenchRunTail), String> {
+                    let staged = workbench_core::runtime::prepare_build_runtime(
+                        &home,
+                        Path::new(&exe),
+                        settings.tool_downloads_enabled(),
+                        &mut |line| push_shared_line(&log_buffer, line),
+                    )?;
+                    let launch_args = launch_args_for_run(
+                        &script,
+                        &staged.to_string_lossy(),
+                        &profile,
+                        &settings,
+                        &code,
+                    );
+                    if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                        return Err("Stopped during preparation".into());
+                    }
                     let mut command = Command::new("powershell.exe");
                     #[cfg(windows)]
                     {
                         use std::os::windows::process::CommandExt;
                         command.creation_flags(0x08000000);
+                    }
+                    let mut pid_guard = pid_slot.lock().map_err(|_| "Runner lock unavailable")?;
+                    if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                        return Err("Stopped during preparation".into());
                     }
                     let spawned = command
                         .args(["-NoProfile", "-NonInteractive"])
@@ -2286,6 +2320,9 @@ impl AppState {
                         // Let powershell.exe initialize its own module search path.
                         .env_remove("PSModulePath")
                         .env_remove("BENCH_RUN_CODE")
+                        // Mothercore reports G1-G4 at INFO. A parent's RUST_LOG=warn
+                        // otherwise turns completed runs into missing-evidence holds.
+                        .env_remove("RUST_LOG")
                         .args(&launch_args)
                         .stdout(Stdio::piped())
                         .stderr(Stdio::piped())
@@ -2301,9 +2338,8 @@ impl AppState {
                             ))
                         }
                     };
-                    if let Ok(mut slot) = pid_slot.lock() {
-                        *slot = Some(child.id());
-                    }
+                    *pid_guard = Some(child.id());
+                    drop(pid_guard);
                     if let Some(stderr) = child.stderr.take() {
                         let buf = log_buffer.clone();
                         std::thread::spawn(move || {
@@ -2723,6 +2759,7 @@ impl AppState {
                 self.save_settings();
                 Task::none()
             }
+            Message::Camera(action) => self.camera_action(action),
             Message::LocalRun => {
                 if !self.runner_busy() {
                     self.reset_selection();
@@ -3515,7 +3552,18 @@ impl AppState {
                 self.maybe_start_build_for_spec(&spec)
             }
             Message::LaunchFairBench => self.launch_fairbench_task(),
-            Message::AbortFairBench => self.abort_fairbench_task(),
+            Message::AbortFairBench => {
+                self.camera
+                    .cancel
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                if self.active_run.is_some() && self.fairbench_pid.lock().is_ok_and(|p| p.is_none())
+                {
+                    self.runner.aborting = true;
+                    self.log(ToastKind::Info, "Stopping after preparation.");
+                    return Task::none();
+                }
+                self.abort_fairbench_task()
+            }
             Message::BuildDraft => {
                 if self.input_path.trim().is_empty() || self.run_code.trim().is_empty() {
                     self.log(
@@ -3713,11 +3761,21 @@ impl AppState {
         let can_clone_build = has_build_selection && !self.runner_busy() && !build_running;
         col = col
             .push(exe_row)
+            .push(self.downloads_control())
+            .push(text("Freecam flies six VIrage zones without loading a save. Only the standard run creates an official draft.").size(14))
             .push(text(workspace::RUN_PLAN).size(14).color(appearance::MUTED));
-        let mut actions = row![button("Launch FairBench")
-            .style(appearance::primary)
-            .padding([10, 18])
-            .on_press_maybe(launch_enabled.then_some(Message::LaunchFairBench))]
+        let mut actions = row![
+            button("Start freecam")
+                .style(appearance::primary)
+                .padding([10, 18])
+                .on_press_maybe(
+                    (self.camera_issue().is_none() && !self.runner_busy())
+                        .then_some(Message::Camera(camera::Action::Launch))
+                ),
+            button("Start standard")
+                .padding([10, 18])
+                .on_press_maybe(launch_enabled.then_some(Message::LaunchFairBench))
+        ]
         .spacing(12)
         .align_y(iced::Alignment::Center);
         if self.active_run.is_some() {
@@ -3794,7 +3852,12 @@ impl AppState {
         }
         if let Some(run) = &self.active_run {
             runner = runner.push(text(format!(
-                "FairBench running since {}: {} [{}]{}",
+                "{} running since {}: {} [{}]{}",
+                if self.camera.active {
+                    "VIrage"
+                } else {
+                    "FairBench"
+                },
                 run.started_at,
                 run.exe,
                 run.profile,
@@ -4258,6 +4321,14 @@ impl AppState {
         .spacing(10)
         .width(Length::Fill);
 
+        if !self.camera.history.is_empty() {
+            col = col.push(self.camera_view());
+        }
+        col = col.push(
+            text("Standard benchmarks")
+                .font(appearance::DISPLAY)
+                .size(21),
+        );
         if self.gate_runs_loading && self.gate_runs.is_empty() {
             col = col.push(text("Loading gate runs..."));
         } else if self.gate_runs.is_empty() {
@@ -4370,9 +4441,12 @@ impl AppState {
             }
 
             let content = row![left, right].spacing(12).width(Length::Fill);
-            col = col.push(scrollable(content).height(Length::Fill).width(Length::Fill));
+            col = col.push(content);
         }
-        col.into()
+        scrollable(col)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
     }
 
     fn settings_view(&self) -> Element<'_, Message> {
@@ -4642,6 +4716,7 @@ impl AppState {
                 .to_string(),
             "Hardware class info in drafts: GPU model/vendor, CPU model, system RAM, VRAM, OS name/build (pc_info, private fields removed).".to_string(),
             "FPS, frametime and pacing metrics per pass (avg/min/max FPS, 1% and 0.1% lows, frame counts, durations).".to_string(),
+            "With verified tool downloads enabled, Workbench fetches missing VIrage and Mothercore packages from GitHub and NuGet. The optional Share with bot button sends only camera statistics and claim, build, console and track identifiers.".to_string(),
             "Gate receipts G1-G4 and Item 5 with the overall verdict, and consoleValuesHeld fair-check status.".to_string(),
             "Crash flags (crashed/cancelled, failure kind), a crash_summary of error codes and module names, and scrubbed crash log lines such as DXGI_ERROR_DEVICE_REMOVED / 0x887A0005.".to_string(),
             "On-device scrubbing replaces only private substrings: [folder] for home/user paths, [user] for usernames/host values, [redacted] for emails, tokens, serials, MAC and IP addresses.".to_string(),
