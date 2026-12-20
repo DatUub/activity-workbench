@@ -450,16 +450,17 @@ $g2 = [ordered]@{
 # ==============================================================================
 # G3: Present Sync (measured passes only; warm-ups never enter this scope)
 # ==============================================================================
-$g3WaitsUnmet       = Get-IntMatches $measuredLog '(?:waits_passed_unmet|unmet_waits)[=:\s]+(\d+)'
-$g3ForcedSub        = Get-IntMatches $measuredLog 'forced_submissions[=:\s]+(\d+)'
-$g3PresentsUnmet    = Get-IntMatches $measuredLog 'presents_waited_unmet[=:\s]+(\d+)'
-$g3PresentsWaited   = Get-IntMatches $measuredLog 'presents_waited[=:\s]+(\d+)|presents waited[=:\s]+(\d+)'
+# A normal present count does not prove any of the three unmet counters
+# were reported. Keep the evidence separate for every measured pass.
+$g3Patterns = [ordered]@{
+    waits_passed_unmet = '\b(?:waits_passed_unmet|unmet_waits)[=:\s]+(\d+)\b'
+    forced_submissions = '\bforced_submissions[=:\s]+(\d+)\b'
+    presents_waited_unmet = '\bpresents_waited_unmet[=:\s]+(\d+)\b'
+}
+$g3Max = @{}
+$g3Missing = @()
+$g3CounterLines = 0
 $g3BypassLogHits    = [regex]::Matches($measuredLog, '(?im)^.*(a wait on the presenting queue was not met|held submission runs anyway|forced_wait).*$').Count
-
-$maxWaitsUnmet    = if ($g3WaitsUnmet.Count) { ($g3WaitsUnmet | Measure-Object -Maximum).Maximum } else { 0 }
-$maxForcedSub     = if ($g3ForcedSub.Count) { ($g3ForcedSub | Measure-Object -Maximum).Maximum } else { 0 }
-$maxPresentsUnmet = if ($g3PresentsUnmet.Count) { ($g3PresentsUnmet | Measure-Object -Maximum).Maximum } else { 0 }
-$g3CounterLines   = $g3WaitsUnmet.Count + $g3ForcedSub.Count + $g3PresentsUnmet.Count + $g3PresentsWaited.Count
 
 $pmPassSummaries = @()
 $pmRatioOk = $true
@@ -467,13 +468,26 @@ $pmAppPctOk = $true
 $pmHasFrames = $false
 foreach ($ps in $passSpecs) {
     if (-not $ps.measured) { continue }
+    $missing = @()
+    foreach ($key in $g3Patterns.Keys) {
+        $values = @(Get-IntMatches $passData[$ps.name].logText $g3Patterns[$key])
+        if ($values.Count -eq 0) {
+            $missing += $key
+            continue
+        }
+        $g3CounterLines += $values.Count
+        $peak = ($values | Measure-Object -Maximum).Maximum
+        if (-not $g3Max.ContainsKey($key) -or $peak -gt $g3Max[$key]) { $g3Max[$key] = $peak }
+    }
     $m = $passData[$ps.name].metrics
     if ($m -and $m.presentmon -and $m.presentmon.validFrames -ge 2) {
         $pmHasFrames = $true
         $ratio = $m.presentmon.displayToPresentRatio.median
         $appPct = $m.presentmon.applicationFramePct
-        if ($null -eq $ratio -or $ratio -lt 0.97 -or $ratio -gt 1.03) { $pmRatioOk = $false }
-        if ($null -eq $appPct -or $appPct -lt 100.0) { $pmAppPctOk = $false }
+        if ($null -eq $ratio) { $missing += 'displayToPresentRatio.median' }
+        elseif ($ratio -lt 0.97 -or $ratio -gt 1.03) { $pmRatioOk = $false }
+        if ($null -eq $appPct) { $missing += 'applicationFramePct' }
+        elseif ($appPct -ne 100.0) { $pmAppPctOk = $false }
         $pmPassSummaries += [ordered]@{
             pass                = $ps.name
             validFrames         = $m.presentmon.validFrames
@@ -481,15 +495,21 @@ foreach ($ps in $passSpecs) {
             ratioMedian         = $ratio
             presentMode         = $m.presentmon.dominantPresentMode
         }
+    } else { $missing += 'PresentMon frames' }
+    if ($missing.Count) {
+        $g3Missing += [ordered]@{ pass = $ps.name; missing = $missing }
     }
 }
+$maxWaitsUnmet = $g3Max['waits_passed_unmet']
+$maxForcedSub = $g3Max['forced_submissions']
+$maxPresentsUnmet = $g3Max['presents_waited_unmet']
 
 $g3Violations = @()
 if ($maxWaitsUnmet -gt 0) { $g3Violations += "waits_passed_unmet=$maxWaitsUnmet" }
 if ($maxForcedSub -gt 0) { $g3Violations += "forced_submissions=$maxForcedSub" }
 if ($maxPresentsUnmet -gt 0) { $g3Violations += "presents_waited_unmet=$maxPresentsUnmet" }
 if ($g3BypassLogHits -gt 0) { $g3Violations += "present_bypass_warnings=$g3BypassLogHits" }
-if ($pmHasFrames -and -not $pmAppPctOk) { $g3Violations += 'applicationFramePct < 100%' }
+if ($pmHasFrames -and -not $pmAppPctOk) { $g3Violations += 'applicationFramePct must be 100%' }
 if ($pmHasFrames -and -not $pmRatioOk) { $g3Violations += 'median display/present ratio outside 0.97-1.03' }
 
 $g3Status = 'PASS'
@@ -500,9 +520,9 @@ if ($g3Violations.Count -gt 0) {
 } elseif (-not $pmHasFrames) {
     $g3Status = 'HOLD'
     $g3Detail = 'no usable PresentMon ETW frames captured (needs Admin or Performance Log Users)'
-} elseif ($g3CounterLines -eq 0) {
+} elseif ($g3Missing.Count -gt 0) {
     $g3Status = 'HOLD'
-    $g3Detail = 'PresentMon ratio/app frames OK, but no G3 counter receipt emitted (waits_passed_unmet / forced_submissions / presents_waited_unmet)'
+    $g3Detail = 'Missing G3 evidence. ' + (($g3Missing | ForEach-Object { "$($_.pass) needs $($_.missing -join ', ')" }) -join '; ')
 } else {
     $g3Detail = "waits_passed_unmet=0, forced_submissions=0, presents_waited_unmet=0, 100% Application frames, PresentMon ratio in 0.97-1.03 ($($pmPassSummaries.Count) pass(es))"
 }
@@ -510,6 +530,7 @@ if ($g3Violations.Count -gt 0) {
 $g3 = [ordered]@{
     status        = $g3Status
     detail        = $g3Detail
+    missingEvidence = $g3Missing
     counterLines  = $g3CounterLines
     presentmon    = $pmPassSummaries
     counts        = [ordered]@{

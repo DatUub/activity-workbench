@@ -127,3 +127,69 @@ pub fn prepare_build_runtime(
         .map_err(|e| format!("Could not stage Mothercore in {}: {e}", dest.display()))?;
     Ok(target)
 }
+
+/// Check the actual game and build folders before starting a scored run.
+/// A local diagnostic may still run with a warning. No files are modified.
+pub fn check_run_folders(
+    game: &Path,
+    build: &Path,
+    claimed: bool,
+    log: &mut impl FnMut(String),
+) -> Result<(), String> {
+    let game_dir = game.parent().ok_or("Choose a game executable.")?;
+    let build_dir = build.parent().ok_or("Choose a build executable.")?;
+    let mods = game_dir.join("mods");
+    let report = scene_runner::scan_mods_read_only(game_dir, build_dir, Some(&mods), !claimed);
+    if report.or_loader_detected {
+        log("Found or_loader. Check for conflicting mods before benchmarking.".into());
+    }
+    let mut reasons = Vec::new();
+    if report.truekeys_detected {
+        reasons.push("TrueKeys files or logs");
+    }
+    if report.vicerpf_detected {
+        reasons.push("ViceRPF loader files");
+    }
+    if report.leftover_virage_dll {
+        reasons.push("leftover VIrage or BenchFlight plug-in");
+    }
+    if !report.stray_dlls.is_empty() && !report.leftover_virage_dll {
+        reasons.push("extra mod DLL or ASI files");
+    }
+    if !reasons.is_empty() {
+        let message = format!(
+            "Found {}. Choose a clean game and build folder for a claim.",
+            reasons.join(", ")
+        );
+        if report.blocking_violation {
+            return Err(format!(
+                "{message} You can still run a local diagnostic without a code."
+            ));
+        }
+        log(format!("Local diagnostic only. {message}"));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod preflight_tests {
+    use super::*;
+
+    #[test]
+    fn clean_claims_block_mods_without_changing_files_or_local_diagnostics() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let exe = dir.join("build.exe");
+        let game = dir.join("game.exe");
+        let mut messages = Vec::new();
+        let mut log = |line| messages.push(line);
+        check_run_folders(&game, &exe, true, &mut log).unwrap();
+        let ini = dir.join("truekeys.ini");
+        fs::write(&ini, b"local").unwrap();
+        let err = check_run_folders(&game, &exe, true, &mut log).unwrap_err();
+        assert!(err.contains("TrueKeys"));
+        check_run_folders(&game, &exe, false, &mut log).unwrap();
+        assert!(messages[0].contains("Local diagnostic"));
+        assert_eq!(fs::read(ini).unwrap(), b"local");
+    }
+}

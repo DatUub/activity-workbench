@@ -59,7 +59,7 @@ pub(super) fn submitted(drafts: &[Draft], spec: &RunSpec) -> bool {
         !d.crashed
             && d.run_code.eq_ignore_ascii_case(&spec.run_code)
             && d.console == spec.console
-            && matches!(d.status, DraftStatus::Sent | DraftStatus::LateAccepted)
+            && d.status == DraftStatus::Sent
     })
 }
 pub(super) fn same_run(a: &RunSpec, b: &RunSpec) -> bool {
@@ -323,11 +323,11 @@ impl AppState {
                     return Task::none();
                 }
             };
-            let sent = matches!(draft.status, DraftStatus::Sent | DraftStatus::LateAccepted);
+            let sent = draft.status == DraftStatus::Sent;
             let needs_review = error.is_some()
                 || !matches!(
                     draft.status,
-                    DraftStatus::Pending | DraftStatus::Sent | DraftStatus::LateAccepted
+                    DraftStatus::Pending | DraftStatus::Sent
                 );
             let status = if let Some(e) = error {
                 format!("saved locally. Upload failed. {e}")

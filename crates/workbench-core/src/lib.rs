@@ -11,6 +11,7 @@ pub mod build_fetch;
 pub mod claims;
 pub mod client;
 pub mod drafts;
+mod kit_result;
 pub mod flight;
 pub mod runtime;
 pub mod runs;

@@ -29,6 +29,8 @@ pub enum DraftStatus {
     Pending,
     Sent,
     LateAccepted,
+    PendingReview,
+    NotCounted,
     QuarantinedPii,
     HardwareMismatch,
     DeadExpired,
@@ -40,6 +42,8 @@ impl DraftStatus {
             DraftStatus::Pending => "pending",
             DraftStatus::Sent => "sent",
             DraftStatus::LateAccepted => "late_accepted",
+            DraftStatus::PendingReview => "pending_review",
+            DraftStatus::NotCounted => "not_counted",
             DraftStatus::QuarantinedPii => "quarantined_pii",
             DraftStatus::HardwareMismatch => "hardware_mismatch",
             DraftStatus::DeadExpired => "dead_expired",
@@ -98,6 +102,17 @@ pub struct Draft {
 }
 
 impl Draft {
+    // Older clients mixed hardware telemetry, warmups and frame samples.
+    // Recompute unsent previews only from the already reviewed files.
+    fn refresh_kit_preview(&mut self) {
+        if self.status == DraftStatus::Pending {
+            if let Ok(Some(kit)) = crate::kit_result::inspect(&self.files, &self.console) {
+                self.crashed |= kit.crashed;
+                self.stats = if self.crashed { FrameStats::default() } else { kit.stats };
+                self.samples.clear();
+            }
+        }
+    }
     pub fn is_expired(&self, now_unix: i64) -> bool {
         matches!(self.expires_at, Some(exp) if now_unix > exp)
     }
@@ -234,6 +249,7 @@ impl DraftQueue {
         // both paths agree about the on-disk status. The freshly-read draft
         // is saved back whole, so a quarantined draft keeps its status and
         // PII counts until it actually expires.
+        draft.refresh_kit_preview();
         let before = draft.status.clone();
         draft.refresh_expiry(chrono::Utc::now().timestamp());
         if draft.status != before {
@@ -249,6 +265,7 @@ impl DraftQueue {
                 let manifest = entry.path().join("manifest.json");
                 if let Ok(text) = std::fs::read_to_string(&manifest) {
                     if let Ok(mut d) = serde_json::from_str::<Draft>(&text) {
+                        d.refresh_kit_preview();
                         let before = d.status.clone();
                         d.refresh_expiry(now);
                         // Persist expiry transitions (best-effort) so load()
@@ -301,8 +318,9 @@ fn make_preview(text: &str) -> String {
 
 fn scrub_bytes_file(name: &str, data: &[u8]) -> ExpandedFile {
     let ext = extension_of(name);
-    let base = name.rsplit('/').next().unwrap_or(name).to_lowercase();
-    if base == "pc-info.json" {
+    // JSON escaping can hide local paths (including Windows named pipes)
+    // until the receiver parses the manifest or pass receipts.
+    if ext == ".json" {
         let decoded = decode_text_bytes(data);
         let (text, counts) = match serde_json::from_str::<Value>(&decoded) {
             Ok(parsed) if parsed.is_object() => {
@@ -695,8 +713,13 @@ pub fn build_draft(
     }
 
     let pc_info = extract_pc_info(&expanded);
-    let (stats, samples) = extract_stats(&expanded);
-    let crash_summary = if options.crashed {
+    let kit = crate::kit_result::inspect(&draft_files, &console)?;
+    let crashed = options.crashed || kit.as_ref().is_some_and(|k| k.crashed);
+    let (stats, samples) = match kit {
+        Some(kit) => (if crashed { FrameStats::default() } else { kit.stats }, Vec::new()),
+        None => extract_stats(&expanded),
+    };
+    let crash_summary = if crashed {
         let texts: Vec<&str> = expanded.iter().filter_map(|f| f.text.as_deref()).collect();
         extract_crash_summary(&texts)
     } else {
@@ -717,7 +740,7 @@ pub fn build_draft(
         id,
         run_code: run_code.to_string(),
         console: console.to_string(),
-        crashed: options.crashed,
+        crashed,
         status: DraftStatus::Pending,
         created_at: now,
         expires_at: options.expires_at,
@@ -775,24 +798,47 @@ pub fn send_draft(queue: &DraftQueue, client: &ActivityClient, draft: &mut Draft
             draft.status.as_str()
         )));
     }
-    // Pre-send verification gate.
-    let request = draft.to_request();
-    let probe = json!({"pc_info": request.pc_info.to_value(), "payload": request.payload});
-    let probe_value = serde_json::to_value(&probe).unwrap_or(Value::Null);
-    let findings = scan_payload_for_pii(&probe_value, &[]);
-    // replacement_counts lives inside payload; its keys are category names,
-    // not PII. scan_payload_for_pii only walks strings/keys, so no false hit.
+    // Older drafts can predate JSON-aware scrubbing. Recheck decoded kit
+    // values, raw file text and names before touching the network.
+    let kit = crate::kit_result::inspect(&draft.files, &draft.console)?;
+    let findings = if kit.is_none() {
+        let request = draft.to_request();
+        let probe = json!({"pc_info": request.pc_info.to_value(), "payload": request.payload});
+        scan_payload_for_pii(&probe, &[])
+    } else {
+        let mut counts = scan_payload_for_pii(&draft.pc_info.to_value(), &[]);
+        for file in &draft.files {
+            for (key, n) in crate::scrub::scan_pii(&file.name, &[]) {
+                *counts.entry(key).or_default() += n;
+            }
+            for (key, n) in crate::scrub::scan_entry_text(&file.name, &file.text) {
+                *counts.entry(key).or_default() += n;
+            }
+        }
+        counts
+    };
     if !findings.is_empty() {
         draft.status = DraftStatus::QuarantinedPii;
         draft.pii_counts = findings;
         queue.save(draft)?;
         return Ok(DraftStatus::QuarantinedPii);
     }
-    let payload_value = request.to_value();
-    match client.send_draft(&payload_value) {
+    let delivery = if let Some(kit) = kit {
+        // Kit captures can exceed the 4 MiB JSON route many times over.
+        // The bot independently rechecks the kit and the claim from these files.
+        let bytes = crate::kit_result::reviewed_zip(&draft.files)?;
+        client.send_draft_zip(&bytes, "workbench-scrubbed.zip", &draft.run_code,
+            Some(&draft.console), draft.crashed || kit.crashed)
+            .and_then(|r| ActivityClient::draft_response(r.status, &r.body))
+    } else {
+        client.send_draft(&draft.to_request().to_value())
+    };
+    match delivery {
         Ok(resp) => {
             match resp.outcome {
                 DraftSendOutcome::Accepted => draft.status = DraftStatus::Sent,
+                DraftSendOutcome::PendingReview => draft.status = DraftStatus::PendingReview,
+                DraftSendOutcome::NotCounted => draft.status = DraftStatus::NotCounted,
                 DraftSendOutcome::LateAccepted => draft.status = DraftStatus::LateAccepted,
                 DraftSendOutcome::Quarantined { pii_counts } => {
                     draft.status = DraftStatus::QuarantinedPii;

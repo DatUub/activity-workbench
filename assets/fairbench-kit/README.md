@@ -210,6 +210,16 @@ fails. A generic cut alone does not flip `consoleValuesHeld`. Only the pre-exist
 and shader-replacement cuts flip it, and the G1-G4 plus Item 5 gates keep their own counter
 rules in `audit_gates.ps1`.
 
+G3 checks every measured pass independently. Each pass needs zero
+`waits_passed_unmet` (also logged as `unmet_waits`), `forced_submissions` and
+`presents_waited_unmet`, at least two valid PresentMon frames, 100% application
+frames and a median Display/Present ratio between 0.97 and 1.03 inclusive.
+Missing measurements produce `HOLD` with the pass and field in
+`gates.G3.missingEvidence`. A measured violation still produces `FAIL` if
+another field is missing. Warmups cannot fill gaps in measured passes.
+Run `powershell.exe -NoProfile -File tests/test_g3.ps1` from the kit
+directory to check these cases without launching a game.
+
 Dropped and skipped draws follow kit 4. Skipped or dropped draws are log cuts, so dropped
 evidence is shortcut evidence, not tolerated evidence: a dropped-per-frame reading (the mean
 reaching the 0.05 averaging threshold, or any single reading at or above it), a dropped count

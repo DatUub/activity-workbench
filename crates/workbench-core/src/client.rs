@@ -120,6 +120,8 @@ pub struct AssignmentsResponse {
 pub enum DraftSendOutcome {
     Accepted,
     LateAccepted,
+    PendingReview,
+    NotCounted,
     Quarantined { pii_counts: serde_json::Map<String, Value> },
     HardwareMismatch { field: String },
 }
@@ -465,20 +467,8 @@ impl ActivityClient {
     /// as a counts-only draft) return `Ok` with status + body preserved;
     /// other non-2xx statuses surface as `ClientError::Status`.
     ///
-    /// Known tester-bot dependency (Lane H, 2026-12-19): since kit commit
-    /// `360f1d1` every FairBench result ZIP carries a top-level
-    /// `build-info.json`, and the bot's `drafts_zip` layout detection
-    /// treats any top-level `run-info.json` OR `build-info.json` as the
-    /// official kit layout. A raw build-info-carrying FairBench ZIP is
-    /// therefore diverted to the official path and currently fails there
-    /// (`400 missing_run_code` / `missing_pc_info`) even with an explicit
-    /// multipart `run_code`, until the proposed bot fix (manifest-first
-    /// detection when `run-info.json` is absent) lands. This method is
-    /// correct against the intended contract once that fix lands today
-    /// the JSON `POST /luna/drafts` path (`send_draft` after
-    /// `build_draft`, used by the GUI auto-send) is the unaffected
-    /// delivery route for FairBench ZIPs. See the known-bug mock test in
-    /// `client_mock_tests.rs`.
+    /// The unified bot detects FairBench by its manifest even when build-info
+    /// is present. Workbench sends only the locally reviewed text snapshot.
     pub fn send_draft_zip(
         &self,
         zip_bytes: &[u8],
@@ -515,6 +505,7 @@ impl ActivityClient {
             let req = self
                 .agent
                 .post(&self.url("/api/v1/drafts/zip"))
+                .timeout(Duration::from_secs(180))
                 .set("Authorization", &format!("Bearer {token}"))
                 .set(
                     "Content-Type",
@@ -535,7 +526,7 @@ impl ActivityClient {
     /// non-object) bodies are decode errors, never `Accepted`: a garbage
     /// `200` is a JSON error and a garbage/other `422` stays an HTTP status
     /// error carrying the raw body.
-    fn draft_response(status: u16, body: &str) -> Result<DraftSendResponse, ClientError> {
+    pub(crate) fn draft_response(status: u16, body: &str) -> Result<DraftSendResponse, ClientError> {
         let raw: Value = serde_json::from_str(body).map_err(|e| {
             if status == 422 {
                 ClientError::Status { status, body: body.to_string() }
@@ -550,7 +541,9 @@ impl ActivityClient {
                 ClientError::Json(format!("non-object JSON in HTTP {status} response"))
             });
         }
-        let outcome = if status == 202 {
+        let outcome = if status == 202 && raw["contamination_pending"] == true {
+            DraftSendOutcome::PendingReview
+        } else if status == 202 && raw["late"] == true {
             DraftSendOutcome::LateAccepted
         } else if raw.get("quarantined").and_then(|v| v.as_bool()).unwrap_or(false) {
             let counts = raw
@@ -565,7 +558,14 @@ impl ActivityClient {
         } else if status == 422 {
             return Err(ClientError::Status { status, body: body.to_string() });
         } else {
-            DraftSendOutcome::Accepted
+            if status != 200 || raw["accepted"] != true {
+                return Err(ClientError::Json("The bot did not confirm draft acceptance".into()));
+            }
+            if raw["counts_toward_coverage"] == false || raw["crashed"] == true || raw["dirty_parity"] == true {
+                DraftSendOutcome::NotCounted
+            } else {
+                DraftSendOutcome::Accepted
+            }
         };
         Ok(DraftSendResponse { status, outcome, raw })
     }

@@ -267,7 +267,7 @@ fn status_color(s: &DraftStatus) -> Color {
     match s {
         DraftStatus::Pending => Color::from_rgb8(90, 140, 220),
         DraftStatus::Sent => Color::from_rgb8(60, 170, 90),
-        DraftStatus::LateAccepted => Color::from_rgb8(190, 160, 60),
+        DraftStatus::LateAccepted | DraftStatus::PendingReview | DraftStatus::NotCounted => Color::from_rgb8(190, 160, 60),
         DraftStatus::QuarantinedPii => Color::from_rgb8(210, 70, 60),
         DraftStatus::HardwareMismatch => Color::from_rgb8(210, 110, 40),
         DraftStatus::DeadExpired => Color::from_rgb8(120, 120, 130),
@@ -2287,12 +2287,20 @@ impl AppState {
         Task::perform(
             blocking(
                 move || -> Result<(bool, String, Option<String>, FairBenchRunTail), String> {
+                    let game = Path::new(settings.game_exe.trim());
+                    let check = |path: &Path| workbench_core::runtime::check_run_folders(
+                        game, path, !code.is_empty(), &mut |line| push_shared_line(&log_buffer, line),
+                    );
+                    check(Path::new(&exe))?;
                     let staged = workbench_core::runtime::prepare_build_runtime(
                         &home,
                         Path::new(&exe),
                         settings.tool_downloads_enabled(),
                         &mut |line| push_shared_line(&log_buffer, line),
                     )?;
+                    if staged != Path::new(&exe) {
+                        check(&staged)?;
+                    }
                     let launch_args = launch_args_for_run(
                         &script,
                         &staged.to_string_lossy(),
@@ -4092,6 +4100,15 @@ impl AppState {
             )));
             if let Some(summary) = &draft.crash_summary {
                 list = list.push(text(format!("crash_summary: {summary}")));
+            }
+            if draft.status == DraftStatus::LateAccepted {
+                list = list.push(text("Received after the deadline. A lead must approve this run before it counts."));
+            }
+            if draft.status == DraftStatus::PendingReview {
+                list = list.push(text("Received by the bot. A lead needs to review the files before this run can count."));
+            }
+            if draft.status == DraftStatus::NotCounted {
+                list = list.push(text("Received for diagnostics. The claim still needs a clean run."));
             }
             if draft.status == DraftStatus::QuarantinedPii {
                 let counts_txt = draft

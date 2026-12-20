@@ -144,6 +144,8 @@ pub fn is_stripped_entry(name: &str, opts: &ScrubOptions) -> bool {
 
 /// Decode UTF-8 or UTF-16LE/BE text bytes (with or without BOM), matching scrub.py.
 pub fn decode_text_bytes(raw: &[u8]) -> String {
+    // Windows PowerShell writes UTF-8 JSON and CSV with this marker.
+    let raw = raw.strip_prefix(b"\xef\xbb\xbf").unwrap_or(raw);
     if raw.starts_with(b"\xff\xfe") || raw.starts_with(b"\xfe\xff") {
         return decode_utf16(raw, true);
     }
@@ -930,7 +932,6 @@ pub(crate) fn scrub_zip_entries_inner(
         }
         let safe_name = sanitize_zip_member_name(entry.name());
         let ext = extension_of(&safe_name);
-        let base = safe_name.rsplit('/').next().unwrap_or(&safe_name).to_lowercase();
 
         if is_stripped_entry(&safe_name, opts) {
             continue;
@@ -961,7 +962,7 @@ pub(crate) fn scrub_zip_entries_inner(
                 }
             }
             out_entries.push(ScrubbedEntry { name: safe_name, counts: merged, report, text: None, data: nested_bytes });
-        } else if base == "pc-info.json" {
+        } else if ext == ".json" {
             let decoded = decode_text_bytes(&data);
             let (new_data, counts, text) = match serde_json::from_str::<Value>(&decoded) {
                 Ok(parsed) if parsed.is_object() => {
@@ -1042,6 +1043,21 @@ pub fn counts_total(report: &BTreeMap<String, BTreeMap<String, u64>>) -> BTreeMa
     totals
 }
 
+/// Check literal text (including keys) and unescaped JSON values. Count a
+/// finding once when both representations contain the same sensitive data.
+pub fn scan_entry_text(name: &str, text: &str) -> BTreeMap<String, u64> {
+    let mut counts = scan_pii(text, &[]);
+    if extension_of(name) == ".json" {
+        if let Ok(parsed) = serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}')) {
+            for (key, n) in scan_payload_for_pii(&parsed, &[]) {
+                let count = counts.entry(key).or_default();
+                *count = (*count).max(n);
+            }
+        }
+    }
+    counts
+}
+
 /// Scan a ZIP archive's original entries with `scan_pii` semantics (including
 /// one percent-decode pass) and return true per-file findings. Unlike the
 /// scrub report, this never depends on what scrubbing happened to replace.
@@ -1103,7 +1119,6 @@ pub fn scan_zip_bytes(
                 scan_inner(&data, opts, depth + 1, budget, &format!("{full_name}/"), out)?;
                 continue;
             }
-            let base = safe_name.rsplit('/').next().unwrap_or(&safe_name).to_lowercase();
             let is_text = TEXT_EXTS.contains(&ext.as_str())
                 || data.starts_with(b"\xff\xfe")
                 || data.starts_with(b"\xfe\xff")
@@ -1112,14 +1127,7 @@ pub fn scan_zip_bytes(
                 continue;
             }
             let decoded = decode_text_bytes(&data);
-            let counts = if base == "pc-info.json" {
-                match serde_json::from_str::<Value>(&decoded) {
-                    Ok(parsed) => scan_payload_for_pii(&parsed, &[]),
-                    Err(_) => scan_pii(&decoded, &[]),
-                }
-            } else {
-                scan_pii(&decoded, &[])
-            };
+            let counts = scan_entry_text(&safe_name, &decoded);
             if !counts.is_empty() {
                 out.insert(full_name, counts);
             }

@@ -9,7 +9,7 @@ gate receipts use schema v1 (`schemas/gate_receipt.schema.json`, fixtures in
 
 ## Windows build
 
-The v0.9.0 portable bundle includes `activity-workbench.exe` and the
+The v0.9.1 portable bundle includes `activity-workbench.exe` and the
 `fairbench-kit/` folder with its scripts, saves, PresentMon and scrubber.
 Keep them together in a writable folder. Published builds are listed on
 [GitHub Releases](https://github.com/DatUub/activity-workbench/releases).
@@ -121,9 +121,31 @@ Nothing is fetched until Connect + the Transparency Screen are accepted
 | Results | Review freecam flights and FairBench gate receipts. |
 | Settings | Configure the API address, pairing, privacy, kit location and idle thresholds. |
 
-Cross-cutting behavior:
+### What gets sent
 
-Cross-cutting behavior:
+Workbench checks the game and build folders for mod files before launching a
+claim. If it finds TrueKeys files or logs, ViceRPF, a leftover camera plug-in
+or extra mod DLLs, it stops and leaves the folders alone. Use a clean install
+for a claim. A local run without a code can still run with a warning.
+
+For kit results, Workbench compresses the scrubbed text files shown in Drafts
+and sends that snapshot to `POST /api/v1/drafts/zip`. It never reopens the
+original ZIP for this upload. Screenshots and binary attachments stay local.
+The standalone CLI command `draft send-zip` takes the supplied archive as-is.
+Use a previously scrubbed ZIP with that command. Rebuild a quarantined draft
+from the original result to apply the current scrubber.
+
+Series S prefers the measured RT-off open-world pass. Series X prefers the
+RT-on pass. If the preferred result is absent, Workbench checks the other
+open-world pass and then the prologue. Warmups and recovery probes are excluded.
+
+| Draft status | What to do |
+|---|---|
+| `sent` | The bot accepted the upload. Check Results for any outstanding gates. |
+| `pending_review` | A lead must review the run before it can count. |
+| `late_accepted` | A lead must approve the late result. |
+| `not_counted` | The bot received diagnostic evidence. The claim still needs a clean run. |
+| `quarantined_pii` | Review the privacy findings and rebuild the draft. |
 
 - **Scrub-before-send:** drafts are scrubbed on-device (UTF-8/UTF-16, ZIPs
   including nested depth 2, `.7z`), then pre-send scanned; anything still

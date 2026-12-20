@@ -228,20 +228,29 @@ fn send_zip_crashed_true_and_console_omitted_when_unset() {
     server.finish();
 }
 
-/// KNOWN-BUG contract test (Lane H, 2026-12-19): FairBench result ZIPs
-/// since kit commit `360f1d1` carry a top-level `build-info.json`. The
-/// tester bot's `drafts_zip` detection treats any top-level
-/// `build-info.json` as official-kit layout, so a raw FairBench ZIP is
-/// diverted off the FairBench path and fails `400 missing_pc_info` (or
-/// `missing_run_code`) even though the multipart `run_code` is supplied
-/// here. This mock simulates that CURRENT bot response; the client must
-/// surface it as a status error (not swallow it as success) so CLI/GUI
-/// callers see the rejection. When the proposed manifest-first bot fix
-/// lands, update this test to expect the FairBench `200` and drop the
-/// known-bug label. The GUI auto-send path does not depend on this: it
-/// uses JSON `POST /luna/drafts` via `build_draft` + `send_draft`.
 #[test]
-fn send_zip_build_info_fairbench_zip_current_bot_400_known_bug() {
+fn review_and_diagnostic_outcomes_are_never_clean_submissions() {
+    let server = MockServer::start(vec![
+        (202, r#"{"contamination_pending":true}"#.into()),
+        (200, r#"{"accepted":true,"counts_toward_coverage":false}"#.into()),
+        (200, r#"{"accepted":true,"crashed":true}"#.into()),
+        (200, r#"{"accepted":false}"#.into()),
+        (202, r#"{"accepted":true}"#.into()),
+    ]);
+    let client = ActivityClient::new(settings_for(&server.base_url));
+    for expected in [DraftSendOutcome::PendingReview, DraftSendOutcome::NotCounted, DraftSendOutcome::NotCounted] {
+        assert_eq!(client.send_draft(&draft_payload()).unwrap().outcome, expected);
+    }
+    for _ in 0..2 {
+        assert!(client.send_draft(&draft_payload()).is_err());
+    }
+    server.finish();
+}
+
+/// Legacy bot versions rejected FairBench bundles containing build-info.json.
+/// Surface this rejection so the tester can keep the draft and retry.
+#[test]
+fn send_zip_surfaces_legacy_bot_layout_error() {
     let server = MockServer::start(vec![(400, r#"{"error":"missing_pc_info"}"#.to_string())]);
     let client = ActivityClient::new(settings_for(&server.base_url));
     let err = client

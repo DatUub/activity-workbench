@@ -559,7 +559,13 @@ fn run_fairbench_command(
             .into())
         }
     };
+    if let Some(game) = std::env::var_os("FAIRBENCH_GAME_EXE") {
+        let claimed = std::env::var("BENCH_RUN_CODE").is_ok_and(|v| !v.trim().is_empty());
+        workbench_core::runtime::check_run_folders(Path::new(&game), exe, claimed, &mut |line| eprintln!("{line}"))?;
+    }
     let status = std::process::Command::new("powershell")
+        .env_remove("PSModulePath")
+        .env_remove("RUST_LOG")
         .arg("-ExecutionPolicy")
         .arg("Bypass")
         .arg("-File")
