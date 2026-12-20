@@ -13,6 +13,7 @@ pub mod client;
 pub mod drafts;
 pub mod runs;
 pub mod settings;
+pub mod updates;
 
 pub use build_fetch::{
     build_dir_for, build_slug, build_target_for_spec, detect_build_system, fetch_site_builds,
@@ -34,3 +35,7 @@ pub use scrub::{
 pub use runs::{list_gate_runs, load_gate_run, GateRunListing, LoadedGateRun};
 pub use settings::Settings;
 pub use telemetry::{DraftRequest, Payload, PcInfo};
+pub use updates::{
+    fetch_latest_release, fetch_latest_release_from, is_newer_version, parse_latest_release_json,
+    ReleaseInfo, GITHUB_LATEST_RELEASE_URL, GITHUB_RELEASE_TAG_URL_BASE,
+};

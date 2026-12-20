@@ -11,13 +11,13 @@ gate receipts use schema v1 (`schemas/gate_receipt.schema.json`, fixtures in
 
 Releases: <https://github.com/DatUub/activity-workbench/releases>
 
-Latest release **v0.5.1** (Windows x64):
+Latest release **v0.6.0** (Windows x64):
 
-- `activity-workbench-v0.5.1-windows-x64.zip` — portable GUI
+- `activity-workbench-v0.6.0-windows-x64.zip` — portable GUI
   (`activity-workbench.exe`) with the bundled FairBench kit in a
   `fairbench-kit/` folder. Extract anywhere and run; no installer, no
   `%APPDATA%` state.
-- `fairbench-kit-v0.5.1.zip` — the FairBench kit on its own (scripts,
+- `fairbench-kit-v0.6.0.zip` — the FairBench kit on its own (scripts,
   saves, `tools/PresentMon.exe`, bundled CLI scrubber) for running benches
   without the GUI.
 
@@ -125,7 +125,16 @@ Opt-in, never opt-out. All four switches in `settings.json` default OFF:
 - `connect_activity` — master switch; OFF means no socket is ever opened.
 - `send_screenshots` — OFF strips screenshots from drafts.
 - `auto_send_runs` — OFF means manual send only, one attempt per click.
-- `check_github_updates` — OFF means no GitHub release requests at launch.
+- `check_github_updates` — ON makes one background GitHub
+  `releases/latest` GET (`api.github.com/repos/DatUub/activity-workbench`)
+  shortly after launch, only when `connect_activity` is on and the
+  Transparency Screen has been accepted (**Check now** in Settings &
+  Pairing re-runs the same check on demand). The returned release tag
+  is compared with the compiled-in app version; if newer, a banner
+  offers an **Open release page** button (and the Activity Log line
+  carries the release URL). Nothing is ever downloaded or
+  auto-installed. OFF — or Connect off at launch —
+  means no GitHub request is made.
 
 Pairing additionally requires accepting the Transparency Screen.
 Scrubbing replaces only private substrings (`[folder]`, `[user]`,

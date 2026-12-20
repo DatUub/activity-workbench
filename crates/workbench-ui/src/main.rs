@@ -37,6 +37,11 @@ use workbench_core::settings::{
     DEFAULT_MAX_BACKGROUND_GPU_PCT,
 };
 use workbench_core::telemetry::HwProbeSnapshot;
+use workbench_core::updates::{fetch_latest_release, is_newer_version, ReleaseInfo};
+
+/// Compiled app version (the `workbench-ui` package version), compared
+/// against the latest GitHub release tag by the update check.
+const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tab {
@@ -142,6 +147,7 @@ enum Message {
     FairBenchAutoSendResult(Result<(String, ToastKind), String>),
     RunAbortResult(Result<String, String>),
     ExternalLinkResult(Result<String, String>),
+    UpdateChecked(Result<ReleaseInfo, String>),
     // User actions.
     RefreshAssignments,
     RefreshSiteBuilds,
@@ -157,6 +163,8 @@ enum Message {
     ConfirmUnlinkClicked,
     CancelUnlink,
     DoUnlink,
+    CheckUpdates,
+    OpenReleasePage,
     OpenTransparencyModal,
     CloseTransparencyModal,
     TransparencyCheckChanged(bool),
@@ -1300,6 +1308,83 @@ fn truncate_status_line(text: &str, max_chars: usize) -> String {
     }
 }
 
+/// A newer GitHub release found by the update check, stored for the
+/// persistent banner. Nothing is auto-downloaded or auto-installed; the
+/// banner only offers to open `html_url` in the OS browser.
+#[derive(Debug, Clone, PartialEq)]
+struct UpdateInfo {
+    tag_name: String,
+    html_url: String,
+}
+
+impl From<&ReleaseInfo> for UpdateInfo {
+    fn from(info: &ReleaseInfo) -> Self {
+        Self {
+            tag_name: info.tag_name.clone(),
+            html_url: info.html_url.clone(),
+        }
+    }
+}
+
+/// `0.6.1` / `v0.6.1` / `V0.6.1` all display as `v0.6.1`.
+fn normalize_version_tag(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let core = trimmed
+        .strip_prefix('v')
+        .or_else(|| trimmed.strip_prefix('V'))
+        .unwrap_or(trimmed);
+    format!("v{core}")
+}
+
+/// Toast text for a newer release, e.g.
+/// `Update available: v0.6.1 (you have v0.6.0) — <url>`.
+fn update_available_toast(latest_tag: &str, current_version: &str, html_url: &str) -> String {
+    format!(
+        "Update available: {} (you have {}) — {}",
+        normalize_version_tag(latest_tag),
+        normalize_version_tag(current_version),
+        html_url.trim()
+    )
+}
+
+/// Toast text when the compiled version is already the latest, e.g.
+/// `activity-workbench v0.6.0 is up to date`.
+fn up_to_date_toast(current_version: &str) -> String {
+    format!(
+        "activity-workbench {} is up to date",
+        normalize_version_tag(current_version)
+    )
+}
+
+/// Banner text for a stored update, e.g. `Update available: v0.6.1`
+/// (paired with the "Open release page" button in the banner).
+fn update_banner_text(latest_tag: &str) -> String {
+    format!("Update available: {}", normalize_version_tag(latest_tag))
+}
+
+/// Open a release page URL in the OS browser. Spawn failures become
+/// `Err` strings for a warning toast; this never panics and never
+/// downloads anything itself.
+fn open_release_url(url: &str) -> Result<String, String> {
+    let url = url.trim();
+    if url.is_empty() {
+        return Err("no release page URL to open".to_string());
+    }
+    #[cfg(windows)]
+    let spawned = Command::new("cmd")
+        .arg("/C")
+        .arg("start")
+        .arg("")
+        .arg(url)
+        .spawn();
+    #[cfg(target_os = "macos")]
+    let spawned = Command::new("open").arg(url).spawn();
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    let spawned = Command::new("xdg-open").arg(url).spawn();
+    spawned.map_err(|e| format!("failed to open release page {url}: {e}"))?;
+    Ok(format!("opened release page {url}"))
+}
+
 struct AppState {
     active_tab: Tab,
     settings: Settings,
@@ -1364,6 +1449,13 @@ struct AppState {
     latest_log_path: PathBuf,
     log_write_warned: bool,
     toast: Option<(ToastKind, String)>,
+    /// Newer-release banner state: set when the update check finds a
+    /// release newer than `APP_VERSION`, cleared when a later check
+    /// reports up to date.
+    update_info: Option<UpdateInfo>,
+    /// Last update-check status shown in Settings near "Check now"
+    /// (`not checked`, `checking…`, up-to-date / available / failed).
+    update_status_text: String,
     now_unix: i64,
     kit_path_override_text: String,
     idle_cpu_text: String,
@@ -1437,6 +1529,8 @@ impl AppState {
             latest_log_path,
             log_write_warned: false,
             toast: None,
+            update_info: None,
+            update_status_text: "not checked".to_string(),
             now_unix: chrono::Utc::now().timestamp(),
             kit_path_override_text: kit_override_text,
             idle_cpu_text,
@@ -1478,9 +1572,19 @@ impl AppState {
         // unless Connect + transparency are already on (no sockets
         // and no warning toast at boot when opted out).
         let site_builds_task = state.site_builds_task(false);
+        // GitHub update check: one background task after boot, only
+        // when `check_github_updates` is on and the network opt-ins
+        // pass (see `update_check_task`); never blocks startup.
+        let update_task = state.update_check_task(false);
         (
             state,
-            Task::batch([drafts_task, dirty_task, probe_task, site_builds_task]),
+            Task::batch([
+                drafts_task,
+                dirty_task,
+                probe_task,
+                site_builds_task,
+                update_task,
+            ]),
         )
     }
 
@@ -1793,6 +1897,43 @@ impl AppState {
         Task::perform(
             blocking(move || fetch_site_builds().map_err(|e| e.to_string())),
             Message::SiteBuildsLoaded,
+        )
+    }
+
+    /// One GitHub update check (a single `releases/latest` GET on a
+    /// worker thread). Boot (`manual=false`) fires only when
+    /// `check_github_updates` is on and `network_allowed` passes —
+    /// with the toggle OFF no socket is opened and nothing is toasted.
+    /// The manual "Check now" button (`manual=true`) runs the same
+    /// check on demand and explains via toast when either gate is off.
+    /// Results land in `Message::UpdateChecked`; nothing is ever
+    /// auto-downloaded or auto-installed.
+    fn update_check_task(&mut self, manual: bool) -> Task<Message> {
+        if self.active_ops.contains("update-check") {
+            if manual {
+                self.log(ToastKind::Warning, "update check already in progress");
+            }
+            return Task::none();
+        }
+        if !self.settings.check_github_updates {
+            if manual {
+                self.log(
+                    ToastKind::Warning,
+                    "update check skipped: Check GitHub for updates is OFF in Settings; \
+                     no network call made",
+                );
+            }
+            return Task::none();
+        }
+        if !self.network_allowed("update check") {
+            return Task::none();
+        }
+        self.active_ops.insert("update-check".to_string());
+        self.update_status_text = "checking…".to_string();
+        let version = APP_VERSION.to_string();
+        Task::perform(
+            blocking(move || fetch_latest_release(&version)),
+            Message::UpdateChecked,
         )
     }
 
@@ -2818,6 +2959,49 @@ impl AppState {
                     Task::none()
                 }
             },
+            Message::UpdateChecked(result) => {
+                self.active_ops.remove("update-check");
+                match result {
+                    Ok(info) => {
+                        if is_newer_version(&info.tag_name, APP_VERSION) {
+                            let toast =
+                                update_available_toast(&info.tag_name, APP_VERSION, &info.html_url);
+                            self.update_status_text = toast.clone();
+                            self.update_info = Some(UpdateInfo::from(&info));
+                            self.log(ToastKind::Info, toast);
+                        } else {
+                            self.update_info = None;
+                            let toast = up_to_date_toast(APP_VERSION);
+                            self.update_status_text = toast.clone();
+                            self.log(ToastKind::Info, toast);
+                        }
+                    }
+                    Err(e) => {
+                        // Keep any previously found banner; a transient
+                        // failure (offline, rate limit) is not news.
+                        let toast = if e.starts_with("update check failed:") {
+                            e
+                        } else {
+                            format!("update check failed: {e}")
+                        };
+                        self.update_status_text = toast.clone();
+                        self.log(ToastKind::Warning, toast);
+                    }
+                }
+                Task::none()
+            }
+            Message::CheckUpdates => self.update_check_task(true),
+            Message::OpenReleasePage => {
+                let Some(info) = self.update_info.clone() else {
+                    return Task::none();
+                };
+                // Spawn failures land in ExternalLinkResult as a
+                // warning toast; the UI never crashes on them.
+                Task::perform(
+                    blocking(move || open_release_url(&info.html_url)),
+                    Message::ExternalLinkResult,
+                )
+            }
             Message::RefreshAssignments => self.assignments_task(),
             Message::RefreshSiteBuilds => self.site_builds_task(true),
             Message::SiteBuildSelected(label) => {
@@ -3173,6 +3357,24 @@ impl AppState {
                         background: Some(iced::Background::Color(bg)),
                         ..Default::default()
                     }),
+            );
+        }
+        if let Some(info) = &self.update_info {
+            main = main.push(
+                container(
+                    row![
+                        text(update_banner_text(&info.tag_name))
+                            .color(Color::from_rgb8(255, 235, 160)),
+                        button(text("Open release page")).on_press(Message::OpenReleasePage),
+                    ]
+                    .spacing(10),
+                )
+                .width(Length::Fill)
+                .padding(8)
+                .style(|_| container::Style {
+                    background: Some(iced::Background::Color(Color::from_rgb8(120, 95, 20))),
+                    ..Default::default()
+                }),
             );
         }
         main = main.push(match self.active_tab {
@@ -4003,10 +4205,15 @@ impl AppState {
                 .on_toggle(|v| Message::ToggleSetting(SettingToggle::AutoSend, v)),
         );
         col = col.push(
-            toggler(self.settings.check_github_updates)
-                .label("Check GitHub for updates")
-                .on_toggle(|v| Message::ToggleSetting(SettingToggle::GithubUpdates, v)),
+            row![
+                toggler(self.settings.check_github_updates)
+                    .label("Check GitHub for updates")
+                    .on_toggle(|v| Message::ToggleSetting(SettingToggle::GithubUpdates, v)),
+                button(text("Check now")).on_press(Message::CheckUpdates),
+            ]
+            .spacing(8),
         );
+        col = col.push(text(format!("update check: {}", self.update_status_text)).size(12));
         col = col.push(hrule());
         col = col.push(text("FairBench idle preflight").size(16));
         col = col.push(
@@ -4350,6 +4557,141 @@ mod tests {
         assert_eq!(console_values_held_line(Some(true)), "consoleValuesHeld: true");
         assert_eq!(console_values_held_line(Some(false)), "consoleValuesHeld: false");
         assert_eq!(console_values_held_line(None), "consoleValuesHeld: unknown");
+    }
+
+    fn release_info(tag: &str) -> ReleaseInfo {
+        ReleaseInfo {
+            tag_name: tag.to_string(),
+            name: None,
+            html_url: format!(
+                "https://github.com/DatUub/activity-workbench/releases/tag/{tag}"
+            ),
+            published_at: None,
+            prerelease: false,
+            draft: false,
+        }
+    }
+
+    #[test]
+    fn update_text_helpers_normalize_v_prefix() {
+        assert_eq!(update_banner_text("v0.6.1"), "Update available: v0.6.1");
+        assert_eq!(update_banner_text("0.6.1"), "Update available: v0.6.1");
+        assert_eq!(update_banner_text("V0.7.0"), "Update available: v0.7.0");
+        assert_eq!(
+            update_available_toast(
+                "0.6.1",
+                "0.6.0",
+                "https://github.com/DatUub/activity-workbench/releases/tag/v0.6.1",
+            ),
+            "Update available: v0.6.1 (you have v0.6.0) — \
+             https://github.com/DatUub/activity-workbench/releases/tag/v0.6.1"
+        );
+        assert_eq!(
+            up_to_date_toast("0.6.0"),
+            "activity-workbench v0.6.0 is up to date"
+        );
+        assert_eq!(
+            up_to_date_toast("v0.6.0"),
+            "activity-workbench v0.6.0 is up to date"
+        );
+        assert!(APP_VERSION.bytes().all(|b| b.is_ascii_digit() || b == b'.'));
+    }
+
+    #[test]
+    fn update_checked_newer_stores_banner_and_toasts() {
+        let dir = temp_log_test_dir("update-newer");
+        let (mut state, _task) =
+            AppState::boot_with_log_path(dir.join("logs").join("workbench.log"));
+        // APP_VERSION is 0.6.0 (workbench-ui package); v9.9.9 is newer.
+        let _ = state.update(Message::UpdateChecked(Ok(release_info("v9.9.9"))));
+        assert!(!state.active_ops.contains("update-check"));
+        let info = state.update_info.expect("banner info stored");
+        assert_eq!(info.tag_name, "v9.9.9");
+        assert_eq!(
+            info.html_url,
+            "https://github.com/DatUub/activity-workbench/releases/tag/v9.9.9"
+        );
+        assert_eq!(update_banner_text(&info.tag_name), "Update available: v9.9.9");
+        let (kind, toast) = state.toast.clone().expect("toast");
+        assert_eq!(kind, ToastKind::Info);
+        assert_eq!(
+            toast,
+            "Update available: v9.9.9 (you have v0.6.0) — \
+             https://github.com/DatUub/activity-workbench/releases/tag/v9.9.9"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn update_checked_up_to_date_clears_banner_and_toasts() {
+        let dir = temp_log_test_dir("update-uptodate");
+        let (mut state, _task) =
+            AppState::boot_with_log_path(dir.join("logs").join("workbench.log"));
+        state.update_info = Some(UpdateInfo {
+            tag_name: "v9.9.9".to_string(),
+            html_url: "https://example.invalid/v9.9.9".to_string(),
+        });
+        let current_tag = format!("v{APP_VERSION}");
+        let _ = state.update(Message::UpdateChecked(Ok(release_info(&current_tag))));
+        assert!(state.update_info.is_none());
+        let (kind, toast) = state.toast.clone().expect("toast");
+        assert_eq!(kind, ToastKind::Info);
+        assert_eq!(toast, format!("activity-workbench v{APP_VERSION} is up to date"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn update_checked_error_toasts_warning_and_keeps_banner() {
+        let dir = temp_log_test_dir("update-error");
+        let (mut state, _task) =
+            AppState::boot_with_log_path(dir.join("logs").join("workbench.log"));
+        state.update_info = Some(UpdateInfo {
+            tag_name: "v9.9.9".to_string(),
+            html_url: "https://example.invalid/v9.9.9".to_string(),
+        });
+        let _ = state.update(Message::UpdateChecked(Err(
+            "update check failed: GitHub rate limit (HTTP 403)".to_string(),
+        )));
+        assert!(state.update_info.is_some());
+        let (kind, toast) = state.toast.clone().expect("toast");
+        assert_eq!(kind, ToastKind::Warning);
+        assert_eq!(toast, "update check failed: GitHub rate limit (HTTP 403)");
+        // Bare errors get the same prefix.
+        let _ = state.update(Message::UpdateChecked(Err("boom".to_string())));
+        let (_, toast) = state.toast.clone().expect("toast");
+        assert_eq!(toast, "update check failed: boom");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn check_updates_without_optins_starts_no_task() {
+        let dir = temp_log_test_dir("update-gated");
+        let (mut state, _task) =
+            AppState::boot_with_log_path(dir.join("logs").join("workbench.log"));
+        state.settings.check_github_updates = false;
+        state.settings.connect_activity = false;
+        state.settings.transparency_accepted = false;
+        let _ = state.update(Message::CheckUpdates);
+        assert!(!state.active_ops.contains("update-check"));
+        let (kind, toast) = state.toast.clone().expect("toast");
+        assert_eq!(kind, ToastKind::Warning);
+        assert!(toast.contains("Check GitHub for updates is OFF"), "toast={toast}");
+
+        // Toggle ON but Connect OFF: network_allowed toasts, no task.
+        state.settings.check_github_updates = true;
+        let _ = state.update(Message::CheckUpdates);
+        assert!(!state.active_ops.contains("update-check"));
+        let (kind, toast) = state.toast.clone().expect("toast");
+        assert_eq!(kind, ToastKind::Warning);
+        assert!(toast.contains("update check skipped"), "toast={toast}");
+        assert!(toast.contains("Connect is OFF"), "toast={toast}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_release_url_empty_is_error_not_panic() {
+        assert!(open_release_url("").is_err());
+        assert!(open_release_url("   ").is_err());
     }
 
     #[test]
