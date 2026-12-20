@@ -165,3 +165,28 @@ any later version. See [`LICENSE`](LICENSE) for the full text and
 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) for the bundled
 third-party inventory (Rust crates and the MIT-licensed Intel
 `PresentMon.exe` shipped in the kit).
+
+## Credits
+
+- **Luna Bench Studio** — <https://github.com/ScikuVRC/luna-benchmark-studio>:
+  this repository's history started there; telemetry and kit work were
+  ported from it.
+- **actiVIty program** — official FairBench kit 4 (`activity-bench-kit-4`,
+  <https://activity.wtf>): the official schedule, kit4 dropped/skipped-draw
+  cuts, 19 Dec protections, and related protocol were ported from it. The
+  actiVIty bots it pairs with are
+  <https://github.com/tlafinas/activitybot2> (Rust tester bot / Workbench
+  API) and <https://github.com/tlafinas/activity-bot> (Python bot); both
+  are private repositories, source available on request.
+- **VIrage** — <https://github.com/VIrage-bench/VIrage>: GPL-3.0 external
+  scene/camera runner, pinned at v0.7.2 and invoked across a process
+  boundary; no VIrage code or binary is redistributed in this repo. Its
+  public `PortSettings` format documentation is the reference for
+  `activity-core`'s clean-room `port_manifest` parser.
+- **Intel PresentMon** — <https://github.com/GameTechDev/PresentMon>:
+  MIT; the v2.6.1 binary bundled in the kit
+  (`assets/fairbench-kit/tools/PresentMon.exe`) ships its license text at
+  `assets/fairbench-kit/tools/PresentMon.LICENSE.txt`, also reproduced in
+  `THIRD_PARTY_NOTICES.md`.
+- **Rust crates** — the 499 third-party crates in `Cargo.lock` are
+  credited in [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).

@@ -717,9 +717,11 @@ upstream release asset `PresentMon-2.6.1-x64.exe` SHA-256
 (980,320 bytes) from <https://github.com/GameTechDev/PresentMon/releases/tag/v2.6.1>.
 
 Upstream license: MIT. Copyright (C) 2017-2024 Intel Corporation. The
-upstream `LICENSE.txt` text is reproduced verbatim below. PresentMon is run
-as a separate process by the kit scripts; no part of it is linked into the
-Workbench binaries.
+upstream `LICENSE.txt` text is reproduced verbatim below and also ships
+with the kit at `assets/fairbench-kit/tools/PresentMon.LICENSE.txt`, next
+to the bundled exe, so it travels in kit and release zips. PresentMon is
+run as a separate process by the kit scripts; no part of it is linked into
+the Workbench binaries.
 
 ```text
 Copyright (C) 2017-2024 Intel Corporation
@@ -774,9 +776,10 @@ terms apply to them as game data regardless of this repository's license.)
 ### Upstream alignment (actiVIty / activity-bench-kit-4)
 
 The FairBench kit is aligned with the official `activity-bench-kit-4` /
-actiVIty project: the default `-Protocol official` schedule is the upstream
-actiVIty fair-test schedule, and the "19 Dec 2026 Protections" (fair-test
-switches, log shortcut cuts, memory watchdog behavior, shader-compile retry
+actiVIty project (<https://activity.wtf>): the default `-Protocol official`
+schedule is the upstream actiVIty fair-test schedule, and the "19 Dec 2026
+Protections" (fair-test switches, log shortcut cuts, memory watchdog
+behavior, shader-compile retry
 budget, crash-switch search, official result-zip shape) were ported from
 kit 4 dated 19 Dec 2026 and reimplemented in this kit's style and file
 layout — see `assets/fairbench-kit/README.md`. Protocol constants, switch
@@ -785,11 +788,15 @@ attributed there and in `run_fairbench.ps1` comments.
 
 ### External tools invoked but not redistributed
 
-- **VIrage** (`virage.dll` / `BenchFlightRunner.exe` / `virage.exe`): the
-  external GPL-3.0 scene runner that `crates/scene-runner` drives across a
-  process boundary. It is **not** in this repository; you supply it
-  yourself (pinned v0.7.2 hashes live in `crates/scene-runner/src/virage072.rs`).
-  Its GPL-3.0 terms apply to that tool itself.
+- **VIrage** (<https://github.com/VIrage-bench/VIrage>;
+  `virage.dll` / `BenchFlightRunner.exe` / `virage.exe`): the external
+  GPL-3.0 scene/camera runner that `crates/scene-runner` drives across a
+  process boundary. It is **not** in this repository and no VIrage code or
+  binary is redistributed here; you supply it yourself (pinned v0.7.2
+  hashes only, in `crates/scene-runner/src/virage072.rs`). Its GPL-3.0
+  terms apply to that tool itself. Its public `PortSettings` format
+  documentation is credited as the reference for `activity-core`'s
+  clean-room `port_manifest` parser.
 - **amd-smi / nvidia-smi**: system-vendor tools the telemetry sampler calls
   when present on the host. Not redistributed here.
 - **Intel PresentMon ETW provider / Windows performance counters**: part of

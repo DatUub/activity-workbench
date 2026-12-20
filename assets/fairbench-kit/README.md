@@ -31,7 +31,8 @@ official schedule. The legacy 4-pass schedule stays selectable for comparison ru
 - `saves\pass3_city\` - Personal in-city save (`(Autosave) Welcome to Vice City`), read-only snapshot
   with clean baseline `settings.xml`. Driven automatically by the deterministic input loop below; no
   human driving/input is required.
-- `tools\PresentMon.exe` - Intel PresentMon 2.6.1.
+- `tools\PresentMon.exe` - Intel PresentMon 2.6.1 (MIT; license text at
+  `tools\PresentMon.LICENSE.txt`).
 - `out\` (created at runtime) - Atomic final ZIPs (`fairbench_<build>_<commit>_<profile>.zip`) and
   `<run_id>.ready` markers. Written when all scheduled passes complete cleanly with
   `consoleValuesHeld=true`, when a run crashes (`failureKind: "CRASHED"`), and when the memory
