@@ -177,10 +177,8 @@ pub fn ini_frame_rate_choice(fps_cap: u32) -> &'static str {
         "30"
     } else if cap <= 40 {
         "40"
-    } else if cap <= 60 {
-        "60"
     } else {
-        "120"
+        "60"
     }
 }
 
@@ -439,7 +437,7 @@ mod tests {
             assert!(text.contains(&format!("weapon_max_texture_quality = {wep}")));
             assert!(text.contains(&format!("texture_level_bias = {bias}")));
             assert!(text.contains(&format!("manual_mip_bias = {bias}")));
-            assert!(text.contains("frame_rate = 120"));
+            assert!(text.contains("frame_rate = 60"));
             assert!(text.contains("sync_interval = 1"));
             assert!(text.contains("upscaler = off"));
             assert!(text.contains("frame_generation = off"));

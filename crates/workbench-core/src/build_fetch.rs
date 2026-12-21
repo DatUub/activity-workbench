@@ -1393,18 +1393,6 @@ fn redact_command(program: &str, args: &[String], raw_url: &str, redacted_url: &
     }
 }
 
-fn run_step(
-    runner: &mut dyn CommandRunner,
-    program: &str,
-    args: &[String],
-    cwd: Option<&Path>,
-    target: &BuildTarget,
-    on_line: &mut dyn FnMut(String),
-) -> Result<CommandResult, BuildFetchError> {
-    let cancel = AtomicBool::new(false);
-    run_step_cancellable(runner, program, args, cwd, target, &cancel, None, on_line)
-}
-
 #[allow(clippy::too_many_arguments)]
 fn run_step_cancellable(
     runner: &mut dyn CommandRunner,
@@ -1466,22 +1454,6 @@ fn command_failed(
         } else {
             result.tail.join("\n")
         },
-    }
-}
-
-fn run_ok(
-    runner: &mut dyn CommandRunner,
-    program: &str,
-    args: &[String],
-    cwd: Option<&Path>,
-    target: &BuildTarget,
-    on_line: &mut dyn FnMut(String),
-) -> Result<CommandResult, BuildFetchError> {
-    let result = run_step(runner, program, args, cwd, target, on_line)?;
-    if result.success {
-        Ok(result)
-    } else {
-        Err(command_failed(program, args, target, &result))
     }
 }
 
@@ -1818,10 +1790,13 @@ pub fn find_built_exe(dir: &Path, system: &BuildSystem, target: &BuildTarget) ->
     pick_best_exe(&candidates, target)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_with_cargo(
     runner: &mut dyn CommandRunner,
     dir: &Path,
     target: &BuildTarget,
+    cancel: &AtomicBool,
+    active_pid: Option<&Mutex<Option<u32>>>,
     on_line: &mut dyn FnMut(String),
 ) -> Result<PathBuf, BuildFetchError> {
     if !runner.which("cargo") {
@@ -1833,7 +1808,8 @@ fn build_with_cargo(
         let args = ["build", "--release", "--locked", "-p", "larp", "--bin", "tequila"]
             .map(str::to_owned);
         on_line(format!("build: cargo {}", args.join(" ")));
-        let result = run_step(runner, "cargo", &args, Some(dir), target, on_line)?;
+        let result =
+            run_step_cancellable(runner, "cargo", &args, Some(dir), target, cancel, active_pid, on_line)?;
         if !result.success {
             return Err(command_failed("cargo", &args, target, &result));
         }
@@ -1861,12 +1837,16 @@ fn build_with_cargo(
     ];
     let mut last_failure: Option<BuildFetchError> = None;
     for (i, args) in attempts.iter().enumerate() {
+        if cancel.load(Ordering::SeqCst) {
+            return Err(BuildFetchError::Cancelled);
+        }
         if i == 1 {
             on_line("build: retrying with cargo build --release --workspace".to_string());
         } else {
             on_line("build: cargo build --release".to_string());
         }
-        let result = run_step(runner, "cargo", args, Some(dir), target, on_line)?;
+        let result =
+            run_step_cancellable(runner, "cargo", args, Some(dir), target, cancel, active_pid, on_line)?;
         if result.success {
             if let Some(exe) = find_built_exe(dir, &BuildSystem::Cargo, target) {
                 return Ok(exe);
@@ -1891,10 +1871,13 @@ fn build_with_cargo(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_with_cmake(
     runner: &mut dyn CommandRunner,
     dir: &Path,
     target: &BuildTarget,
+    cancel: &AtomicBool,
+    active_pid: Option<&Mutex<Option<u32>>>,
     on_line: &mut dyn FnMut(String),
 ) -> Result<PathBuf, BuildFetchError> {
     if !runner.which("cmake") {
@@ -1905,22 +1888,25 @@ fn build_with_cmake(
         .iter()
         .map(|s| s.to_string())
         .collect();
-    run_ok(runner, "cmake", &configure, Some(dir), target, on_line)?;
+    run_ok_cancellable(runner, "cmake", &configure, Some(dir), target, cancel, active_pid, on_line)?;
     on_line("build: cmake --build build --config Release".to_string());
     let build: Vec<String> = ["--build", "build", "--config", "Release"]
         .iter()
         .map(|s| s.to_string())
         .collect();
-    run_ok(runner, "cmake", &build, Some(dir), target, on_line)?;
+    run_ok_cancellable(runner, "cmake", &build, Some(dir), target, cancel, active_pid, on_line)?;
     find_built_exe(dir, &BuildSystem::CMake, target)
         .ok_or_else(|| BuildFetchError::ExeNotFound(dir.join("build")))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_with_msbuild(
     runner: &mut dyn CommandRunner,
     dir: &Path,
     sln: &Path,
     target: &BuildTarget,
+    cancel: &AtomicBool,
+    active_pid: Option<&Mutex<Option<u32>>>,
     on_line: &mut dyn FnMut(String),
 ) -> Result<PathBuf, BuildFetchError> {
     if !runner.which("msbuild") {
@@ -1939,16 +1925,19 @@ fn build_with_msbuild(
         .iter()
         .map(|s| s.to_string())
         .collect();
-    run_ok(runner, "msbuild", &args, Some(dir), target, on_line)?;
+    run_ok_cancellable(runner, "msbuild", &args, Some(dir), target, cancel, active_pid, on_line)?;
     find_built_exe(dir, &BuildSystem::Solution(sln.to_path_buf()), target)
         .ok_or_else(|| BuildFetchError::ExeNotFound(dir.to_path_buf()))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_with_msbuild_project(
     runner: &mut dyn CommandRunner,
     dir: &Path,
     project: &Path,
     target: &BuildTarget,
+    cancel: &AtomicBool,
+    active_pid: Option<&Mutex<Option<u32>>>,
     on_line: &mut dyn FnMut(String),
 ) -> Result<PathBuf, BuildFetchError> {
     let is_csproj = project
@@ -1967,7 +1956,7 @@ fn build_with_msbuild_project(
             .iter()
             .map(|s| s.to_string())
             .collect();
-        run_ok(runner, "dotnet", &args, Some(dir), target, on_line)?;
+        run_ok_cancellable(runner, "dotnet", &args, Some(dir), target, cancel, active_pid, on_line)?;
     } else {
         if !runner.which("msbuild") {
             return Err(BuildFetchError::ToolMissing(tool_missing_message("msbuild")));
@@ -1977,16 +1966,19 @@ fn build_with_msbuild_project(
             .iter()
             .map(|s| s.to_string())
             .collect();
-        run_ok(runner, "msbuild", &args, Some(dir), target, on_line)?;
+        run_ok_cancellable(runner, "msbuild", &args, Some(dir), target, cancel, active_pid, on_line)?;
     }
     find_built_exe(dir, &BuildSystem::MsBuildProject(project.to_path_buf()), target)
         .ok_or_else(|| BuildFetchError::ExeNotFound(dir.to_path_buf()))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_with_meson(
     runner: &mut dyn CommandRunner,
     dir: &Path,
     target: &BuildTarget,
+    cancel: &AtomicBool,
+    active_pid: Option<&Mutex<Option<u32>>>,
     on_line: &mut dyn FnMut(String),
 ) -> Result<PathBuf, BuildFetchError> {
     if !runner.which("meson") {
@@ -1997,21 +1989,24 @@ fn build_with_meson(
         .iter()
         .map(|s| s.to_string())
         .collect();
-    run_ok(runner, "meson", &setup, Some(dir), target, on_line)?;
+    run_ok_cancellable(runner, "meson", &setup, Some(dir), target, cancel, active_pid, on_line)?;
     on_line("build: meson compile -C build".to_string());
     let compile: Vec<String> = ["compile", "-C", "build"]
         .iter()
         .map(|s| s.to_string())
         .collect();
-    run_ok(runner, "meson", &compile, Some(dir), target, on_line)?;
+    run_ok_cancellable(runner, "meson", &compile, Some(dir), target, cancel, active_pid, on_line)?;
     find_built_exe(dir, &BuildSystem::Meson, target)
         .ok_or_else(|| BuildFetchError::ExeNotFound(dir.join("build")))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_with_zig(
     runner: &mut dyn CommandRunner,
     dir: &Path,
     target: &BuildTarget,
+    cancel: &AtomicBool,
+    active_pid: Option<&Mutex<Option<u32>>>,
     on_line: &mut dyn FnMut(String),
 ) -> Result<PathBuf, BuildFetchError> {
     if !runner.which("zig") {
@@ -2022,15 +2017,18 @@ fn build_with_zig(
         .iter()
         .map(|s| s.to_string())
         .collect();
-    run_ok(runner, "zig", &args, Some(dir), target, on_line)?;
+    run_ok_cancellable(runner, "zig", &args, Some(dir), target, cancel, active_pid, on_line)?;
     find_built_exe(dir, &BuildSystem::Zig, target)
         .ok_or_else(|| BuildFetchError::ExeNotFound(dir.join("zig-out").join("bin")))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_with_go(
     runner: &mut dyn CommandRunner,
     dir: &Path,
     target: &BuildTarget,
+    cancel: &AtomicBool,
+    active_pid: Option<&Mutex<Option<u32>>>,
     on_line: &mut dyn FnMut(String),
 ) -> Result<PathBuf, BuildFetchError> {
     if !runner.which("go") {
@@ -2038,15 +2036,18 @@ fn build_with_go(
     }
     on_line("build: go build ./...".to_string());
     let args: Vec<String> = ["build", "./..."].iter().map(|s| s.to_string()).collect();
-    run_ok(runner, "go", &args, Some(dir), target, on_line)?;
+    run_ok_cancellable(runner, "go", &args, Some(dir), target, cancel, active_pid, on_line)?;
     find_built_exe(dir, &BuildSystem::Go, target)
         .ok_or_else(|| BuildFetchError::ExeNotFound(dir.to_path_buf()))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_with_make(
     runner: &mut dyn CommandRunner,
     dir: &Path,
     target: &BuildTarget,
+    cancel: &AtomicBool,
+    active_pid: Option<&Mutex<Option<u32>>>,
     on_line: &mut dyn FnMut(String),
 ) -> Result<PathBuf, BuildFetchError> {
     if !runner.which("make") {
@@ -2054,7 +2055,7 @@ fn build_with_make(
     }
     on_line("build: make".to_string());
     let args: Vec<String> = Vec::new();
-    run_ok(runner, "make", &args, Some(dir), target, on_line)?;
+    run_ok_cancellable(runner, "make", &args, Some(dir), target, cancel, active_pid, on_line)?;
     find_built_exe(dir, &BuildSystem::Make, target)
         .ok_or_else(|| BuildFetchError::ExeNotFound(dir.to_path_buf()))
 }
@@ -2917,16 +2918,16 @@ pub fn prepare_build_cancellable(
         build_root.display()
     ));
     let exe = match &system {
-        BuildSystem::Cargo => build_with_cargo(runner, &build_root, target, on_line)?,
-        BuildSystem::CMake => build_with_cmake(runner, &build_root, target, on_line)?,
-        BuildSystem::Solution(sln) => build_with_msbuild(runner, &build_root, sln, target, on_line)?,
+        BuildSystem::Cargo => build_with_cargo(runner, &build_root, target, cancel, active_pid, on_line)?,
+        BuildSystem::CMake => build_with_cmake(runner, &build_root, target, cancel, active_pid, on_line)?,
+        BuildSystem::Solution(sln) => build_with_msbuild(runner, &build_root, sln, target, cancel, active_pid, on_line)?,
         BuildSystem::MsBuildProject(proj) => {
-            build_with_msbuild_project(runner, &build_root, proj, target, on_line)?
+            build_with_msbuild_project(runner, &build_root, proj, target, cancel, active_pid, on_line)?
         }
-        BuildSystem::Meson => build_with_meson(runner, &build_root, target, on_line)?,
-        BuildSystem::Zig => build_with_zig(runner, &build_root, target, on_line)?,
-        BuildSystem::Go => build_with_go(runner, &build_root, target, on_line)?,
-        BuildSystem::Make => build_with_make(runner, &build_root, target, on_line)?,
+        BuildSystem::Meson => build_with_meson(runner, &build_root, target, cancel, active_pid, on_line)?,
+        BuildSystem::Zig => build_with_zig(runner, &build_root, target, cancel, active_pid, on_line)?,
+        BuildSystem::Go => build_with_go(runner, &build_root, target, cancel, active_pid, on_line)?,
+        BuildSystem::Make => build_with_make(runner, &build_root, target, cancel, active_pid, on_line)?,
     };
     on_line(format!("build: exe ready: {}", exe.display()));
     write_ready_marker(&dir, target, &exe, system.tool_name(), on_line);
@@ -3339,13 +3340,14 @@ mod tests {
         };
         assert!(cached("target/release/tequila-mods.exe").is_none());
         let mut runner = FakeRunner::succeeding(&["cargo"]);
-        let missing = build_with_cargo(&mut runner, dir, &target, &mut |_| {});
+        let cancel = AtomicBool::new(false);
+        let missing = build_with_cargo(&mut runner, dir, &target, &cancel, None, &mut |_| {});
         assert!(matches!(missing, Err(BuildFetchError::ExeNotFound(_))));
         let engine = dir.join("target/release/tequila.exe");
         write_file(&engine, "engine");
         assert_eq!(cached("target/release/tequila.exe"), Some(engine.clone()));
         assert_eq!(
-            build_with_cargo(&mut runner, dir, &target, &mut |_| {}).unwrap(),
+            build_with_cargo(&mut runner, dir, &target, &cancel, None, &mut |_| {}).unwrap(),
             engine
         );
         assert_eq!(runner.calls.len(), 2);
@@ -4000,5 +4002,80 @@ mod tests {
                 "lines={lines:?}"
             );
         }
+    }
+
+    #[test]
+    fn prepare_build_cancellable_stops_during_cargo_compile() {
+        struct CancellingCargoRunner {
+            calls: Vec<String>,
+        }
+        impl CommandRunner for CancellingCargoRunner {
+            fn which(&self, program: &str) -> bool {
+                matches!(program, "git" | "cargo")
+            }
+            fn run(
+                &mut self,
+                _program: &str,
+                _args: &[&str],
+                _cwd: Option<&Path>,
+                _on_line: &mut dyn FnMut(String),
+            ) -> Result<CommandResult, String> {
+                unreachable!("must invoke run_cancellable");
+            }
+            fn run_cancellable(
+                &mut self,
+                program: &str,
+                args: &[&str],
+                _cwd: Option<&Path>,
+                cancel: &AtomicBool,
+                _active_pid: Option<&Mutex<Option<u32>>>,
+                _on_line: &mut dyn FnMut(String),
+            ) -> Result<CommandResult, String> {
+                self.calls.push(format!("{program} {}", args.join(" ")));
+                if program == "git" && args.iter().any(|a| *a == "clone") {
+                    let dir = PathBuf::from(args.last().unwrap());
+                    write_file(&dir.join("Cargo.toml"), "[workspace]\n");
+                    return Ok(CommandResult {
+                        success: true,
+                        exit_code: Some(0),
+                        tail: vec![],
+                    });
+                }
+                if program == "cargo" {
+                    cancel.store(true, Ordering::SeqCst);
+                    return Err("build cancelled".to_string());
+                }
+                Ok(CommandResult {
+                    success: true,
+                    exit_code: Some(0),
+                    tail: vec![],
+                })
+            }
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let target = dummy_target();
+        let cancel = AtomicBool::new(false);
+        let mut runner = CancellingCargoRunner { calls: Vec::new() };
+        let res = prepare_build_cancellable(
+            &target,
+            tmp.path(),
+            false,
+            &mut runner,
+            &cancel,
+            None,
+            &mut |_| {},
+        );
+        assert!(matches!(res, Err(BuildFetchError::Cancelled)), "{res:?}");
+        assert!(
+            runner.calls.iter().any(|c| c.starts_with("cargo ")),
+            "calls={:?}",
+            runner.calls
+        );
+        assert_eq!(
+            runner.calls.iter().filter(|c| c.starts_with("cargo ")).count(),
+            1,
+            "must not retry --workspace after cancel: {:?}",
+            runner.calls
+        );
     }
 }

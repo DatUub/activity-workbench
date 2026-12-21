@@ -418,13 +418,24 @@ impl AppState {
                     return self.save_result(run, zip.display().to_string());
                 }
                 if ok && !cancelled {
-                    if let Some(next_profile) = self.camera.pending_consoles.pop_front() {
-                        return self.start_camera_for_console(next_profile);
-                    }
-                    if let (Some(run), Some(zip)) = (run_state, bundle_zip) {
+                    let save_task = if let (Some(run), Some(zip)) = (run_state, bundle_zip) {
                         if !run.code.is_empty() {
-                            return self.save_result(run, zip.display().to_string());
+                            Some(self.save_result(run, zip.display().to_string()))
+                        } else {
+                            None
                         }
+                    } else {
+                        None
+                    };
+                    if let Some(next_profile) = self.camera.pending_consoles.pop_front() {
+                        let next_task = self.start_camera_for_console(next_profile);
+                        return match save_task {
+                            Some(save) => Task::batch([save, next_task]),
+                            None => next_task,
+                        };
+                    }
+                    if let Some(save) = save_task {
+                        return save;
                     }
                     self.active_tab = Tab::Gates;
                     return self.refresh_gate_runs_task();
@@ -531,6 +542,9 @@ impl AppState {
                 let build_meta = detect_build_meta(&exe);
 
                 // Pass 1/2: Warmup (6 zones)
+                if cancel.load(Ordering::SeqCst) {
+                    return Err("Cancelled".into());
+                }
                 let warm_start = std::time::Instant::now();
                 let warm_flight = Flight::prepare_pass_in_dir(
                     &home,
@@ -542,6 +556,9 @@ impl AppState {
                     FlightPassKind::Warmup,
                     &mut |line| push_shared_line(&log, line),
                 )?;
+                if cancel.load(Ordering::SeqCst) {
+                    return Err("Cancelled".into());
+                }
                 let cache_clean = warm_flight.cache_clean.clone();
                 let (warm_flight, warm_ok) =
                     run_virage_pass_process(warm_flight, &slot, &log, &live_fps_slot, &cancel)?;
@@ -571,12 +588,17 @@ impl AppState {
                 if let Ok(mut guard) = live_fps_slot.lock() {
                     *guard = None;
                 }
-                std::thread::sleep(std::time::Duration::from_secs(2));
-                if cancel.load(Ordering::SeqCst) {
-                    return Err("Cancelled".into());
+                for _ in 0..20 {
+                    if cancel.load(Ordering::SeqCst) {
+                        return Err("Cancelled".into());
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(100));
                 }
 
                 // Pass 2/2: Measured (6 zones)
+                if cancel.load(Ordering::SeqCst) {
+                    return Err("Cancelled".into());
+                }
                 let measured_flight = Flight::prepare_pass_in_dir(
                     &home,
                     &exe,
@@ -587,6 +609,9 @@ impl AppState {
                     FlightPassKind::Measured,
                     &mut |line| push_shared_line(&log, line),
                 )?;
+                if cancel.load(Ordering::SeqCst) {
+                    return Err("Cancelled".into());
+                }
                 let (measured_flight, measured_ok) =
                     run_virage_pass_process(measured_flight, &slot, &log, &live_fps_slot, &cancel)?;
                 let mut result = measured_flight.finish_pass(measured_ok, false)?;

@@ -2612,6 +2612,8 @@ impl AppState {
     }
 
     fn abort_fairbench_task(&mut self) -> Task<Message> {
+        self.camera.cancel.store(true, Ordering::SeqCst);
+        self.camera.pending_consoles.clear();
         let pid = self
             .active_run
             .as_ref()
@@ -2620,10 +2622,18 @@ impl AppState {
         let pid = match pid {
             Some(p) => p,
             None => {
-                self.log(
-                    ToastKind::Warning,
-                    "no FairBench run pid recorded yet; nothing to abort",
-                );
+                if self.camera.active {
+                    self.runner.aborting = true;
+                    self.log(
+                        ToastKind::Warning,
+                        "Freecam stop requested; cancelling current setup/pass...",
+                    );
+                } else {
+                    self.log(
+                        ToastKind::Warning,
+                        "no FairBench run pid recorded yet; nothing to abort",
+                    );
+                }
                 return Task::none();
             }
         };
@@ -3914,6 +3924,7 @@ impl AppState {
                 self.camera
                     .cancel
                     .store(true, std::sync::atomic::Ordering::SeqCst);
+                self.camera.pending_consoles.clear();
                 if self.active_run.is_some() && self.fairbench_pid.lock().is_ok_and(|p| p.is_none())
                 {
                     self.runner.aborting = true;

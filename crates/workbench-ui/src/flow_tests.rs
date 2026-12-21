@@ -941,3 +941,87 @@ fn release_url_fetches_standalone_and_cancel_sets_flag() {
     assert_eq!(app.build_status, "cancelling build…");
     app.active_ops.remove("fetch-build");
 }
+
+#[test]
+fn abort_fairbench_without_pid_cancels_active_freecam_and_clears_pending() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = state(dir.path());
+    app.camera.active = true;
+    app.camera.cancel = Arc::new(AtomicBool::new(false));
+    app.camera
+        .pending_consoles
+        .push_back("series-x".to_string());
+    app.active_run = Some(ActiveRunState {
+        code: String::new(),
+        expires_at: None,
+        auto_send: false,
+        screenshots: false,
+        exe: "build.exe".into(),
+        profile: "series-s".into(),
+        started_at: "00:00:00".into(),
+        pid: None,
+    });
+    if let Ok(mut pid) = app.fairbench_pid.lock() {
+        *pid = None;
+    }
+
+    let _ = app.update(Message::AbortFairBench);
+    assert!(app.camera.cancel.load(Ordering::SeqCst));
+    assert!(app.runner.aborting);
+    assert!(app.camera.pending_consoles.is_empty());
+}
+
+#[cfg(windows)]
+#[test]
+fn single_run_both_with_run_code_saves_series_s_draft_and_starts_series_x() {
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = state(dir.path());
+        linked(&mut app);
+        let spec = app.assignments[0].clone();
+        let target = build_target_for_spec(&spec, &[]).unwrap();
+        let exe = ready_exe_for_target(&app.builds_base_dir, &target).unwrap();
+        app.fairbench_exe = exe.display().to_string();
+        app.run_code = CODE.to_string();
+        app.fairbench_console = "BOTH".to_string();
+        app.camera.active = true;
+        app.camera
+            .pending_consoles
+            .push_back("series-x".to_string());
+        app.active_run = Some(ActiveRunState {
+            code: CODE.to_string(),
+            expires_at: Some(spec.expires_at),
+            auto_send: false,
+            screenshots: false,
+            exe: exe.display().to_string(),
+            profile: "series-s".into(),
+            started_at: "00:00:00".into(),
+            pid: None,
+        });
+
+        let flight = recorded_flight_with_bundle(&app.builds_base_dir, "S", Some(CODE));
+        let task = app.update(Message::Camera(camera::Action::Finished(Ok(flight))));
+        // Should immediately start series-x AND batch save_result for series-s.
+        assert!(app.camera.pending_consoles.is_empty());
+        assert!(app.camera.active);
+        assert_eq!(
+            app.active_run.as_ref().map(|r| r.profile.as_str()),
+            Some("series-x")
+        );
+        assert!(app.active_ops.contains("fairbench-auto-send"));
+
+        // Drive only the QueueAction::Delivery output so save_result finishes without spawning virage.exe.
+        if let Some(mut stream) = iced_runtime::task::into_stream(task) {
+            while let Some(action) = stream.next().await {
+                if let iced_runtime::Action::Output(Message::Queue(Q::Delivery(res))) = action {
+                    let _ = app.update(Message::Queue(Q::Delivery(res)));
+                    break;
+                }
+            }
+        }
+        let drafts = app.queue.list();
+        assert_eq!(drafts.len(), 1, "expected Series S draft to be saved");
+        assert_eq!(drafts[0].console, "S");
+        assert_eq!(drafts[0].run_code, CODE);
+    });
+}

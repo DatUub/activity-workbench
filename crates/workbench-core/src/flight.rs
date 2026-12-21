@@ -320,6 +320,93 @@ fn gpu_device_error(log: &Path) -> Option<String> {
         .map(str::to_owned)
 }
 
+fn is_process_running_by_image(exe: &Path) -> bool {
+    let Some(image_name) = exe.file_name().and_then(|n| n.to_str()) else {
+        return true;
+    };
+    if image_name.trim().is_empty() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let output = Command::new("tasklist")
+            .creation_flags(0x0800_0000)
+            .args([
+                "/FI",
+                &format!("IMAGENAME eq {image_name}"),
+                "/FO",
+                "CSV",
+                "/NH",
+            ])
+            .output();
+        let Ok(out) = output else {
+            return true;
+        };
+        if !out.status.success() {
+            return true;
+        }
+        let needle = format!("\"{}\"", image_name.to_ascii_lowercase());
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .any(|line| line.trim().to_ascii_lowercase().starts_with(&needle))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = image_name;
+        false
+    }
+}
+
+fn recover_stale_virage_plugin_with_pin(
+    mods_dir: &Path,
+    exe: &Path,
+    pin: &str,
+    log: &mut impl FnMut(String),
+) -> Result<(), String> {
+    let dll = mods_dir.join("virage.dll");
+    if !dll.exists() && !dll.is_symlink() {
+        return Ok(());
+    }
+    if dll.is_symlink() || !dll.is_file() {
+        return Err(format!(
+            "A non-pinned virage.dll entry exists in {}. Remove it manually before starting Freecam.",
+            mods_dir.display()
+        ));
+    }
+    if sha256_file(&dll).ok().as_deref() != Some(pin) {
+        return Err(format!(
+            "A non-pinned virage.dll is already in {}. Refusing to remove it automatically.",
+            mods_dir.display()
+        ));
+    }
+    if is_process_running_by_image(exe) {
+        return Err(format!(
+            "Another flight is active or left a plugin in {}. Close the build and check that folder.",
+            mods_dir.display()
+        ));
+    }
+    remove_file_with_retry(&dll).map_err(|e| {
+        format!(
+            "Could not remove stale pinned virage.dll in {}: {e}",
+            mods_dir.display()
+        )
+    })?;
+    log(format!(
+        "Recovered stale pinned virage.dll left by an earlier run in {}.",
+        mods_dir.display()
+    ));
+    Ok(())
+}
+
+fn recover_stale_virage_plugin(
+    mods_dir: &Path,
+    exe: &Path,
+    log: &mut impl FnMut(String),
+) -> Result<(), String> {
+    recover_stale_virage_plugin_with_pin(mods_dir, exe, VIRAGE_0_7_3_DLL_SHA256, log)
+}
+
 fn remove_file_with_retry(path: &Path) -> std::io::Result<()> {
     for attempt in 0..25 {
         match fs::remove_file(path) {
@@ -1429,9 +1516,7 @@ impl Flight {
             fs::create_dir_all(cache.join("pipelines")).map_err(|e| e.to_string())?;
             let folder = exe.parent().unwrap().join("mods");
             fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
-            if folder.join("virage.dll").exists() {
-                return Err(format!("Another flight is active or left a plugin in {}. Close the build and check that folder.",folder.display()));
-            }
+            recover_stale_virage_plugin(&folder, &exe, log)?;
             (Some(folder), true)
         } else {
             (None, probe.supports_load_dlls)
@@ -1611,11 +1696,11 @@ impl Flight {
                 })?;
             }
         }
-        // If the run was aborted before virage.exe wrote run.json, prepare_for_run
-        // guaranteed mods/virage.dll was absent before launch, so remove only an
-        // exact pinned copy.
-        if !saw_run_json
-            && !file.is_symlink()
+        // If a pinned virage.dll is still present after run.json cleanup (e.g.
+        // VIrage hit Access denied while the game handle was releasing, or exited
+        // before writing run.json), retry removal only for the exact pinned copy.
+        let _ = saw_run_json;
+        if !file.is_symlink()
             && file.is_file()
             && sha256_file(&file).ok().as_deref() == Some(VIRAGE_0_7_3_DLL_SHA256)
         {
@@ -1811,6 +1896,39 @@ mod tests {
         fs::write(&dll, b"not the pinned plugin").unwrap();
         cleanup_loader(&mods, &report, &hash).unwrap();
         assert!(!dll.exists());
+    }
+
+    #[test]
+    fn stale_virage_plugin_recovery_removes_pinned_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mods = tmp.path().join("mods");
+        fs::create_dir_all(&mods).unwrap();
+        let dll = mods.join("virage.dll");
+        let fake_exe = tmp
+            .path()
+            .join("activity-workbench-nonexistent-test-99999.exe");
+
+        let mut logs = Vec::new();
+        // Absent file is a no-op.
+        recover_stale_virage_plugin_with_pin(&mods, &fake_exe, "unused", &mut |l| logs.push(l))
+            .unwrap();
+        assert!(logs.is_empty());
+
+        // Matching pinned hash when process is not running is auto-removed.
+        fs::write(&dll, b"stale pinned fixture").unwrap();
+        let pin = sha256_file(&dll).unwrap();
+        recover_stale_virage_plugin_with_pin(&mods, &fake_exe, &pin, &mut |l| logs.push(l))
+            .unwrap();
+        assert!(!dll.exists());
+        assert!(logs.iter().any(|l| l.contains("Recovered stale pinned")));
+
+        // Foreign / modified virage.dll must be preserved and return an error.
+        fs::write(&dll, b"foreign user mod").unwrap();
+        let err =
+            recover_stale_virage_plugin_with_pin(&mods, &fake_exe, &pin, &mut |l| logs.push(l))
+                .unwrap_err();
+        assert!(err.contains("Refusing to remove"), "{err}");
+        assert!(dll.exists());
     }
 
     #[test]

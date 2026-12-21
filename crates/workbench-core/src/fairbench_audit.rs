@@ -237,6 +237,18 @@ fn round4(v: f64) -> f64 {
     (v * 10000.0).round() / 10000.0
 }
 
+/// Strip benign VIctory-family telemetry lines that share wording with anti-shortcut cuts
+/// (matching `lib/gates.py`'s `HARMLESS` regex in the FairBench kit).
+fn strip_harmless_cut_lines(log_text: &str) -> String {
+    static HARMLESS_RE: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(
+            r"\d+ records of textures the host writes left out of the queue|[\d.]+ MB more left out of refreshes that copied",
+        )
+        .expect("valid harmless-line regex")
+    });
+    HARMLESS_RE.replace_all(log_text, "").into_owned()
+}
+
 /// Match kit 4's `object detail distance put back to (?!1\b|1\.0)` without regex lookahead.
 fn match_lod_cut(text: &str) -> Option<String> {
     let re = RegexBuilder::new(r"object detail distance put back to ([0-9]+(?:\.[0-9]+)?)")
@@ -322,6 +334,10 @@ pub fn audit_console_parity(
                                 || got_val == expected
                                 || got_val == "60"
                                 || got_val == "120"
+                        } else if k == "desired_fps" {
+                            got_val == &cap_str || got_val == expected || got_val == "60"
+                        } else if k == "sync_interval" {
+                            got_val == "0" || got_val == "1" || got_val == expected
                         } else if got_val == expected {
                             true
                         } else {
@@ -355,6 +371,7 @@ pub fn audit_console_parity(
     let mut cuts_count = 0usize;
 
     if !log_text.trim().is_empty() {
+        let cut_text = strip_harmless_cut_lines(&log_text);
         for cut in &preset.cuts {
             let snippet = if cut.what == "draws dropped while their pipeline is missing" {
                 ci_regex(r"dropped per frame:\s*([0-9]+(?:\.[0-9]+)?)\s+without a host pipeline")
@@ -363,10 +380,10 @@ pub fn audit_console_parity(
                             .map(|m| m.as_str().chars().take(180).collect::<String>())
                     })
             } else if cut.pattern.contains("object detail distance put back to") {
-                match_lod_cut(&log_text)
+                match_lod_cut(&cut_text)
             } else {
                 ci_regex(&cut.pattern).and_then(|re| {
-                    re.find(&log_text)
+                    re.find(&cut_text)
                         .map(|m| m.as_str().chars().take(180).collect::<String>())
                 })
             };
@@ -1448,6 +1465,39 @@ mod tests {
         // LOD cut lookahead-free logic: 1.0 is clean, 0.5 triggers cut.
         assert_eq!(match_lod_cut("object detail distance put back to 1.0"), None);
         assert!(match_lod_cut("object detail distance put back to 0.5").is_some());
+
+        // Benign VIctory-family telemetry lines sharing wording with "left out of" must NOT trigger cuts.
+        let harmless_log = format!(
+            "{ok_log}\
+             0 records of textures the host writes left out of the queue (VICTORY_QUEUE_HOST_TEXTURES=0)\n\
+             0.4 MB more left out of refreshes that copied\n"
+        );
+        let harmless_res = audit_console_parity(&harmless_log, preset, 240);
+        assert_eq!(harmless_res.cuts_count, 0, "{harmless_res:?}");
+        assert!(harmless_res.held && harmless_res.parity_status == "PASS", "{harmless_res:?}");
+
+        // Real LEAVE_OUT or "left out of" lines must still trigger "shaders or draws left out".
+        for bad_line in ["VICTORY_LEAVE_OUT=1\n", "42 draws left out of pass\n"] {
+            let bad_log = format!("{ok_log}{bad_line}");
+            let bad_res = audit_console_parity(&bad_log, preset, 240);
+            assert!(bad_res.cuts_count >= 1, "expected cut for {bad_line}: {bad_res:?}");
+        }
+
+        // sync_interval=1 and desired_fps=60 (valid INI choices while env unlocks FPS) must still pass.
+        let ini_pairs: Vec<String> = pairs
+            .iter()
+            .map(|p| {
+                if p.starts_with("sync_interval=") {
+                    "sync_interval=1".to_string()
+                } else if p.starts_with("desired_fps=") {
+                    "desired_fps=60".to_string()
+                } else {
+                    p.clone()
+                }
+            })
+            .collect();
+        let ini_ok = audit_console_parity(&format!("readback #1: {}\n", ini_pairs.join(" ")), preset, 240);
+        assert!(ini_ok.held && ini_ok.parity_status == "PASS", "{ini_ok:?}");
     }
 
     #[test]
