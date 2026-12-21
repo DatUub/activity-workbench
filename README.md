@@ -331,11 +331,19 @@ third-party inventory (Rust crates and the MIT-licensed Intel
   <https://github.com/tlafinas/activitybot2> (Rust tester bot / Workbench
   API) and <https://github.com/tlafinas/activity-bot> (Python bot); both
   are private repositories, source available on request.
-- **VIrage** — <https://github.com/VIrage-bench/VIrage>: GPL-3.0 external
-  scene/camera runner, pinned at v0.7.3 and invoked across a process
-  boundary; no VIrage code or binary is redistributed in this repo. Its
-  public `PortSettings` format documentation is the reference for
-  `activity-core`'s clean-room `port_manifest` parser.
+- **VIrage** — <https://github.com/VIrage-bench/VIrage>: GPL-3.0-or-later
+  (NativeDB native addresses under CC BY 4.0) external scene/camera runner,
+  pinned at v0.7.3 and invoked across a process boundary; no VIrage code or
+  binary is redistributed in this repo. Its public `PortSettings` format
+  documentation is the reference for `activity-core`'s clean-room
+  `port_manifest` parser.
+- **Opt-in external runtimes** — **Microsoft Direct3D 12 Agility SDK
+  1.620.2** (Microsoft Software License Terms) and **SDL3 3.4.22** (Zlib
+  License) are fetched directly by the user on opt-in and never bundled or
+  linked; upstream `LICENSE*.txt` files from those archives are preserved
+  beside the staged DLLs in local `runtimes/`.
+- **Embedded fonts** — **Urbanist**, **Questrial**, and **Numans** (SIL Open
+  Font License 1.1; verbatim `OFL.txt` files shipped in `assets/fonts/`).
 - **Intel PresentMon** — <https://github.com/GameTechDev/PresentMon>:
   MIT; the v2.6.1 binary bundled in the kit
   (`assets/fairbench-kit/tools/PresentMon.exe`) ships its license text at

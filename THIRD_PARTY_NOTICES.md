@@ -804,27 +804,33 @@ budget, crash-switch search, official result-zip shape) were ported from
 kit 4 dated 19 Dec 2026 and reimplemented in this kit's style and file
 layout — see `assets/fairbench-kit/README.md`. Protocol constants, switch
 names, and evidence rules originating from that upstream schedule are
-attributed there and in `run_fairbench.ps1` comments.
+attributed there and in `run_fairbench.ps1` comments. Console parity
+profiles and the 21 `larp-game` `settings.ini` aliases also align with the
+GPL-3.0-or-later `mothercore-bench-pass-kit-2` fair-test profiles.
 
 ### External tools invoked but not redistributed
 
 - **VIrage** (<https://github.com/VIrage-bench/VIrage>;
-  `virage.dll` / `virage.exe`): the external GPL-3.0-or-later scene/camera
-  runner that `crates/scene-runner` drives across a process boundary. It is
-  **not** in this repository and no VIrage code or binary is redistributed in
-  this repo or release ZIPs; pinned v0.7.2 / v0.7.3 hashes live in
+  `virage.dll` / `virage.exe`): the external scene/camera runner that
+  `crates/scene-runner` drives across a process boundary. Upstream code is
+  licensed under **`GPL-3.0-or-later`** (from v0.7.1+, PR #58, including
+  pinned `v0.7.3`) and its NativeDB native-address data is licensed under
+  **`CC BY 4.0`** (FSF-verified GPL-3.0 compatible). It is **not** in this
+  repository and no VIrage code or binary is redistributed in this repo or
+  release ZIPs; pinned v0.7.2 / v0.7.3 hashes live in
   `crates/scene-runner/src/virage072.rs` and
   `crates/workbench-core/src/flight.rs`, and Workbench downloads it directly
-  for the user only on explicit opt-in. Its GPL-3.0-or-later terms apply to
-  that tool itself. Its public `PortSettings` format documentation is credited
-  as the reference for `activity-core`'s clean-room `port_manifest` parser.
+  from GitHub only on explicit user opt-in. Its public `PortSettings` format
+  documentation is credited as the reference for `activity-core`'s clean-room
+  `port_manifest` parser.
 - **Microsoft Direct3D 12 Agility SDK 1.620.2** (`api.nuget.org`; Microsoft
   Software License Terms) and **SDL3 3.4.22**
   (<https://github.com/libsdl-org/SDL>; Zlib License): optional external
   third-party runtime packages fetched directly by the user on explicit opt-in
-  into local `runtimes/` when preparing third-party game ports. Neither is
-  linked into Workbench, and neither is bundled or redistributed by this
-  repository.
+  into local `runtimes/` when preparing third-party game ports. When extracted
+  into `runtimes/`, Workbench also preserves upstream `LICENSE*.txt` files
+  shipped inside those archives beside the staged DLLs. Neither is linked into
+  Workbench, and neither is bundled or redistributed by this repository.
 - **amd-smi / nvidia-smi**: system-vendor tools the telemetry sampler calls
   when present on the host. Not redistributed here.
 - **Intel PresentMon ETW provider / Windows performance counters**: part of

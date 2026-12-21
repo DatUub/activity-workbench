@@ -173,6 +173,57 @@ fn stage_sibling_runtime_files(src_dir: &Path, stage_dir: &Path) -> Result<(), S
     Ok(())
 }
 
+fn extract_archive_license_files(
+    pkg: &mut zip::ZipArchive<Cursor<Vec<u8>>>,
+    relative: &str,
+    stage: &Path,
+) {
+    let names: Vec<String> = pkg.file_names().map(|n| n.to_string()).collect();
+    if relative.starts_with("D3D12/") {
+        let dest_dir = stage.join("D3D12");
+        for name in names {
+            let norm = name.replace('\\', "/");
+            if norm.ends_with('/') {
+                continue;
+            }
+            let base = norm.rsplit('/').next().unwrap_or(&norm);
+            let base_lower = base.to_ascii_lowercase();
+            let is_top_level = !norm.contains('/');
+            let is_license = matches!(
+                base_lower.as_str(),
+                "license.txt" | "license-code.txt" | "license"
+            ) || (is_top_level
+                && base_lower.starts_with("license")
+                && base_lower.ends_with(".txt"));
+            if !is_license {
+                continue;
+            }
+            if let Ok(mut entry) = pkg.by_name(&name) {
+                let _ = fs::create_dir_all(&dest_dir);
+                if let Ok(mut out) = fs::File::create(dest_dir.join(base)) {
+                    let _ = std::io::copy(&mut entry, &mut out);
+                }
+            }
+        }
+    } else if relative == "SDL3.dll" {
+        for name in names {
+            let norm = name.replace('\\', "/");
+            if norm.ends_with('/') || norm.contains('/') {
+                continue;
+            }
+            let lower = norm.to_ascii_lowercase();
+            if matches!(lower.as_str(), "license.txt" | "license" | "copying") {
+                if let Ok(mut entry) = pkg.by_name(&name) {
+                    if let Ok(mut out) = fs::File::create(stage.join("SDL3.LICENSE.txt")) {
+                        let _ = std::io::copy(&mut entry, &mut out);
+                    }
+                }
+                break;
+            }
+        }
+    }
+}
+
 /// Bare port CLIs (Tequila, Mothercore, and other SDL3/D3D12 ports built from source)
 /// require Agility SDK 1.620.2 and SDL3 beside the executable.
 /// Keep each staged executable and its metadata in its own runtime directory.
@@ -322,6 +373,8 @@ pub fn prepare_build_runtime(
             let mut member = pkg.by_name(member).map_err(|e| e.to_string())?;
             let mut out = fs::File::create(path).map_err(|e| e.to_string())?;
             std::io::copy(&mut member, &mut out).map_err(|e| e.to_string())?;
+            drop(member);
+            extract_archive_license_files(&mut pkg, relative, stage);
         }
     }
     stage_sibling_runtime_files(dir, stage)?;
@@ -511,5 +564,60 @@ mod preflight_tests {
         ] {
             assert!(!stage.join(skipped).exists(), "should skip {skipped}");
         }
+    }
+
+    #[test]
+    fn extract_archive_license_files_preserves_upstream_licenses_when_present() {
+        use std::io::Write;
+        fn make_zip(entries: &[(&str, &[u8])]) -> zip::ZipArchive<Cursor<Vec<u8>>> {
+            let mut buf = Vec::new();
+            {
+                let mut writer = zip::ZipWriter::new(Cursor::new(&mut buf));
+                let opts = zip::write::SimpleFileOptions::default();
+                for (name, data) in entries {
+                    writer.start_file(*name, opts).unwrap();
+                    writer.write_all(data).unwrap();
+                }
+                writer.finish().unwrap();
+            }
+            zip::ZipArchive::new(Cursor::new(buf)).unwrap()
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let stage = tmp.path();
+
+        let mut d3d_zip = make_zip(&[
+            ("build/native/bin/x64/D3D12Core.dll", b"dll"),
+            ("LICENSE.txt", b"ms-runtime-license"),
+            ("LICENSE-CODE.txt", b"ms-code-license"),
+        ]);
+        extract_archive_license_files(&mut d3d_zip, "D3D12/D3D12Core.dll", stage);
+        assert_eq!(
+            fs::read_to_string(stage.join("D3D12/LICENSE.txt")).unwrap(),
+            "ms-runtime-license"
+        );
+        assert_eq!(
+            fs::read_to_string(stage.join("D3D12/LICENSE-CODE.txt")).unwrap(),
+            "ms-code-license"
+        );
+
+        let mut sdl_zip = make_zip(&[
+            ("SDL3.dll", b"sdl"),
+            ("LICENSE.txt", b"zlib-license"),
+        ]);
+        extract_archive_license_files(&mut sdl_zip, "SDL3.dll", stage);
+        assert_eq!(
+            fs::read_to_string(stage.join("SDL3.LICENSE.txt")).unwrap(),
+            "zlib-license"
+        );
+
+        let empty_tmp = tempfile::tempdir().unwrap();
+        let mut bare_d3d = make_zip(&[("build/native/bin/x64/D3D12Core.dll", b"dll")]);
+        extract_archive_license_files(&mut bare_d3d, "D3D12/D3D12Core.dll", empty_tmp.path());
+        assert!(!empty_tmp.path().join("D3D12").exists());
+
+        let mut bare_sdl = make_zip(&[("SDL3.dll", b"sdl")]);
+        extract_archive_license_files(&mut bare_sdl, "SDL3.dll", empty_tmp.path());
+        assert!(!empty_tmp.path().join("SDL3.LICENSE.txt").exists());
     }
 }

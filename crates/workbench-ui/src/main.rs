@@ -5370,11 +5370,15 @@ impl AppState {
             column![
                 text("License & legal notices").size(16),
                 text(
-                    "actiVIty Workbench is free software licensed under the GNU General Public \
+                    "Copyright (C) 2026 actiVIty Workbench contributors. \
+                     actiVIty Workbench is free software licensed under the GNU General Public \
                      License v3.0 or later (GPL-3.0-or-later). It is distributed WITHOUT ANY \
                      WARRANTY. You may redistribute and modify it under the GPL-3.0-or-later \
                      terms. Embedded fonts (Urbanist, Questrial, Numans) remain under SIL OFL \
-                     1.1; bundled Intel PresentMon is MIT."
+                     1.1; bundled Intel PresentMon is MIT. Opt-in external downloads (VIrage \
+                     GPL-3.0-or-later / NativeDB CC BY 4.0, SDL3 Zlib, Microsoft DirectX 12 \
+                     Agility SDK under Microsoft license terms) are fetched directly by the \
+                     user and are not bundled."
                 )
                 .size(12),
                 row![

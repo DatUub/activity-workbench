@@ -29,7 +29,12 @@ use workbench_core::scrub::{
 use workbench_core::settings::Settings;
 
 #[derive(Parser)]
-#[command(name = "activity-workbench-cli", version, about = "actiVIty Workbench CLI: PII scrubber, draft builder and opt-in client")]
+#[command(
+    name = "activity-workbench-cli",
+    version,
+    about = "actiVIty Workbench CLI: PII scrubber, draft builder and opt-in client",
+    after_help = "Copyright (C) 2026 actiVIty Workbench contributors. Licensed under GPL-3.0-or-later; distributed WITHOUT ANY WARRANTY. See LICENSE and THIRD_PARTY_NOTICES.md."
+)]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
