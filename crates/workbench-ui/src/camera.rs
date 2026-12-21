@@ -7,8 +7,8 @@ use iced::widget::{column, container, row, space, text};
 use iced::{Alignment, Border, Element, Length};
 use std::sync::atomic::{AtomicBool, Ordering};
 use workbench_core::flight::{
-    detect_build_meta, export_flight_result_bundle, find_active_victory_log, flights,
-    parse_live_fps_from_log_tail, Flight, FlightPassKind, FlightResult, WarmupSummary,
+    detect_build_meta, export_flight_result_bundle, finalize_flight_audit, find_active_victory_log,
+    flights, parse_live_fps_from_log_tail, Flight, FlightPassKind, FlightResult, WarmupSummary,
 };
 use workbench_core::telemetry::PcInfo;
 
@@ -542,6 +542,7 @@ impl AppState {
                     FlightPassKind::Warmup,
                     &mut |line| push_shared_line(&log, line),
                 )?;
+                let cache_clean = warm_flight.cache_clean.clone();
                 let (warm_flight, warm_ok) =
                     run_virage_pass_process(warm_flight, &slot, &log, &live_fps_slot, &cancel)?;
                 let warm_res = warm_flight.finish_pass(warm_ok, false)?;
@@ -593,6 +594,22 @@ impl AppState {
                 result.warmup = Some(warmup_summary);
                 result.build_meta = Some(build_meta.clone());
                 result.claim = claim;
+                match finalize_flight_audit(&mut result, cache_clean.as_ref()) {
+                    Ok(()) => {
+                        if let Some(a) = &result.audit {
+                            push_shared_line(
+                                &log,
+                                format!(
+                                    "FairBench kit 4 audit: G1={} G2={} G3={} G4={} Item5={} Parity={} (cuts={})",
+                                    a.g1, a.g2, a.g3, a.g4, a.item5, a.parity_status, a.cuts_count
+                                ),
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        push_shared_line(&log, format!("Warning: FairBench kit 4 audit failed: {e}"));
+                    }
+                }
                 let code_opt = (!code.is_empty()).then_some(code.as_str());
                 match export_flight_result_bundle(&result, &pc_info, code_opt, Some(&build_meta)) {
                     Ok(zip_path) => {
@@ -755,6 +772,9 @@ impl AppState {
             if r.warmup.is_some() {
                 badges = badges.push(fps_bars::pill_badge("2-Pass".to_string(), accent));
             }
+            if r.parity.is_some() {
+                badges = badges.push(fps_bars::pill_badge("Kit 4 1:1".to_string(), accent));
+            }
 
             let mut actions = row![badges, space().width(Length::Fill)]
                 .spacing(6)
@@ -796,6 +816,44 @@ impl AppState {
                 if !mparts.is_empty() {
                     body = body.push(text(format!("Build: {}", mparts.join(" · "))).size(12).color(appearance::MUTED));
                 }
+            }
+            if let Some(p) = &r.parity {
+                body = body.push(
+                    text(format!(
+                        "Settings: FairBench Kit 4 1:1 \u{00b7} {} \u{00b7} BVH {} \u{00b7} upscaler {} \u{00b7} FG off \u{00b7} {} cap ({} INI keys)",
+                        p.resolution, p.bvh_quality, p.upscaler, p.fps_cap, p.settings_ini_keys
+                    ))
+                    .size(11)
+                    .color(appearance::MUTED),
+                );
+            }
+            if let Some(a) = &r.audit {
+                let gcolor = |s: &str| match s {
+                    "PASS" => appearance::SUCCESS,
+                    "HOLD" => appearance::AMBER,
+                    "FAIL" | "REJECT" => appearance::DANGER,
+                    _ => appearance::MUTED,
+                };
+                let mut gate_row = row![
+                    fps_bars::pill_badge(format!("G1 {}", a.g1), gcolor(&a.g1)),
+                    fps_bars::pill_badge(format!("G2 {}", a.g2), gcolor(&a.g2)),
+                    fps_bars::pill_badge(format!("G3 {}", a.g3), gcolor(&a.g3)),
+                    fps_bars::pill_badge(format!("G4 {}", a.g4), gcolor(&a.g4)),
+                    fps_bars::pill_badge(format!("Item5 {}", a.item5), gcolor(&a.item5)),
+                    fps_bars::pill_badge(
+                        format!("Parity {}", a.parity_status),
+                        gcolor(&a.parity_status),
+                    ),
+                ]
+                .spacing(5)
+                .align_y(Alignment::Center);
+                if a.cuts_count > 0 {
+                    gate_row = gate_row.push(fps_bars::pill_badge(
+                        format!("Cuts: {}", a.cuts_count),
+                        appearance::AMBER,
+                    ));
+                }
+                body = body.push(gate_row);
             }
             if let Some(w) = &r.warmup {
                 let wtxt = if w.skipped {

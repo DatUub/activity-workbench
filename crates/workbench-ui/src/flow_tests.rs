@@ -379,7 +379,7 @@ fn render_workbench_at_minimum_size() {
                     Event::Mouse(Mouse::ButtonReleased(Button::Left)),
                 ],
                 Cursor::Available(match name {
-                    "single" => iced::Point::new(150., 570.),
+                    "single" => iced::Point::new(150., 602.),
                     "results" => iced::Point::new(820., 380.),
                     "colors" => iced::Point::new(700., 92.),
                     "pairing" => iced::Point::new(531., 380.),
@@ -689,6 +689,8 @@ fn recorded_flight_with_bundle(
         build: "workbench".into(),
         console: console.into(),
         command: Command::new("unused"),
+        parity: workbench_core::flight::FlightParityMeta::default(),
+        cache_clean: None,
     }
     .finish(true)
     .unwrap();

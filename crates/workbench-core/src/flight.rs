@@ -7,6 +7,8 @@ use scene_runner::{
     VIRAGE_0_7_3_DLL_SHA256, VIRAGE_0_7_3_MANIFEST_SHA256, VIRAGE_0_7_3_TRACK_SHA256,
     VIRAGE_0_7_3_ZIP_SHA256,
 };
+pub use crate::fairbench_audit::{CacheCleanReport, FlightAuditSummary};
+pub use crate::parity_preset::FlightParityMeta;
 pub use scene_runner::Virage072Status;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -103,6 +105,8 @@ pub struct Flight {
     pub dir: PathBuf,
     pub console: String,
     pub build: String,
+    pub parity: FlightParityMeta,
+    pub cache_clean: Option<CacheCleanReport>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -154,6 +158,10 @@ pub struct FlightResult {
     pub bundle_zip: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub build_meta: Option<FlightBuildMeta>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parity: Option<FlightParityMeta>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audit: Option<FlightAuditSummary>,
 }
 
 impl FlightResult {
@@ -782,25 +790,98 @@ pub fn find_active_victory_log(run_dir: &Path) -> Option<PathBuf> {
     best.map(|(_, p)| p)
 }
 
+/// Run FairBench Kit 4 parity, 15-cut, G1–G4/Item5 gate receipt, and crash
+/// auditing over the flight's warmup + measured `victory.log` files, writing
+/// `fair.json`, `gate_receipt.json`, and optional `crash_report.json` under `flight.dir`.
+pub fn finalize_flight_audit(
+    flight: &mut FlightResult,
+    cache_clean: Option<&CacheCleanReport>,
+) -> Result<(), String> {
+    let profile = match flight.console.trim().to_ascii_uppercase().as_str() {
+        "X" => "series-x",
+        _ => "series-s",
+    };
+    let preset = crate::parity_preset::kit4_preset(profile)?;
+    let fps_cap = flight
+        .parity
+        .as_ref()
+        .map(|p| p.fps_cap)
+        .unwrap_or(DEFAULT_FREECAM_FPS_CAP);
+    let sha = flight
+        .parity
+        .as_ref()
+        .and_then(|p| p.title_settings_sha256.as_deref());
+    let switches = flight
+        .parity
+        .as_ref()
+        .map(|p| p.parity_switches)
+        .unwrap_or(0);
+    let measured_complete = flight.complete();
+    let frames_count = flight
+        .envelope
+        .frames_summary
+        .as_ref()
+        .map(|f| f.count)
+        .unwrap_or(0);
+    let run_status_str = match flight.envelope.status {
+        Virage072Status::Complete if measured_complete => "COMPLETED",
+        Virage072Status::Contaminated => "CONTAMINATED",
+        _ => "FAILED",
+    };
+    let exit_code = flight
+        .envelope
+        .failure
+        .as_ref()
+        .and_then(|f| f.game_exit_code)
+        .map(|c| c as u32);
+    let warmup_log = find_run_file_in(&flight.dir.join("warmup"), "victory.log");
+    let measured_log = find_run_file(&flight.dir, "victory.log");
+    let summary = crate::fairbench_audit::audit_and_write_flight_receipts(
+        &flight.dir,
+        preset,
+        &flight.console,
+        fps_cap,
+        measured_complete,
+        frames_count,
+        run_status_str,
+        cache_clean,
+        sha,
+        switches,
+        exit_code,
+        flight.gpu_error.as_deref(),
+        warmup_log.as_deref(),
+        measured_log.as_deref(),
+    )?;
+    flight.audit = Some(summary);
+    Ok(())
+}
+
+fn find_run_file_in(root: &Path, filename: &str) -> Option<PathBuf> {
+    if !root.is_dir() {
+        return None;
+    }
+    let Ok(entries) = fs::read_dir(root) else {
+        return None;
+    };
+    let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    paths.sort();
+    for p in paths {
+        let cand = if p.is_dir() { p.join(filename) } else { p };
+        if cand
+            .file_name()
+            .is_some_and(|n| n.eq_ignore_ascii_case(filename))
+            && cand.is_file()
+        {
+            return Some(cand);
+        }
+    }
+    None
+}
+
 fn find_run_file(flight_dir: &Path, filename: &str) -> Option<PathBuf> {
     for sub in [flight_dir.join("measured"), flight_dir.to_path_buf()] {
-        if !sub.is_dir() {
-            continue;
-        }
-        let Ok(entries) = fs::read_dir(&sub) else {
-            continue;
-        };
-        let mut dirs: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
-        dirs.sort();
-        for p in dirs {
-            let cand = if p.is_dir() { p.join(filename) } else { p };
-            if cand
-                .file_name()
-                .is_some_and(|n| n.eq_ignore_ascii_case(filename))
-                && cand.is_file()
-            {
-                return Some(cand);
-            }
+        if let Some(cand) = find_run_file_in(&sub, filename) {
+            return Some(cand);
         }
     }
     None
@@ -847,23 +928,39 @@ pub fn export_flight_result_bundle(
     let total_frames = frames.map(|f| f.count).unwrap_or(0);
     let complete = flight.complete();
     let overall_status = match flight.envelope.status {
-        Virage072Status::Complete if complete => "COMPLETE",
+        Virage072Status::Complete if complete => "COMPLETED",
         Virage072Status::Contaminated => "CONTAMINATED",
         _ => "FAILED",
     };
+    let build_name = meta.name.as_deref().unwrap_or(&flight.build).to_string();
+    let gpu_driver = pc_info
+        .extra
+        .get("driver")
+        .or_else(|| pc_info.extra.get("gpu_driver"))
+        .or_else(|| pc_info.extra.get("gpuDriver"))
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
 
     let manifest_val = serde_json::json!({
         "schema": 1,
         "protocol": "virage-freecam-2pass",
+        "kit_standard": "virage-freecam-2pass",
         "engine": "virage",
         "virageVersion": "0.7.3",
         "trackSha256": flight.envelope.track_sha256,
         "profile": profile,
         "console": console,
-        "build": meta.name.as_deref().unwrap_or(&flight.build),
+        "build": build_name,
+        "buildName": build_name,
         "commit": meta.commit,
+        "commitId": meta.commit,
         "tag": meta.tag,
         "repoUrl": meta.repo_url,
+        "gpuName": pc_info.gpu,
+        "gpuDriver": gpu_driver,
+        "osBuild": pc_info.os,
+        "parity": flight.parity,
+        "audit": flight.audit,
         "warmup": flight.warmup,
         "passSchedule": [
             { "index": 0, "name": "warmup-6zone", "measured": false },
@@ -872,9 +969,10 @@ pub fn export_flight_result_bundle(
     });
     let freecam_val = serde_json::json!({
         "protocol": "virage-freecam-2pass",
+        "kit_standard": "virage-freecam-2pass",
         "console": console,
         "profile": profile,
-        "build": meta.name.as_deref().unwrap_or(&flight.build),
+        "build": build_name,
         "complete": complete,
         "crashed": !complete,
         "avg_fps": avg_fps,
@@ -885,25 +983,70 @@ pub fn export_flight_result_bundle(
         "p95_ms": p95_ms,
         "p99_ms": p99_ms,
         "total_frames": total_frames,
+        "parity": flight.parity,
+        "audit": flight.audit,
         "warmup": flight.warmup,
         "zones": flight.envelope.passes,
     });
+    let openworld_val = serde_json::json!({
+        "tag": "openworld",
+        "protocol": "virage-freecam-2pass",
+        "kit_standard": "virage-freecam-2pass",
+        "source": flight.envelope.source,
+        "console": console,
+        "profile": profile,
+        "build": build_name,
+        "reached_world": complete,
+        "crashed": !complete,
+        "avg_fps": avg_fps,
+        "median_fps": avg_fps,
+        "low_1pct_fps": low_1pct_fps,
+        "mean_ms": mean_ms,
+        "median_ms": mean_ms,
+        "p95_ms": p95_ms,
+        "p99_ms": p99_ms,
+        "total_frames": total_frames,
+        "frame_times": {
+            "source": flight.envelope.source,
+            "frames": total_frames,
+            "avg_fps": avg_fps,
+            "mean_ms": mean_ms,
+            "median_ms": mean_ms,
+            "p95_ms": p95_ms,
+            "p99_ms": p99_ms,
+        },
+        "zones": flight.envelope.passes,
+    });
+    let site_val = serde_json::json!({
+        "console": console,
+        "consoleProfile": profile,
+        "profile": profile,
+        "protocol": "virage-freecam-2pass",
+        "kit_standard": "virage-freecam-2pass",
+        "build": build_name,
+    });
     let run_summary_val = serde_json::json!({
         "protocol": "virage-freecam-2pass",
+        "kit_standard": "virage-freecam-2pass",
         "overallStatus": overall_status,
         "console": console,
         "profile": profile,
-        "build": meta.name.as_deref().unwrap_or(&flight.build),
+        "build": build_name,
         "avgFps": avg_fps,
         "low1Fps": low_1pct_fps,
         "p95Ms": p95_ms,
         "p99Ms": p99_ms,
         "totalFrames": total_frames,
+        "consoleValuesHeld": flight.audit.as_ref().map(|a| a.console_values_held),
+        "parityStatus": flight.audit.as_ref().map(|a| a.parity_status.as_str()),
+        "parity": flight.parity,
+        "audit": flight.audit,
         "warmup": flight.warmup,
         "zones": flight.envelope.passes,
     });
     let build_info_val = serde_json::json!({
-        "name": meta.name.as_deref().unwrap_or(&flight.build),
+        "name": build_name,
+        "source": meta.repo_url,
         "commit": meta.commit,
         "tag": meta.tag,
         "repoUrl": meta.repo_url,
@@ -929,7 +1072,30 @@ pub fn export_flight_result_bundle(
         });
     };
 
-    let (pc_cleaned, pc_counts) = scrub_pc_info(&pc_info.to_value(), &[]);
+    let mut pc_obj = pc_info.to_value();
+    if let Some(map) = pc_obj.as_object_mut() {
+        if !pc_info.gpu.trim().is_empty() && !map.contains_key("gpus") {
+            let mut gpu_entry = serde_json::Map::new();
+            gpu_entry.insert("name".to_string(), serde_json::Value::String(pc_info.gpu.clone()));
+            if let Some(drv) = &gpu_driver {
+                gpu_entry.insert("driver".to_string(), serde_json::Value::String(drv.clone()));
+            }
+            map.insert(
+                "gpus".to_string(),
+                serde_json::Value::Array(vec![serde_json::Value::Object(gpu_entry)]),
+            );
+        }
+        if !pc_info.os.trim().is_empty() && !map.contains_key("windows") {
+            map.insert("windows".to_string(), serde_json::Value::String(pc_info.os.clone()));
+        }
+        if pc_info.ram_mb > 0 && !map.contains_key("ramGb") {
+            map.insert(
+                "ramGb".to_string(),
+                serde_json::json!((pc_info.ram_mb as f64) / 1024.0),
+            );
+        }
+    }
+    let (pc_cleaned, pc_counts) = scrub_pc_info(&pc_obj, &[]);
     let pc_text = serde_json::to_string_pretty(&pc_cleaned).unwrap_or_default();
     entries.push(ScrubbedEntry {
         name: "pc-info.json".to_string(),
@@ -940,6 +1106,8 @@ pub fn export_flight_result_bundle(
     });
     push_json("manifest.json", manifest_val, &mut entries, &mut files_map);
     push_json("freecam.json", freecam_val, &mut entries, &mut files_map);
+    push_json("openworld.json", openworld_val, &mut entries, &mut files_map);
+    push_json("site.json", site_val, &mut entries, &mut files_map);
     push_json(
         "run_summary.json",
         run_summary_val,
@@ -950,11 +1118,52 @@ pub fn export_flight_result_bundle(
 
     if let Some(code) = run_code.map(str::trim).filter(|s| !s.is_empty()) {
         let run_info_val = serde_json::json!({
+            "code": code,
             "runCode": code,
             "console": console,
             "protocol": "virage-freecam-2pass",
         });
         push_json("run-info.json", run_info_val, &mut entries, &mut files_map);
+    }
+
+    for extra_json in ["fair.json", "gate_receipt.json", "crash_report.json"] {
+        let p = flight.dir.join(extra_json);
+        if p.is_file() {
+            if let Ok(raw) = fs::read_to_string(&p) {
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                    push_json(extra_json, val, &mut entries, &mut files_map);
+                }
+            }
+        }
+    }
+
+    for ini_cand in [
+        flight
+            .dir
+            .join("measured")
+            .join("title-settings")
+            .join(crate::parity_preset::TITLE_ID_DIR)
+            .join("settings.ini"),
+        flight
+            .dir
+            .join("title-settings")
+            .join(crate::parity_preset::TITLE_ID_DIR)
+            .join("settings.ini"),
+    ] {
+        if ini_cand.is_file() {
+            if let Ok(raw) = fs::read_to_string(&ini_cand) {
+                let (text, counts) = scrub_text(&raw, &[]);
+                files_map.insert("title_settings.ini".to_string(), text.clone());
+                entries.push(ScrubbedEntry {
+                    name: "title_settings.ini".to_string(),
+                    counts,
+                    report: Default::default(),
+                    text: Some(text.clone()),
+                    data: text.into_bytes(),
+                });
+            }
+            break;
+        }
     }
 
     if let Some(run_json_path) = find_run_file(&flight.dir, "run.json") {
@@ -1055,7 +1264,18 @@ impl Flight {
         let dir = home
             .join("flights")
             .join(chrono::Utc::now().format("%Y%m%dT%H%M%S%.6fZ").to_string());
-        Self::prepare_pass_internal(home, exe, settings, profile, claimed, dir, None, None, log)
+        Self::prepare_pass_internal(
+            home,
+            exe,
+            settings,
+            profile,
+            claimed,
+            dir,
+            None,
+            None,
+            false,
+            log,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1069,8 +1289,9 @@ impl Flight {
         pass_kind: FlightPassKind,
         log: &mut impl FnMut(String),
     ) -> Result<Self, String> {
-        Self::prepare_pass_in_dir_with_fps_cap(
-            home, exe, settings, profile, claimed, parent_dir, pass_kind, None, log,
+        let cold_wipe = matches!(pass_kind, FlightPassKind::Warmup);
+        Self::prepare_pass_in_dir_with_options(
+            home, exe, settings, profile, claimed, parent_dir, pass_kind, None, cold_wipe, log,
         )
     }
 
@@ -1086,6 +1307,25 @@ impl Flight {
         fps_cap: Option<u32>,
         log: &mut impl FnMut(String),
     ) -> Result<Self, String> {
+        let cold_wipe = matches!(pass_kind, FlightPassKind::Warmup);
+        Self::prepare_pass_in_dir_with_options(
+            home, exe, settings, profile, claimed, parent_dir, pass_kind, fps_cap, cold_wipe, log,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_pass_in_dir_with_options(
+        home: &Path,
+        exe: &Path,
+        settings: &Settings,
+        profile: &str,
+        claimed: bool,
+        parent_dir: &Path,
+        pass_kind: FlightPassKind,
+        fps_cap: Option<u32>,
+        cold_cache_wipe: bool,
+        log: &mut impl FnMut(String),
+    ) -> Result<Self, String> {
         let sub = match pass_kind {
             FlightPassKind::Warmup => parent_dir.join("warmup"),
             FlightPassKind::Measured => parent_dir.join("measured"),
@@ -1099,6 +1339,7 @@ impl Flight {
             sub,
             Some(pass_kind),
             fps_cap,
+            cold_cache_wipe,
             log,
         )
     }
@@ -1113,6 +1354,7 @@ impl Flight {
         dir: PathBuf,
         pass_kind: Option<FlightPassKind>,
         fps_cap: Option<u32>,
+        cold_cache_wipe: bool,
         log: &mut impl FnMut(String),
     ) -> Result<Self, String> {
         let console = match profile {
@@ -1120,6 +1362,7 @@ impl Flight {
             "series-x" => "X",
             _ => return Err("Choose Series S or X".into()),
         };
+        let preset = crate::parity_preset::kit4_preset(profile)?;
         let game = std::path::absolute(settings.game_exe.trim()).map_err(|e| e.to_string())?;
         let exe = std::path::absolute(exe).map_err(|e| e.to_string())?;
         let exe = exe.as_path();
@@ -1164,7 +1407,22 @@ impl Flight {
         verify_windows_counters()?;
         let cache = home.join("flight-cache").join(format!("{build}-{profile}"));
         fs::create_dir_all(&cache).map_err(|e| e.to_string())?;
+        let cache_clean = if cold_cache_wipe {
+            let rep = crate::fairbench_audit::clear_cold_flight_cache(&cache, false);
+            log(format!(
+                "Cold cache wipe (build working cache only): cleared {} entries ({} locked)",
+                rep.removed_entries, rep.skipped_locked_count
+            ));
+            Some(rep)
+        } else {
+            None
+        };
         fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let effective_cap = crate::parity_preset::effective_fps_cap(
+            fps_cap.unwrap_or(DEFAULT_FREECAM_FPS_CAP),
+        );
+        let (title_settings_dir, title_settings_sha, settings_ini_keys) =
+            crate::parity_preset::stage_title_settings_dir(&dir, preset, effective_cap)?;
         let use_mods_dir =
             matches!(build.as_str(), "mothercore" | "tequila" | "vodka") || probe.supports_mods_dir;
         let (mods, no_inject) = if use_mods_dir {
@@ -1191,6 +1449,7 @@ impl Flight {
             title_args: vec![],
             load_dlls_envs,
             mods_dir: mods,
+            title_settings: Some(title_settings_dir),
             no_inject,
         };
         let cmd = build_virage_command(&spec).map_err(|e| e.to_string())?;
@@ -1251,20 +1510,52 @@ impl Flight {
             let k = key.to_string_lossy().to_ascii_uppercase();
             if SANITIZED_PREFIXES.iter().any(|p| k.starts_with(p))
                 || env_prefixes.iter().any(|p| k.starts_with(p))
+                || preset
+                    .wipe_env_prefixes
+                    .iter()
+                    .any(|p| k.starts_with(&format!("{p}_")))
             {
                 command.env_remove(key);
             }
         }
-        let effective_cap = fps_cap
-            .filter(|v| *v > 0)
-            .unwrap_or(DEFAULT_FREECAM_FPS_CAP)
-            .clamp(1, 1000);
-        let unlock_envs = flight_unlock_env_vars(family, &env_prefixes, effective_cap);
-        for (k, v) in &unlock_envs {
+        let (parity_set, parity_remove) = crate::parity_preset::flight_parity_env_vars(
+            preset,
+            family,
+            &env_prefixes,
+            effective_cap,
+        );
+        for k in &parity_remove {
+            command.env_remove(k);
+        }
+        for (k, v) in &parity_set {
             command.env(k, v);
         }
+        let bvh_quality = preset
+            .rt_tier
+            .get("bvh_quality")
+            .cloned()
+            .unwrap_or_default();
+        let parity = FlightParityMeta {
+            preset: crate::parity_preset::PARITY_PRESET_ID.to_string(),
+            profile: preset.profile.clone(),
+            device_type: preset.device_type.clone(),
+            resolution: preset.resolution.clone(),
+            upscaler: preset.upscaler.clone(),
+            frame_generation: preset.frame_generation,
+            fps_cap: effective_cap,
+            bvh_quality: bvh_quality.clone(),
+            settings_ini_keys,
+            parity_switches: parity_set.len(),
+            title_settings_sha256: Some(title_settings_sha),
+        };
         log(format!(
-            "FPS unlocked (cap {effective_cap} \u{00b7} VSync off \u{00b7} Frame Gen off) for prefixes: {}",
+            "Applied FairBench kit 4 1:1 {} parity ({} \u{00b7} BVH {} \u{00b7} upscaler off \u{00b7} FG off \u{00b7} {} INI keys \u{00b7} {} switches \u{00b7} FPS unlocked {} cap) for prefixes: {}",
+            preset.profile,
+            preset.resolution,
+            bvh_quality,
+            settings_ini_keys,
+            parity_set.len(),
+            effective_cap,
             env_prefixes.join(", ")
         ));
         let start_msg = match pass_kind {
@@ -1282,6 +1573,8 @@ impl Flight {
             dir,
             console: console.into(),
             build,
+            parity,
+            cache_clean,
         })
     }
 
@@ -1380,6 +1673,8 @@ impl Flight {
             warmup: None,
             bundle_zip: None,
             build_meta: None,
+            parity: Some(self.parity.clone()),
+            audit: None,
             gpu_error: if run.status == Virage072Status::Complete {
                 None
             } else {
@@ -1428,6 +1723,8 @@ mod tests {
             dir: tmp.path().to_owned(),
             build: "tequila".into(),
             console: "S".into(),
+            parity: FlightParityMeta::default(),
+            cache_clean: None,
         };
         for code in [3221225477_i64, -1073741819] {
             let report = serde_json::json!({
@@ -1461,6 +1758,8 @@ mod tests {
             dir: tmp.path().to_owned(),
             build: "mothercore".into(),
             console: "S".into(),
+            parity: FlightParityMeta::default(),
+            cache_clean: None,
         };
         assert!(flight.finish(false).unwrap().label().contains("counters"));
         fs::write(
@@ -1491,6 +1790,8 @@ mod tests {
             dir: run_dir,
             build: "tequila".into(),
             console: "S".into(),
+            parity: FlightParityMeta::default(),
+            cache_clean: None,
         };
 
         // Unknown bytes must be left untouched.
@@ -1543,6 +1844,8 @@ mod tests {
             dir: tmp.path().to_owned(),
             build: "vodka".into(),
             console: "S".into(),
+            parity: FlightParityMeta::default(),
+            cache_clean: None,
         };
         let mut result = flight.finish(true).unwrap();
         let mut legacy = serde_json::to_value(&result).unwrap();
@@ -1605,9 +1908,28 @@ mod tests {
                 dir: fdir.join("measured"),
                 build: "vodka".into(),
                 console: console.into(),
+                parity: FlightParityMeta {
+                    preset: crate::parity_preset::PARITY_PRESET_ID.into(),
+                    profile: if console == "S" { "series-s" } else { "series-x" }.into(),
+                    device_type: if console == "S" { "series_s" } else { "series_x" }.into(),
+                    resolution: if console == "S" { "1920x1080" } else { "3840x2160" }.into(),
+                    upscaler: "off".into(),
+                    frame_generation: false,
+                    fps_cap: 240,
+                    bvh_quality: if console == "S" { "low" } else { "high" }.into(),
+                    settings_ini_keys: 125,
+                    parity_switches: 45,
+                    title_settings_sha256: Some("aa".repeat(32)),
+                },
+                cache_clean: None,
             };
             let mut result = f.finish_pass(true, false).unwrap();
             result.dir = fdir.clone();
+            let preset = crate::parity_preset::kit4_preset(if console == "S" { "series-s" } else { "series-x" }).unwrap();
+            let _ = crate::parity_preset::stage_title_settings_dir(&fdir.join("measured"), preset, 240).unwrap();
+            finalize_flight_audit(&mut result, None).unwrap();
+            assert!(fdir.join("fair.json").is_file());
+            assert!(fdir.join("gate_receipt.json").is_file());
             result.warmup = Some(WarmupSummary {
                 status: "complete".into(),
                 zones_completed: 6,
@@ -1634,6 +1956,56 @@ mod tests {
                 .unwrap()
                 .to_string_lossy()
                 .contains(&format!("series-{}", console.to_ascii_lowercase())));
+
+            // Inspect ZIP entries directly for site/bot/FairBench kit 4 contract.
+            let mut arc = zip::ZipArchive::new(fs::File::open(&zip_path).unwrap()).unwrap();
+            let mut names = std::collections::BTreeSet::new();
+            for i in 0..arc.len() {
+                names.insert(arc.by_index(i).unwrap().name().to_string());
+            }
+            for req in [
+                "manifest.json",
+                "freecam.json",
+                "openworld.json",
+                "site.json",
+                "run_summary.json",
+                "build-info.json",
+                "run-info.json",
+                "fair.json",
+                "gate_receipt.json",
+                "title_settings.ini",
+                "pc-info.json",
+            ] {
+                assert!(names.contains(req), "missing {req} in {names:?}");
+            }
+            let read_zip_json = |name: &str, arc: &mut zip::ZipArchive<fs::File>| -> serde_json::Value {
+                let mut s = String::new();
+                std::io::Read::read_to_string(&mut arc.by_name(name).unwrap(), &mut s).unwrap();
+                serde_json::from_str(&s).unwrap()
+            };
+            assert_eq!(read_zip_json("run_summary.json", &mut arc)["overallStatus"], "COMPLETED");
+            assert_eq!(read_zip_json("build-info.json", &mut arc)["source"], "https://github.com/skuza-oss/vodka");
+            assert_eq!(read_zip_json("run-info.json", &mut arc)["code"], "AV-1234");
+            let manifest = read_zip_json("manifest.json", &mut arc);
+            assert_eq!(manifest["buildName"], "vodka");
+            assert_eq!(manifest["commitId"], "abcdef1");
+            assert_eq!(manifest["gpuName"], "AMD Radeon RX 9070 XT");
+            assert_eq!(manifest["kit_standard"], "virage-freecam-2pass");
+            let site = read_zip_json("site.json", &mut arc);
+            assert_eq!(
+                site["consoleProfile"],
+                if console == "S" { "series-s" } else { "series-x" }
+            );
+            assert_eq!(site["kit_standard"], "virage-freecam-2pass");
+            let pc = read_zip_json("pc-info.json", &mut arc);
+            assert_eq!(pc["gpus"][0]["name"], "AMD Radeon RX 9070 XT");
+            assert_eq!(pc["windows"], "Windows 11");
+            assert_eq!(pc["ramGb"], 32.0);
+            let gr = read_zip_json("gate_receipt.json", &mut arc);
+            assert!(matches!(
+                activity_core::gate_receipt::decode_gate_receipt(&gr.to_string()).unwrap(),
+                activity_core::gate_receipt::GateReceipt::V1(_)
+            ));
 
             let queue = crate::drafts::DraftQueue::new(tmp.path().join(format!("drafts-{console}")));
             let draft = crate::drafts::build_draft(

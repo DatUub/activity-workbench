@@ -648,6 +648,28 @@ fn cli_flight_dry_run_supports_families_and_rejects_launchers_and_xel() {
         assert_eq!(v["console"], "S");
         assert_eq!(v["family"], expected_family, "{name}: {v}");
         assert_eq!(v["supports_mods_dir"], expect_mods_dir, "{name}: {v}");
+        assert_eq!(v["parity_preset"], "fairbench-kit4-1to1", "{name}: {v}");
+        assert_eq!(v["resolution"], "1920x1080", "{name}: {v}");
+        assert_eq!(v["device_type"], "series_s", "{name}: {v}");
+        assert_eq!(v["bvh_quality"], "low", "{name}: {v}");
+        assert_eq!(v["cold_cache_wipe"], true, "{name}: {v}");
+        assert!(v["title_settings_keys"].as_u64().is_some_and(|n| n >= 110), "{name}: {v}");
+        assert!(v["title_settings_sha256"].as_str().is_some_and(|s| s.len() == 64), "{name}: {v}");
+        let pe = v["parity_env"].as_object().expect("parity_env map");
+        assert!(!pe.keys().any(|k| k.ends_with("_NO_MODS")), "{name}: must not set *_NO_MODS: {pe:?}");
+        if name == "vodka.exe" {
+            assert_eq!(pe.get("LARP_RESOLUTION").and_then(|x| x.as_str()), Some("1920x1080"));
+            assert_eq!(pe.get("LARP_DEVICE_TYPE").and_then(|x| x.as_str()), Some("series_s"));
+            assert_eq!(pe.get("LARP_UPSCALER").and_then(|x| x.as_str()), Some("off"));
+            assert_eq!(pe.get("LARP_NV_FAST_FLOAT").and_then(|x| x.as_str()), Some("0"));
+            assert_eq!(pe.get("LARP_FRAME_RATE").and_then(|x| x.as_str()), Some("240"));
+            assert_eq!(pe.get("LARP_VSYNC").and_then(|x| x.as_str()), Some("0"));
+        }
+        if name == "jaxe.exe" {
+            assert_eq!(pe.get("JAXE_DISPLAY_MODE").and_then(|x| x.as_str()), Some("1920x1080"));
+            assert_eq!(pe.get("JAXE_FSR_4K").and_then(|x| x.as_str()), Some("0"));
+            assert_eq!(pe.get("JAXE_FRAME_RATE").and_then(|x| x.as_str()), Some("240"));
+        }
         assert!(v["env_prefixes"].as_array().is_some_and(|a| !a.is_empty()), "{name}: {v}");
     }
 

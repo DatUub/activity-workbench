@@ -214,6 +214,7 @@ enum Message {
     CrashedChanged(bool),
     ClearBuildExpiry,
     UseAssignment(RunSpec),
+    #[allow(dead_code)]
     LaunchFairBench,
     AbortFairBench,
     BuildDraft,
@@ -4038,8 +4039,8 @@ impl AppState {
                     .size(12)
                     .color(appearance::MUTED),
                 space().width(Length::Fill),
-                fps_bars::pill_badge("FPS unlocked \u{00b7} 240 cap \u{00b7} VSync off \u{00b7} native".into(), appearance::SUCCESS),
-                fps_bars::pill_badge("Idle \u{2264}15% / \u{2264}20%".into(), accent),
+                fps_bars::pill_badge("Kit 4 1:1 Parity + G1\u{2013}G4".into(), accent),
+                fps_bars::pill_badge("FPS unlocked \u{00b7} 240 cap \u{00b7} VSync off".into(), appearance::SUCCESS),
             ]
             .spacing(8)
             .align_y(iced::Alignment::Center)
@@ -4371,6 +4372,12 @@ impl AppState {
             .align_y(iced::Alignment::Center)
             .width(Length::Fill),
             console_row,
+            text(workbench_core::parity_preset::preset_summary_line(
+                &effective_label,
+                workbench_core::flight::DEFAULT_FREECAM_FPS_CAP,
+            ))
+            .size(11)
+            .color(appearance::MUTED),
             row![
                 text("Run code").width(86).size(13),
                 text_input("Optional \u{2014} leave blank for local run", &self.run_code)

@@ -59,6 +59,8 @@ fn flight_rejects_missing_or_incomplete_evidence() {
         dir: dir.path().to_owned(),
         console: "S".into(),
         build: "mothercore".into(),
+        parity: workbench_core::flight::FlightParityMeta::default(),
+        cache_clean: None,
     };
     assert!(f.finish(true).is_err());
     let run = dir.path().join("reference");

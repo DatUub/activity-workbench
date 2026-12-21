@@ -9,7 +9,7 @@ gate receipts use schema v1 (`schemas/gate_receipt.schema.json`, fixtures in
 
 ## Windows build
 
-The v0.10.0 portable bundle includes `activity-workbench.exe` and the
+The v0.10.1 portable bundle includes `activity-workbench.exe` and the
 `fairbench-kit/` folder with its CLI, scripts, PresentMon and scrubber.
 Keep them together in a writable folder. Published builds are listed on
 [GitHub Releases](https://github.com/DatUub/activity-workbench/releases).
@@ -69,10 +69,11 @@ Workbench works end-to-end without running or pairing a Discord bot:
 
 Workbench uses **2-pass Freecam** (VIrage `v0.7.3`) across **Run queue**, **Single run**, and the CLI:
 
-- **Pass 1 Warmup (6 zones):** Warms shaders into the shared per-build/console cache (`abismo-key-road`, `vice-city-downtown-1`, `atlantic-coast`, `port-gellhorn-road`, `jason-house`, `fast-drive`).
+- **Pass 1 Warmup (6 zones):** Clears only this build's working shader cache (unless `--warm-cache` is passed in the CLI) and warms shaders into the shared per-build/console cache (`abismo-key-road`, `vice-city-downtown-1`, `atlantic-coast`, `port-gellhorn-road`, `jason-house`, `fast-drive`).
 - **Pass 2 Measured (6 zones):** Cleans up, waits 2 s, and re-flies the 6 zones to record measured FPS, 1% lows, and frametimes.
+- **FairBench Kit 4 1:1 console parity + gates:** Embeds `assets/fairbench-kit/config/series_s.json` (`1920x1080`, BVH low) and `series_x.json` (`3840x2160`, BVH high), stages `7952987A/settings.ini` (with all 21 `larp-game` key aliases and `[picture]` locks) via VIrage `--title-settings`, applies all 45 anti-shortcut env switches (never setting `*_NO_MODS=1`), audits `readback #N:` + 15 anti-shortcut cuts + dropped-draw evidence into `fair.json`, and emits schema v1 `gate_receipt.json` (G1–G4 + Item 5 + parity) plus optional `crash_report.json`.
 - **Automatic FPS unlock (cross-family):** GTA VI Xbox `1.0.2.1` defaults to 30 FPS inside VIrage's clean data folder. Workbench automatically unlocks the 30 FPS console cap across port families (`240` cap, VSync off, and Frame Gen off so measurements stay real native FPS; override with `--fps-cap <1..1000>` in the CLI).
-- **Series S, Series X, or Both (S + X):** Every completed run exports a scrubbed `freecam_<build>_series-<s|x>.zip` (`protocol: "virage-freecam-2pass"`), natively supported by **Drafts**, **Run queue**, and **Import result** with strict Series S vs Series X console mismatch rejection.
+- **Series S, Series X, or Both (S + X):** Every completed run exports a scrubbed `freecam_<build>_series-<s|x>.zip` (`protocol: "virage-freecam-2pass"`) containing `manifest.json`, `freecam.json`, `openworld.json`, `site.json`, `run_summary.json` (`"overallStatus": "COMPLETED"`), `build-info.json`, `fair.json`, `gate_receipt.json`, `title_settings.ini`, `pc-info.json`, and optional `run-info.json` / `crash_report.json`, natively supported by **Drafts**, **Run queue**, and **Import result** with strict Series S vs Series X console mismatch rejection.
 - **Visual FPS bars & live readout:** **Results** displays a Build comparison FPS bar card (`All` / `Series S` / `Series X`) plus 6 per-zone FPS bars inside every flight card. Active runs show a 2-pass progress bar and live FPS bar read-only from `victory.log` (zero game hooks).
 - **4-step foolproof preflight:** Catches replaced `amd_fidelityfx_loader_xbox.dll` (suspected TrueKeys loader) and GUI launcher `.exe` picks (`VesperLauncher.exe`, `xeleration.exe`, `mandy-launcher.exe`, `shadder.exe`, etc.) before launch, with explicit next-step hints next to disabled buttons.
 - **Legacy FairBench ZIP compatibility:** Legacy FairBench result ZIPs remain importable under **Import result** and visible under **Legacy standard runs** when present on disk.

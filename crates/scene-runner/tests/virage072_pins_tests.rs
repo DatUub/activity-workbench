@@ -103,6 +103,7 @@ fn pinned_spec() -> Virage072CommandSpec {
         title_args: Vec::new(),
         load_dlls_envs: Vec::new(),
         mods_dir: None,
+        title_settings: None,
         no_inject: false,
     }
 }

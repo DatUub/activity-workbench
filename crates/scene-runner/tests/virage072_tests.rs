@@ -31,6 +31,7 @@ fn minimal_spec() -> Virage072CommandSpec {
         title_args: Vec::new(),
         load_dlls_envs: Vec::new(),
         mods_dir: None,
+        title_settings: None,
         no_inject: false,
     }
 }
@@ -445,4 +446,26 @@ fn converter_track_sha_case_insensitive_and_pin_fallback_when_run_omits_it() {
     let env = convert_virage072_run(&no_track, &pin(), None).unwrap();
     assert_eq!(env.track_sha256, TRACK_SHA);
     assert!(!env.ranking_eligible);
+}
+
+#[test]
+fn builder_emits_title_settings_and_rejects_empty_path() {
+    let mut spec = minimal_spec();
+    spec.title_settings = Some(PathBuf::from("title-settings/7952987A"));
+    let cmd = build_virage072_command(&spec).unwrap();
+    let args = cmd.argv();
+    let idx = args
+        .iter()
+        .position(|a| a == "--title-settings")
+        .expect("--title-settings flag must be present");
+    assert_eq!(args[idx + 1], "title-settings/7952987A");
+
+    let mut empty = minimal_spec();
+    empty.title_settings = Some(PathBuf::new());
+    assert!(matches!(
+        build_virage072_command(&empty),
+        Err(Virage072BuildError::EmptyValue {
+            field: "title_settings"
+        })
+    ));
 }

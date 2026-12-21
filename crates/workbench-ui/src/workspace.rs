@@ -10,7 +10,7 @@ use appearance::{
     SURFACE, TEXT, UI,
 };
 pub(super) const RUN_PLAN: &str =
-    "Freecam (VIrage v0.7.3) \u{00b7} Pass 1 Warmup (6 zones) \u{2192} Pass 2 Measured (6 zones) \u{00b7} FPS unlocked (240 cap \u{00b7} VSync off \u{00b7} native frames)";
+    "Freecam (VIrage v0.7.3) \u{00b7} FairBench Kit 4 1:1 parity + G1\u{2013}G4 gates \u{00b7} Cold Warmup \u{2192} Measured \u{00b7} FPS unlocked (240 cap)";
 
 fn eyebrow<'a>(label: &'static str, c: Color) -> iced::widget::Text<'a> {
     text(label).font(LABEL).size(11).color(c)

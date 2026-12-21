@@ -196,6 +196,7 @@ pub struct Virage072CommandSpec {
     pub title_args: Vec<String>,
     pub load_dlls_envs: Vec<String>,
     pub mods_dir: Option<PathBuf>,
+    pub title_settings: Option<PathBuf>,
     pub no_inject: bool,
 }
 
@@ -295,7 +296,7 @@ fn check_env_name(field: &'static str, value: &str) -> Result<(), Virage072Build
 ///
 /// `virage.exe --track ... --executable ... --game ... [--cache ...]
 /// [--runs ...] [--env-prefix ...]* [--arg=...]* [--title-arg=...]*
-/// [--load-dlls-env ...]* [--mods-dir ...] [--no-inject]`.
+/// [--load-dlls-env ...]* [--mods-dir ...] [--title-settings ...] [--no-inject]`.
 ///
 /// The pin must validate and name version 0.7.2. Empty or invalid pin
 /// fields, empty paths, and malformed prefixes or env names refuse.
@@ -354,6 +355,10 @@ fn build_virage_command_inner(
         Some(p) => Some(path_str("mods_dir", p)?),
         None => None,
     };
+    let title_settings = match &spec.title_settings {
+        Some(p) => Some(path_str("title_settings", p)?),
+        None => None,
+    };
     for prefix in &spec.env_prefixes {
         check_prefix("env_prefixes", prefix)?;
     }
@@ -394,6 +399,10 @@ fn build_virage_command_inner(
     if let Some(mods_dir) = mods_dir {
         args.push("--mods-dir".to_string());
         args.push(mods_dir);
+    }
+    if let Some(title_settings) = title_settings {
+        args.push("--title-settings".to_string());
+        args.push(title_settings);
     }
     if spec.no_inject {
         args.push("--no-inject".to_string());

@@ -122,6 +122,9 @@ enum Commands {
         /// Skip Pass 1 (6-zone shader warmup) and run Pass 2 (measured) only.
         #[arg(long = "skip-warmup")]
         skip_warmup: bool,
+        /// Preserve the build's existing shader cache instead of wiping it before Pass 1 (Warmup).
+        #[arg(long = "warm-cache")]
+        warm_cache: bool,
         /// Optional claim run code stamped in run-info.json inside the exported bundle.
         #[arg(long = "run-code")]
         run_code: Option<String>,
@@ -676,6 +679,7 @@ fn flight_command(
     home_arg: Option<&Path>,
     download_tools: bool,
     skip_warmup: bool,
+    warm_cache: bool,
     run_code: Option<&str>,
     fps_cap: u32,
     dry_run: bool,
@@ -728,6 +732,20 @@ fn flight_command(
         let probe = scene_runner::probe_port_binary(&exe);
         let env_prefixes =
             workbench_core::flight::resolve_flight_prefixes(&exe, &build, family, &probe);
+        let preset = workbench_core::parity_preset::kit4_preset(profile)?;
+        let (ini_text, ini_keys) =
+            workbench_core::parity_preset::render_title_settings_ini(preset, effective_fps_cap);
+        let ini_sha = workbench_core::parity_preset::sha256_str(&ini_text);
+        let (parity_set, _) = workbench_core::parity_preset::flight_parity_env_vars(
+            preset,
+            family,
+            &env_prefixes,
+            effective_fps_cap,
+        );
+        let parity_env: serde_json::Map<String, serde_json::Value> = parity_set
+            .into_iter()
+            .map(|(k, v)| (k, serde_json::Value::String(v)))
+            .collect();
         let unlock_env: serde_json::Map<String, serde_json::Value> =
             workbench_core::flight::flight_unlock_env_vars(family, &env_prefixes, effective_fps_cap)
                 .into_iter()
@@ -745,6 +763,14 @@ fn flight_command(
                 "consoles": consoles,
                 "passes": passes,
                 "fps_cap": effective_fps_cap,
+                "parity_preset": workbench_core::parity_preset::PARITY_PRESET_ID,
+                "resolution": preset.resolution,
+                "device_type": preset.device_type,
+                "bvh_quality": preset.rt_tier.get("bvh_quality"),
+                "cold_cache_wipe": !skip_warmup && !warm_cache,
+                "title_settings_keys": ini_keys,
+                "title_settings_sha256": ini_sha,
+                "parity_env": parity_env,
                 "unlock_env": unlock_env,
                 "family": family.as_str(),
                 "supports_mods_dir": use_mods_dir,
@@ -784,17 +810,20 @@ fn flight_command(
     let mut outputs = Vec::new();
     for (target_profile, _target_console) in targets {
         let flight_dir = workbench_core::flight::Flight::allocate_flight_dir(&home)?;
-        let warmup = if skip_warmup {
-            Some(workbench_core::flight::WarmupSummary {
-                status: "skipped".into(),
-                zones_completed: 0,
-                avg_fps: None,
-                elapsed_secs: 0,
-                skipped: true,
-            })
+        let (warmup, cache_clean) = if skip_warmup {
+            (
+                Some(workbench_core::flight::WarmupSummary {
+                    status: "skipped".into(),
+                    zones_completed: 0,
+                    avg_fps: None,
+                    elapsed_secs: 0,
+                    skipped: true,
+                }),
+                None,
+            )
         } else {
             let started = std::time::Instant::now();
-            let mut warm = workbench_core::flight::Flight::prepare_pass_in_dir_with_fps_cap(
+            let mut warm = workbench_core::flight::Flight::prepare_pass_in_dir_with_options(
                 &home,
                 &exe,
                 &settings,
@@ -803,8 +832,10 @@ fn flight_command(
                 &flight_dir,
                 workbench_core::flight::FlightPassKind::Warmup,
                 Some(effective_fps_cap),
+                !warm_cache,
                 &mut |line| eprintln!("{line}"),
             )?;
+            let cache_clean = warm.cache_clean.clone();
             let status = warm.command.status()?;
             if let Err(reason) = warm.cleanup_after_exit() {
                 eprintln!("{reason}");
@@ -820,15 +851,18 @@ fn flight_command(
                 return Err(wres.label().into());
             }
             std::thread::sleep(std::time::Duration::from_secs(2));
-            Some(workbench_core::flight::WarmupSummary {
-                status: wres.envelope.status.as_str().to_string(),
-                zones_completed: w_done,
-                avg_fps: wres.avg_fps(),
-                elapsed_secs: started.elapsed().as_secs(),
-                skipped: false,
-            })
+            (
+                Some(workbench_core::flight::WarmupSummary {
+                    status: wres.envelope.status.as_str().to_string(),
+                    zones_completed: w_done,
+                    avg_fps: wres.avg_fps(),
+                    elapsed_secs: started.elapsed().as_secs(),
+                    skipped: false,
+                }),
+                cache_clean,
+            )
         };
-        let mut measured = workbench_core::flight::Flight::prepare_pass_in_dir_with_fps_cap(
+        let mut measured = workbench_core::flight::Flight::prepare_pass_in_dir_with_options(
             &home,
             &exe,
             &settings,
@@ -837,6 +871,7 @@ fn flight_command(
             &flight_dir,
             workbench_core::flight::FlightPassKind::Measured,
             Some(effective_fps_cap),
+            false,
             &mut |line| eprintln!("{line}"),
         )?;
         let status = measured.command.status()?;
@@ -847,6 +882,11 @@ fn flight_command(
         result.dir = flight_dir;
         result.warmup = warmup;
         result.build_meta = Some(build_meta.clone());
+        if let Err(e) =
+            workbench_core::flight::finalize_flight_audit(&mut result, cache_clean.as_ref())
+        {
+            eprintln!("warning: could not write FairBench kit 4 audit receipts: {e}");
+        }
         match workbench_core::flight::export_flight_result_bundle(
             &result,
             &pc_info,
@@ -867,6 +907,8 @@ fn flight_command(
             "status": result.envelope.status.as_str(),
             "complete": complete,
             "label": result.label(),
+            "parity": result.parity,
+            "audit": result.audit,
             "warmup": result.warmup,
             "passes": result.envelope.passes,
             "frames_summary": result.envelope.frames_summary,
@@ -1220,6 +1262,7 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
             home,
             download_tools,
             skip_warmup,
+            warm_cache,
             run_code,
             fps_cap,
             dry_run,
@@ -1234,6 +1277,7 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
             home.as_deref(),
             download_tools,
             skip_warmup,
+            warm_cache,
             run_code.as_deref(),
             fps_cap,
             dry_run,
