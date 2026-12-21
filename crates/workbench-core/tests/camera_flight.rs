@@ -18,11 +18,12 @@ fn native_camera_flight() {
         game_exe: std::env::var("WORKBENCH_GAME_EXE").unwrap(),
         ..Settings::default()
     };
-    let mut flight = Flight::prepare(&home, &exe, &settings, "series-s", &mut |s| println!("{s}"))
+    let flight = Flight::prepare(&home, &exe, &settings, "series-s", &mut |s| println!("{s}"))
         .expect("flight preparation");
-    let status = flight.command.status().expect("start camera flight");
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let ok = flight.execute(&cancel, &mut |s| println!("{s}")).expect("run camera flight");
     flight.cleanup_after_exit().expect("remove temporary plugin");
-    let result = flight.finish(status.success()).expect("read flight");
+    let result = flight.finish(ok).expect("read flight");
     println!("{} {}", result.dir.display(), result.label());
     assert!(!result.envelope.ranking_eligible);
     assert!(flights(&home).iter().any(|r| r.dir == result.dir));
@@ -51,16 +52,35 @@ fn failed_preflight_reports_why_and_cannot_be_submitted() {
 
 #[test]
 fn flight_rejects_missing_or_incomplete_evidence() {
-    use std::{fs, process::Command};
-    use workbench_core::flight::Flight;
+    use std::fs;
+    use workbench_core::flight::{Flight, NativeVirageConfig};
     let dir = tempfile::tempdir().unwrap();
     let f = Flight {
-        command: Command::new("unused"),
+        native: NativeVirageConfig {
+            tools_root: dir.path().to_owned(),
+            track: "virage-reference".into(),
+            executable: dir.path().join("mothercore.exe"),
+            game_exe: dir.path().join("game.exe"),
+            profile: "series-s".into(),
+            cache_dir: dir.path().join("cache"),
+            runs_dir: dir.path().to_owned(),
+            title_settings_dir: None,
+            env_prefixes: vec!["MOTHERCORE_".into()],
+            extra_env: Vec::new(),
+            remove_env: Vec::new(),
+            title_args: Vec::new(),
+            startup_timeout_secs: 60,
+            mods_dir_fallback: None,
+            use_mods_dir: false,
+            no_inject: false,
+            run_id: None,
+        },
         dir: dir.path().to_owned(),
         console: "S".into(),
         build: "mothercore".into(),
         parity: workbench_core::flight::FlightParityMeta::default(),
         cache_clean: None,
+        mods_dir: None,
     };
     assert!(f.finish(true).is_err());
     let run = dir.path().join("reference");
@@ -234,14 +254,16 @@ fn freecam_supports_all_port_families_and_rejects_launchers_and_xel() {
         assert!(err.contains("GUI launcher"), "{launcher}: {err}");
     }
 
-    // XEL/XCL explicitly explains VIrage v0.7.3 --execute incompatibility.
+    // XEL/XCL are now supported natively via `xel run <game>` (no --execute) and
+    // proceed past adapter selection without being blocked.
     for xel_name in ["xel.exe", "xcl.exe"] {
         let exe = home.join(xel_name);
         fs::write(&exe, b"xel").unwrap();
         let err = Flight::prepare(home, &exe, &settings, "series-s", &mut |_| {})
             .err()
             .unwrap();
-        assert!(err.contains("XEL/XCL") && err.contains("FairBench"), "{xel_name}: {err}");
+        assert!(!err.contains("--execute"), "{xel_name}: {err}");
+        assert!(err.contains("tools/virage-v0.7.3-win-x64") || err.contains("verified tool downloads"), "{xel_name}: {err}");
     }
 
     // Every other GTA 6 port family + unknown custom fork resolves cleanly past adapter selection.

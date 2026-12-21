@@ -17,7 +17,10 @@ impl FamilyAdapter for LarpAdapter {
     fn default_env_prefixes(&self) -> &'static [&'static str] {
         match self.0 {
             PortFamily::Tequila => &["LARP_", "TEQUILA_"],
-            PortFamily::Vibox => &["LARP_", "VIBOX_"],
+            PortFamily::Vibox => &["VIBOX_", "LARP_"],
+            PortFamily::Shadder => &["SHADDER_", "LARP_"],
+            PortFamily::Darner => &["DARNER_", "LARP_"],
+            PortFamily::Cnf => &["CNF_", "LARP_"],
             _ => &["LARP_", "MOTHERCORE_", "CLANCY_"],
         }
     }

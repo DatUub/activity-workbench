@@ -12,7 +12,8 @@
 //!   status
 //!   hw-probe
 //!   pack-7z <input-dir> -o <out.7z>
-//!   run --exe <path> [--kit <path>] [--console <S|X>] [--profile <series-s|series-x>] [--dry-run] [--build-pin <pin.json> | --expect-exe-sha256 <hex>] [--mods-dir <path>] [--mod-manifest <path>]
+//!   flight --exe <path> --game-exe <path> [--console <S|X|BOTH>] [--profile <series-s|series-x>] [--track <name|path>] [--fps-cap <N>] [--skip-warmup] [--warm-cache] [--run-code <AV-...>] [--dry-run]
+//!   build --repo <url> [--commit <sha>] [--tag <tag>] [--home <dir>] [--force]
 
 use clap::{Parser, Subcommand};
 use std::collections::BTreeMap;
@@ -71,43 +72,6 @@ enum Commands {
         #[arg(short = 'o', long = "output")]
         output: PathBuf,
     },
-    /// Print a JSON FairBench launch plan, or spawn the kit runner.
-    /// With --dry-run nothing is launched and the exit code is 0; the
-    /// pin/manifest verdicts ride in the plan JSON either way. A real
-    /// launch refuses to spawn when a supplied build pin does not
-    /// verify against the exe, or a supplied mod declaration fails.
-    Run {
-        #[arg(long = "exe")]
-        exe: PathBuf,
-        #[arg(long = "kit")]
-        kit: Option<PathBuf>,
-        #[arg(long = "game-exe")]
-        game_exe: Option<PathBuf>,
-        #[arg(long = "family")]
-        family: Option<String>,
-        #[arg(long = "no-screenshots", conflicts_with = "include_screenshots")]
-        no_screenshots: bool,
-        #[arg(long = "include-screenshots", conflicts_with = "no_screenshots")]
-        include_screenshots: bool,
-        #[arg(long = "console")]
-        console: Option<String>,
-        #[arg(long = "profile")]
-        profile: Option<String>,
-        #[arg(long = "dry-run")]
-        dry_run: bool,
-        /// JSON BuildPin file whose expected SHA-256 must match --exe.
-        #[arg(long = "build-pin")]
-        build_pin: Option<PathBuf>,
-        /// Expected SHA-256 of --exe (shortcut pin; exclusive with --build-pin).
-        #[arg(long = "expect-exe-sha256")]
-        expect_exe_sha256: Option<String>,
-        /// Mods directory scanned for mod.json declarations.
-        #[arg(long = "mods-dir")]
-        mods_dir: Option<PathBuf>,
-        /// Explicit mod.json declaration file (repeatable).
-        #[arg(long = "mod-manifest")]
-        mod_manifest: Vec<PathBuf>,
-    },
     /// Run a standalone 2-pass VIrage 0.7.3 six-zone freecam benchmark (warmup + measured).
     Flight {
         #[arg(long = "exe")]
@@ -136,14 +100,11 @@ enum Commands {
         /// FPS cap passed to unlock GTA VI's 30 FPS console lock (1-1000, default 240).
         #[arg(long = "fps-cap", default_value_t = workbench_core::flight::DEFAULT_FREECAM_FPS_CAP, value_parser = clap::value_parser!(u32).range(1..=1000))]
         fps_cap: u32,
+        /// Override VIrage track name or TOML path (default: virage-reference).
+        #[arg(long = "track")]
+        track: Option<String>,
         #[arg(long = "dry-run")]
         dry_run: bool,
-        #[arg(long = "max-background-cpu")]
-        max_background_cpu: Option<f64>,
-        #[arg(long = "max-background-gpu")]
-        max_background_gpu: Option<f64>,
-        #[arg(long = "idle-timeout")]
-        idle_timeout: Option<u32>,
     },
     /// Clone and compile a public git repository standalone without a Discord bot.
     Build {
@@ -287,45 +248,6 @@ fn walk_files(root: &Path) -> Result<Vec<PathBuf>, Box<dyn std::error::Error>> {
 }
 
 
-/// FairBench kit detection, mirroring the workbench-ui GUI candidates:
-/// `LUNA_FAIRBENCH_KIT`, then `<cwd>/assets/fairbench-kit`, `<cwd>/fairbench-kit`,
-/// then the same layouts relative to the current executable.
-fn detect_kit() -> Option<PathBuf> {
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Ok(p) = std::env::var("LUNA_FAIRBENCH_KIT") {
-        if !p.trim().is_empty() {
-            candidates.push(PathBuf::from(p));
-        }
-    }
-    if let Ok(cwd) = std::env::current_dir() {
-        candidates.push(cwd.join("assets").join("fairbench-kit"));
-        candidates.push(cwd.join("fairbench-kit"));
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            candidates.push(dir.join("assets").join("fairbench-kit"));
-            candidates.push(dir.join("fairbench-kit"));
-            if let Some(parent) = dir.parent() {
-                candidates.push(parent.join("assets").join("fairbench-kit"));
-            }
-        }
-    }
-    candidates.into_iter().find(|p| p.join("run_fairbench.ps1").exists())
-}
-
-fn effective_kit(cli_kit: Option<&Path>) -> Option<PathBuf> {
-    if let Some(k) = cli_kit {
-        return Some(k.to_path_buf());
-    }
-    if let Some(override_path) = Settings::load().kit_path_override {
-        let trimmed = override_path.trim();
-        if !trimmed.is_empty() {
-            return Some(PathBuf::from(trimmed));
-        }
-    }
-    detect_kit()
-}
-
 /// `pack-7z <input-dir> -o <out.7z>`: scrub every text member (same strip
 /// list as `scrub`: dumps/traces always stripped, screenshots stripped by
 /// default), solid-pack via activity-core, then fail-closed `scan_7z_bytes`
@@ -453,228 +375,6 @@ fn resolve_console_profile(
     })
 }
 
-fn run_fairbench_command(
-    exe: &Path,
-    kit_arg: Option<&Path>,
-    game_exe_arg: Option<&Path>,
-    family_arg: Option<&str>,
-    no_screenshots: bool,
-    include_screenshots: bool,
-    console_arg: Option<&str>,
-    profile_arg: Option<&str>,
-    dry_run: bool,
-    build_pin_arg: Option<&Path>,
-    expect_exe_sha256_arg: Option<&str>,
-    mods_dir_arg: Option<&Path>,
-    mod_manifest_args: &[PathBuf],
-) -> Result<i32, Box<dyn std::error::Error>> {
-    // Validate both selectors when given; an explicit --profile wins.
-    let (profile, console) = resolve_console_profile(console_arg, profile_arg)?;
-    // Resolve the optional build pin. A JSON-syntax-broken pin file or
-    // a non-hex --expect-exe-sha256 is a CLI usage error (no plan);
-    // a well-formed pin that fails verification is plan evidence.
-    let mut pin_source: Option<&'static str> = None;
-    let mut pin_path_str: Option<String> = None;
-    let resolved_pin: Option<activity_core::BuildPin> = match (build_pin_arg, expect_exe_sha256_arg) {
-        (Some(_), Some(_)) => {
-            return Err("--build-pin and --expect-exe-sha256 are mutually exclusive".into())
-        }
-        (Some(path), None) => {
-            pin_source = Some("build-pin-file");
-            pin_path_str = Some(path.display().to_string());
-            let text = std::fs::read_to_string(path)
-                .map_err(|e| format!("cannot read --build-pin {}: {e}", path.display()))?;
-            let parsed: activity_core::BuildPin = serde_json::from_str(&text)
-                .map_err(|e| format!("invalid --build-pin {}: {e}", path.display()))?;
-            Some(parsed)
-        }
-        (None, Some(hex)) => {
-            pin_source = Some("expect-exe-sha256");
-            if !activity_core::is_valid_sha256_hex(hex) {
-                return Err(
-                    format!("invalid --expect-exe-sha256 {hex:?}: expected 64 hex chars").into(),
-                );
-            }
-            Some(activity_core::BuildPin::new(
-                "cli:expect-exe-sha256",
-                "https://invalid.local/exe-sha256",
-                hex.trim().to_ascii_lowercase(),
-                None,
-                activity_core::SaveMigrationState::Unknown,
-            ))
-        }
-        (None, None) => None,
-    };
-    let pin_eval = resolved_pin
-        .as_ref()
-        .map(|pin| scene_runner::evaluate_build_pin(exe, pin));
-
-    // Resolve mod declarations: explicit --mod-manifest files (based
-    // in their own parent dir) plus mod.json discovery under
-    // --mods-dir. Load failures become mismatch records, not exits.
-    let manifest_eval: Option<scene_runner::ModManifestVerification> =
-        if mods_dir_arg.is_some() || !mod_manifest_args.is_empty() {
-            let mut declarations: Vec<scene_runner::DeclaredModManifest> = Vec::new();
-            let mut discovery_mismatches: Vec<scene_runner::ModManifestMismatch> = Vec::new();
-            if let Some(md) = mods_dir_arg {
-                let (found, errors) = scene_runner::discover_mod_manifests(md);
-                declarations.extend(found);
-                discovery_mismatches = errors;
-            }
-            for path in mod_manifest_args {
-                let base_dir = path
-                    .parent()
-                    .map(ToOwned::to_owned)
-                    .unwrap_or_else(|| PathBuf::from("."));
-                match activity_core::load_mod_manifest_file(path) {
-                    Ok(manifest) => {
-                        declarations.push(scene_runner::DeclaredModManifest {
-                            base_dir,
-                            manifest,
-                        })
-                    }
-                    Err(e) => discovery_mismatches.push(scene_runner::ModManifestMismatch {
-                        mod_id: path.display().to_string(),
-                        entry: "mod.json".to_string(),
-                        expected_sha256: None,
-                        actual_sha256: None,
-                        detail: format!("mod.json failed to load: {e}"),
-                    }),
-                }
-            }
-            Some(scene_runner::evaluate_declared_mod_manifests(
-                &declarations,
-                discovery_mismatches,
-                mods_dir_arg,
-            ))
-        } else {
-            None
-        };
-
-    let kit = effective_kit(kit_arg);
-    let script = kit.as_ref().map(|k| k.join("run_fairbench.ps1"));
-    let exe_str = exe.display().to_string();
-    let kit_str = kit.as_ref().map(|k| k.display().to_string());
-    let script_str = script.as_ref().map(|s| s.display().to_string());
-    let mut extra_args: Vec<String> = Vec::new();
-    if let Some(game) = game_exe_arg {
-        extra_args.push("-GameExe".to_string());
-        extra_args.push(game.display().to_string());
-    }
-    if let Some(fam) = family_arg.map(str::trim).filter(|s| !s.is_empty()) {
-        extra_args.push("-Family".to_string());
-        extra_args.push(fam.to_string());
-    }
-    if include_screenshots {
-        extra_args.push("-IncludeScreenshotsInZip".to_string());
-    } else if no_screenshots {
-        extra_args.push("-NoScreenshots".to_string());
-    }
-    let mut command: Vec<String> = vec![
-        "powershell".to_string(),
-        "-ExecutionPolicy".to_string(),
-        "Bypass".to_string(),
-        "-File".to_string(),
-        script_str.clone().unwrap_or_default(),
-        "-ExePath".to_string(),
-        exe_str.clone(),
-        "-Profile".to_string(),
-        profile.to_string(),
-    ];
-    command.extend(extra_args.iter().cloned());
-    let mut plan = serde_json::json!({
-        "exe": exe_str,
-        "exe_path": exe_str,
-        "kit": kit_str,
-        "kit_path": kit_str,
-        "script": script_str,
-        "console": console,
-        "profile": profile,
-        "dry_run": dry_run,
-        "command": command,
-    });
-    if let Some(eval) = &pin_eval {
-        let mut obj = serde_json::to_value(eval).unwrap_or(Value::Null);
-        if let Some(map) = obj.as_object_mut() {
-            map.insert("source".to_string(), serde_json::json!(pin_source.unwrap_or_default()));
-            if let Some(p) = &pin_path_str {
-                map.insert("path".to_string(), serde_json::json!(p));
-            }
-        }
-        plan["build_pin"] = obj;
-    }
-    if let Some(eval) = &manifest_eval {
-        let mut obj = serde_json::to_value(eval).unwrap_or(Value::Null);
-        if let Some(md) = mods_dir_arg {
-            if let Some(map) = obj.as_object_mut() {
-                map.insert("mods_dir".to_string(), serde_json::json!(md.display().to_string()));
-            }
-        }
-        plan["mod_manifests"] = obj;
-    }
-    if dry_run {
-        println!("{plan}");
-        return Ok(0);
-    }
-    // Real launch: the plan (with verdicts) is the record of what was
-    // refused and why, so print it before the refusal checks.
-    println!("{plan}");
-    if let Some(eval) = &pin_eval {
-        if eval.status != scene_runner::BuildPinVerificationStatus::Verified {
-            return Err(format!(
-                "build pin verification failed ({}): {}; refusing to launch",
-                eval.status.as_str(),
-                eval.detail
-            )
-            .into());
-        }
-    }
-    if let Some(eval) = &manifest_eval {
-        if !eval.is_clean() {
-            return Err(format!(
-                "mod manifest verification failed: {} mismatch(es), undeclared_dlls={:?}; refusing to launch",
-                eval.mismatches.len(),
-                eval.undeclared_dlls
-            )
-            .into());
-        }
-    }
-    if !exe.exists() {
-        return Err(format!("executable not found: {}", exe.display()).into());
-    }
-    let script_path = match &script {
-        Some(s) if s.exists() => s.clone(),
-        _ => {
-            return Err(format!(
-                "FairBench kit not found (no run_fairbench.ps1 under {}); pass --kit <path>",
-                kit_str.clone().unwrap_or_else(|| "<undetected>".to_string())
-            )
-            .into())
-        }
-    };
-    let check_game = game_exe_arg
-        .map(Path::to_path_buf)
-        .or_else(|| std::env::var_os("FAIRBENCH_GAME_EXE").map(PathBuf::from));
-    if let Some(game) = check_game {
-        let claimed = std::env::var("BENCH_RUN_CODE").is_ok_and(|v| !v.trim().is_empty());
-        workbench_core::runtime::check_run_folders(&game, exe, claimed, &mut |line| eprintln!("{line}"))?;
-    }
-    let status = std::process::Command::new("powershell")
-        .env_remove("PSModulePath")
-        .env_remove("RUST_LOG")
-        .arg("-ExecutionPolicy")
-        .arg("Bypass")
-        .arg("-File")
-        .arg(&script_path)
-        .arg("-ExePath")
-        .arg(exe)
-        .arg("-Profile")
-        .arg(profile)
-        .args(&extra_args)
-        .status()?;
-    Ok(status.code().unwrap_or(1))
-}
-
 #[allow(clippy::too_many_arguments)]
 fn flight_command(
     exe: &Path,
@@ -687,10 +387,8 @@ fn flight_command(
     warm_cache: bool,
     run_code: Option<&str>,
     fps_cap: u32,
+    track_arg: Option<&str>,
     dry_run: bool,
-    max_background_cpu: Option<f64>,
-    max_background_gpu: Option<f64>,
-    idle_timeout: Option<u32>,
 ) -> Result<i32, Box<dyn std::error::Error>> {
     let effective_fps_cap = if fps_cap == 0 {
         workbench_core::flight::DEFAULT_FREECAM_FPS_CAP
@@ -726,38 +424,42 @@ fn flight_command(
         )
         .into());
     }
-    let family = scene_runner::detect_family(&exe);
-    if matches!(
-        family,
-        scene_runner::PortFamily::Xel | scene_runner::PortFamily::Xcl
-    ) {
-        return Err("VIrage v0.7.3 passes --execute, which XEL/XCL does not support. XEL/XCL is not yet supported by VIrage.".into());
-    }
+    let probe = scene_runner::probe_port_binary(&exe);
+    let family = scene_runner::detect_family_with_probe(&exe, &probe);
+    let track_name = track_arg.unwrap_or("virage-reference");
     if dry_run {
-        let probe = scene_runner::probe_port_binary(&exe);
         let env_prefixes =
             workbench_core::flight::resolve_flight_prefixes(&exe, &build, family, &probe);
         let preset = workbench_core::parity_preset::kit4_preset(profile)?;
         let (ini_text, ini_keys) =
             workbench_core::parity_preset::render_title_settings_ini(preset, effective_fps_cap);
         let ini_sha = workbench_core::parity_preset::sha256_str(&ini_text);
-        let (parity_set, _) = workbench_core::parity_preset::flight_parity_env_vars(
+        let (mut parity_set, _) = workbench_core::parity_preset::flight_parity_env_vars(
             preset,
             family,
             &env_prefixes,
             effective_fps_cap,
         );
+        let shader_replace = workbench_core::flight::find_shader_replace_dir(&exe);
+        if let Some(sr_dir) = &shader_replace {
+            let sr_str = sr_dir.to_string_lossy().into_owned();
+            parity_set.push(("LARP_SHADER_REPLACE".to_string(), sr_str.clone()));
+            for pfx in &env_prefixes {
+                parity_set.push((format!("{pfx}SHADER_REPLACE"), sr_str.clone()));
+            }
+        }
         let parity_env: serde_json::Map<String, serde_json::Value> = parity_set
             .into_iter()
             .map(|(k, v)| (k, serde_json::Value::String(v)))
             .collect();
-        let unlock_env: serde_json::Map<String, serde_json::Value> =
-            workbench_core::flight::flight_unlock_env_vars(family, &env_prefixes, effective_fps_cap)
-                .into_iter()
-                .map(|(k, v)| (k, serde_json::Value::String(v)))
-                .collect();
-        let use_mods_dir =
-            matches!(build.as_str(), "mothercore" | "tequila" | "vodka") || probe.supports_mods_dir;
+        let caps = scene_runner::probe_port_cli_caps(&exe, family);
+        let (_, cli_args) = scene_runner::build_universal_port_command_with_caps(
+            &game_exe,
+            profile,
+            family,
+            caps,
+            &[],
+        );
         println!(
             "{}",
             serde_json::json!({
@@ -767,6 +469,7 @@ fn flight_command(
                 "console": console,
                 "consoles": consoles,
                 "passes": passes,
+                "track": track_name,
                 "fps_cap": effective_fps_cap,
                 "parity_preset": workbench_core::parity_preset::PARITY_PRESET_ID,
                 "resolution": preset.resolution,
@@ -776,9 +479,11 @@ fn flight_command(
                 "title_settings_keys": ini_keys,
                 "title_settings_sha256": ini_sha,
                 "parity_env": parity_env,
-                "unlock_env": unlock_env,
                 "family": family.as_str(),
-                "supports_mods_dir": use_mods_dir,
+                "cli_args": cli_args,
+                "shader_replace": shader_replace.as_ref().map(|p| p.display().to_string()),
+                "runner": "native-virage-dll",
+                "supports_mods_dir": probe.supports_mods_dir,
                 "supports_load_dlls": probe.supports_load_dlls,
                 "env_prefixes": env_prefixes,
                 "download_tools": download_tools,
@@ -790,7 +495,7 @@ fn flight_command(
     let home = home_arg
         .map(Path::to_path_buf)
         .unwrap_or_else(Settings::app_data_dir);
-    let mut settings = Settings {
+    let settings = Settings {
         game_exe: game_exe.display().to_string(),
         download_tools,
         transparency_accepted: download_tools,
@@ -798,15 +503,7 @@ fn flight_command(
         token: None,
         ..Settings::default()
     };
-    if let Some(cpu) = max_background_cpu {
-        settings.max_background_cpu_pct = cpu.clamp(0.0, 100.0);
-    }
-    if let Some(gpu) = max_background_gpu {
-        settings.max_background_gpu_pct = gpu.clamp(0.0, 100.0);
-    }
-    if let Some(timeout) = idle_timeout {
-        settings.idle_timeout_sec = timeout.min(3600);
-    }
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let build_meta = workbench_core::flight::detect_build_meta(&exe);
     let pc_info = hw_probe::probe_hardware()
         .map(|s| s.to_pc_info())
@@ -840,12 +537,13 @@ fn flight_command(
                 !warm_cache,
                 &mut |line| eprintln!("{line}"),
             )?;
+            warm.native.track = track_name.to_string();
             let cache_clean = warm.cache_clean.clone();
-            let status = warm.command.status()?;
+            let ok = warm.execute(&cancel, &mut |line| eprintln!("{line}"))?;
             if let Err(reason) = warm.cleanup_after_exit() {
                 eprintln!("{reason}");
             }
-            let wres = warm.finish_pass(status.success(), false)?;
+            let wres = warm.finish_pass(ok, false)?;
             let w_done = wres
                 .envelope
                 .passes
@@ -879,11 +577,12 @@ fn flight_command(
             false,
             &mut |line| eprintln!("{line}"),
         )?;
-        let status = measured.command.status()?;
+        measured.native.track = track_name.to_string();
+        let ok = measured.execute(&cancel, &mut |line| eprintln!("{line}"))?;
         if let Err(reason) = measured.cleanup_after_exit() {
             eprintln!("{reason}");
         }
-        let mut result = measured.finish_pass(status.success(), false)?;
+        let mut result = measured.finish_pass(ok, false)?;
         result.dir = flight_dir;
         result.warmup = warmup;
         result.build_meta = Some(build_meta.clone());
@@ -1230,35 +929,6 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
             Ok(0)
         }
         Commands::Pack7z { input_dir, output } => pack_7z_command(&input_dir, &output),
-        Commands::Run {
-            exe,
-            kit,
-            game_exe,
-            family,
-            no_screenshots,
-            include_screenshots,
-            console,
-            profile,
-            dry_run,
-            build_pin,
-            expect_exe_sha256,
-            mods_dir,
-            mod_manifest,
-        } => run_fairbench_command(
-            &exe,
-            kit.as_deref(),
-            game_exe.as_deref(),
-            family.as_deref(),
-            no_screenshots,
-            include_screenshots,
-            console.as_deref(),
-            profile.as_deref(),
-            dry_run,
-            build_pin.as_deref(),
-            expect_exe_sha256.as_deref(),
-            mods_dir.as_deref(),
-            &mod_manifest,
-        ),
         Commands::Flight {
             exe,
             game_exe,
@@ -1270,10 +940,8 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
             warm_cache,
             run_code,
             fps_cap,
+            track,
             dry_run,
-            max_background_cpu,
-            max_background_gpu,
-            idle_timeout,
         } => flight_command(
             &exe,
             &game_exe,
@@ -1285,10 +953,8 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
             warm_cache,
             run_code.as_deref(),
             fps_cap,
+            track.as_deref(),
             dry_run,
-            max_background_cpu,
-            max_background_gpu,
-            idle_timeout,
         ),
         Commands::Build {
             repo,

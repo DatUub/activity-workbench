@@ -195,7 +195,8 @@ fn extract_f64s(text: &str, pattern: &str) -> Vec<f64> {
     out
 }
 
-/// Rust equivalent of `(?<!indirect_)dropped[=:\s]+(\d+)` (no lookbehind in `regex` crate).
+/// Rust equivalent of `(?<!indirect_)dropped[=:\s]+(\d+)` (no lookbehind in `regex` crate),
+/// ignoring VRAM pool eviction lines (`cardmem` / `card memory summary`) and `cold_kept_dropped_mb`.
 fn extract_non_indirect_dropped(text: &str) -> (Vec<i64>, Option<String>) {
     let re = RegexBuilder::new(r"(?:pipelines\s+being\s+made[^\r\n]*dropped|dropped)[=:\s]+(\d+)")
         .case_insensitive(true)
@@ -203,19 +204,25 @@ fn extract_non_indirect_dropped(text: &str) -> (Vec<i64>, Option<String>) {
         .unwrap();
     let mut vals = Vec::new();
     let mut first_snippet = None;
-    for cap in re.captures_iter(text) {
-        let Some(full) = cap.get(0) else {
-            continue;
-        };
-        let prefix_start = full.start().saturating_sub(9);
-        let prefix = &text[prefix_start..full.start()];
-        if prefix.eq_ignore_ascii_case("indirect_") {
+    for line in text.lines() {
+        let low = line.to_ascii_lowercase();
+        if low.contains("cardmem") || low.contains("card memory summary") {
             continue;
         }
-        if let Some(num) = cap.get(1).and_then(|m| m.as_str().parse::<i64>().ok()) {
-            vals.push(num);
-            if first_snippet.is_none() && num > 0 {
-                first_snippet = Some(full.as_str().chars().take(180).collect());
+        for cap in re.captures_iter(line) {
+            let Some(full) = cap.get(0) else {
+                continue;
+            };
+            let before = &line[..full.start()];
+            let before_low = before.to_ascii_lowercase();
+            if before_low.ends_with("indirect_") || before_low.ends_with("cold_kept_") {
+                continue;
+            }
+            if let Some(num) = cap.get(1).and_then(|m| m.as_str().parse::<i64>().ok()) {
+                vals.push(num);
+                if first_snippet.is_none() && num > 0 {
+                    first_snippet = Some(full.as_str().chars().take(180).collect());
+                }
             }
         }
     }
@@ -242,7 +249,7 @@ fn round4(v: f64) -> f64 {
 fn strip_harmless_cut_lines(log_text: &str) -> String {
     static HARMLESS_RE: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
         Regex::new(
-            r"\d+ records of textures the host writes left out of the queue|[\d.]+ MB more left out of refreshes that copied",
+            r"\d+ records of textures the host writes left out of the queue|[\d.]+ MB more left out of refreshes that copied|(?i)host device:[^\r\n]*native 16-bit (?:shader ops|operations;[^\r\n]*asked=false)[^\r\n]*",
         )
         .expect("valid harmless-line regex")
     });
@@ -729,15 +736,26 @@ pub fn build_gate_receipt(
             .unwrap_or(0);
     let mut g2_refused_bad = 0usize;
     let mut g2_refused_seen = false;
-    if let Some(re) = ci_regex(r"refused(?:\s+builds)?\s*[=:]\s*([^\s,;]+)") {
-        for cap in re.captures_iter(&combined) {
-            g2_refused_seen = true;
-            let val = cap
-                .get(1)
-                .map(|m| m.as_str().trim().to_ascii_lowercase())
-                .unwrap_or_default();
-            if !matches!(val.as_str(), "0" | "none" | "false") {
-                g2_refused_bad += 1;
+    if let Some(re) = ci_regex(r"refused(?:\s+builds)?[ \t]*[=:][ \t]*([^\s,;]+)") {
+        for line in combined.lines() {
+            let low = line.to_ascii_lowercase();
+            if low.contains("cs_canon")
+                || low.contains("shader_replace")
+                || low.contains("cardmem")
+                || low.contains("pipeline::roots")
+                || low.contains("pipeline::blobs")
+            {
+                continue;
+            }
+            for cap in re.captures_iter(line) {
+                g2_refused_seen = true;
+                let val = cap
+                    .get(1)
+                    .map(|m| m.as_str().trim().to_ascii_lowercase())
+                    .unwrap_or_default();
+                if !matches!(val.as_str(), "0" | "0.0" | "0.00" | "none" | "false") {
+                    g2_refused_bad += 1;
+                }
             }
         }
     }
@@ -1466,18 +1484,27 @@ mod tests {
         assert_eq!(match_lod_cut("object detail distance put back to 1.0"), None);
         assert!(match_lod_cut("object detail distance put back to 0.5").is_some());
 
-        // Benign VIctory-family telemetry lines sharing wording with "left out of" must NOT trigger cuts.
+        // Benign VIctory-family telemetry lines sharing wording with "left out of" or
+        // GPU capability logging for native 16-bit shader ops / operations (asked=false) must NOT trigger cuts.
         let harmless_log = format!(
             "{ok_log}\
              0 records of textures the host writes left out of the queue (VICTORY_QUEUE_HOST_TEXTURES=0)\n\
-             0.4 MB more left out of refreshes that copied\n"
+             0.4 MB more left out of refreshes that copied\n\
+             INFO larp_gpu::host: host device: native 16-bit shader ops native_16=true\n\
+             INFO jaxe_gpu::host: host device: native 16-bit operations; 16-bit float results rounded by the card where asked (JAXE_SHADER_OPT bit 128) native16=true asked=false\n"
         );
         let harmless_res = audit_console_parity(&harmless_log, preset, 240);
         assert_eq!(harmless_res.cuts_count, 0, "{harmless_res:?}");
         assert!(harmless_res.held && harmless_res.parity_status == "PASS", "{harmless_res:?}");
 
-        // Real LEAVE_OUT or "left out of" lines must still trigger "shaders or draws left out".
-        for bad_line in ["VICTORY_LEAVE_OUT=1\n", "42 draws left out of pass\n"] {
+        // Real LEAVE_OUT, "left out of", or shader-math downgrade lines (incl. asked=true) must still trigger cuts.
+        for bad_line in [
+            "VICTORY_LEAVE_OUT=1\n",
+            "42 draws left out of pass\n",
+            "SHADER_OPT=1\n",
+            "shader math: native 16 active\n",
+            "INFO jaxe_gpu::host: host device: native 16-bit operations; 16-bit float results rounded by the card where asked (JAXE_SHADER_OPT bit 128) native16=true asked=true\n",
+        ] {
             let bad_log = format!("{ok_log}{bad_line}");
             let bad_res = audit_console_parity(&bad_log, preset, 240);
             assert!(bad_res.cuts_count >= 1, "expected cut for {bad_line}: {bad_res:?}");
@@ -1578,5 +1605,45 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("out_of_memory"));
+
+        // Non-RT cardmem dropped=4502 and cs_canon refused=Promotions / wrapped refused= must NOT false-positive.
+        let cardmem_and_canon = "\
+            INFO larp_gpu::cardmem: card memory summary pools=Streamed 2943 dropped=4502 cold_kept_dropped_mb=0 refused=0\n\
+            INFO larp_gpu::pipeline::cs_canon: graphics pipelines: canonical root signatures taken=79550 failed=0 refused=Promotions 865\n\
+            INFO larp_gpu::pipeline::cs_canon: graphics pipelines: canonical root signatures taken=6 failed=0 refused=\n\
+            2026-12-21T06:55:29.935840Z INFO larp_gpu::formatviews: relaxed_format_casting=true\n";
+        let (dropped_vals, _) = extract_non_indirect_dropped(cardmem_and_canon);
+        assert!(dropped_vals.is_empty(), "cardmem dropped must be ignored: {dropped_vals:?}");
+        let benign_parity = audit_console_parity(cardmem_and_canon, preset, 240);
+        assert!(!benign_parity.shortcut_draw_evidence.found, "{benign_parity:?}");
+        let benign_fair = build_fair_json(preset, "S", 240, &benign_parity, Some(&cache_clean), Some("aa"), 45);
+        let (_, benign_sum) = build_gate_receipt(
+            "flights/test",
+            cardmem_and_canon,
+            cardmem_and_canon,
+            true,
+            1200,
+            "COMPLETED",
+            Some(&cache_clean),
+            &benign_fair,
+            &benign_parity,
+        );
+        assert_ne!(benign_sum.g2, "FAIL", "non-RT refused=Promotions must not fail G2");
+
+        // Real RT build refusal must still FAIL G2.
+        let rt_refused = "RT: 10 s: builds=10 refused=1\n";
+        let (bad_g2_rc, bad_g2_sum) = build_gate_receipt(
+            "flights/test",
+            "",
+            rt_refused,
+            true,
+            1200,
+            "COMPLETED",
+            Some(&cache_clean),
+            &benign_fair,
+            &benign_parity,
+        );
+        assert_eq!(bad_g2_sum.g2, "FAIL", "{bad_g2_rc}");
+        assert!(bad_g2_rc["gates"]["G2"]["detail"].as_str().unwrap_or("").contains("refused_nonzero=1"));
     }
 }

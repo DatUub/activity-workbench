@@ -30,6 +30,7 @@ pub enum PortFamily {
     Xel,
     Xcl,
     Vesper,
+    Darner,
     Unknown,
 }
 
@@ -51,6 +52,7 @@ impl PortFamily {
             Self::Xel => "xel",
             Self::Xcl => "xcl",
             Self::Vesper => "vesper",
+            Self::Darner => "darner",
             Self::Unknown => "unknown",
         }
     }
@@ -367,6 +369,9 @@ pub fn detect_family(exe_path: &Path) -> PortFamily {
     if stem.contains("vodka") {
         return PortFamily::Vodka;
     }
+    if stem.contains("darner") {
+        return PortFamily::Darner;
+    }
     if stem.contains("revive")
         || stem.contains("revictory")
         || stem.starts_with("victory")
@@ -374,7 +379,6 @@ pub fn detect_family(exe_path: &Path) -> PortFamily {
         || stem.contains("oceandrive")
         || stem.contains("ocean-drive")
         || stem.contains("vertex")
-        || stem.contains("darner")
         || stem.contains("vividia")
         || stem == "hyphen"
         || stem.starts_with("hyphen-")
@@ -445,6 +449,11 @@ pub fn detect_family(exe_path: &Path) -> PortFamily {
         || stem.contains("miranda")
         || stem.contains("echidna")
         || stem.contains("foxhound")
+        || stem.contains("allan")
+        || stem.contains("slaktarnvi")
+        || stem.contains("vigilante")
+        || stem.contains("vivid")
+        || stem.contains("longroad")
         || stem == "oreo"
         || stem.starts_with("oreo-")
         || stem.starts_with("oreo_")
@@ -457,10 +466,46 @@ pub fn detect_family(exe_path: &Path) -> PortFamily {
     PortFamily::Unknown
 }
 
+/// Upgrade `PortFamily::Unknown` using binary probe env-prefix hints.
+pub fn detect_family_with_probe(exe_path: &Path, probe: &PortBinaryProbe) -> PortFamily {
+    let base = detect_family(exe_path);
+    if base != PortFamily::Unknown {
+        return base;
+    }
+    for pfx in &probe.env_prefixes {
+        match pfx.as_str() {
+            "XEL_" => return PortFamily::Xel,
+            "XCL_" => return PortFamily::Xcl,
+            "VESPER_" => return PortFamily::Vesper,
+            "JAXE_" => return PortFamily::Jaxe,
+            "VODKA_" => return PortFamily::Vodka,
+            "TEQUILA_" => return PortFamily::Tequila,
+            "SIXMOON_" => return PortFamily::Sixmoon,
+            "LEONIDA_" | "MANDY_" => return PortFamily::Mandy,
+            "SHADDER_" => return PortFamily::Shadder,
+            "VIBOX_" => return PortFamily::Vibox,
+            "LEGEND_" => return PortFamily::Legend,
+            "CNF_" => return PortFamily::Cnf,
+            "DARNER_" => return PortFamily::Darner,
+            "KELVAROQ_" | "VICTORY_" | "VICTORYX_" | "BOGDY_" | "VICTYX_" => {
+                return PortFamily::Victory
+            }
+            "MOTHERCORE_" | "CLANCY_" | "DAGORHIR_" | "FUNK_" | "FUNK_LARP_" | "KAIXABANK_"
+            | "MINIXS_" | "ALLAN_" | "SLAKTARNVI_" | "VIGILANTE_" | "VIVID_" | "LONGROAD_"
+            | "LARP_" => return PortFamily::Larp,
+            _ => {}
+        }
+    }
+    PortFamily::Unknown
+}
+
 const KNOWN_BINARY_PREFIXES: &[&str] = &[
+    "SLAKTARNVI_",
     "FUNK_LARP_",
     "MOTHERCORE_",
     "KAIXABANK_",
+    "VIGILANTE_",
+    "LONGROAD_",
     "VICTORYX_",
     "KELVAROQ_",
     "DAGORHIR_",
@@ -469,6 +514,8 @@ const KNOWN_BINARY_PREFIXES: &[&str] = &[
     "LEONIDA_",
     "SIXMOON_",
     "SHADDER_",
+    "DARNER_",
+    "MINIXS_",
     "VICTYX_",
     "VESPER_",
     "CLANCY_",
@@ -477,6 +524,8 @@ const KNOWN_BINARY_PREFIXES: &[&str] = &[
     "VIBOX_",
     "BOGDY_",
     "VODKA_",
+    "ALLAN_",
+    "VIVID_",
     "LARP_",
     "JAXE_",
     "FUNK_",

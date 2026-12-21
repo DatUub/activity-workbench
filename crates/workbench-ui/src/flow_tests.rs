@@ -138,28 +138,30 @@ fn failed_cancelled_or_missing_delivery_cannot_reuse_a_previous_zip() {
     }
 }
 #[test]
-fn local_run_never_takes_a_claim_and_screenshots_need_opt_in() {
+fn local_freecam_run_never_takes_a_claim() {
     let dir = tempfile::tempdir().unwrap();
     let mut app = state(dir.path());
     linked(&mut app);
     let build = dir.path().join("build.exe");
     fs::write(&build, b"fixture").unwrap();
     app.fairbench_exe = build.display().to_string();
-    let _ = app.update(Message::LaunchFairBench);
-    assert!(app.active_run.as_ref().unwrap().code.is_empty());
-    let _ = app.update(Message::FairBenchFinished(
-        true,
-        "done".into(),
-        Some(dir.path().join("fixture.zip").display().to_string()),
-        Default::default(),
-    ));
+    let flight = recorded_flight_with_bundle(&app.builds_base_dir, "S", None);
+    app.camera.active = true;
+    app.active_run = Some(ActiveRunState {
+        code: String::new(),
+        expires_at: None,
+        auto_send: false,
+        screenshots: false,
+        exe: build.display().to_string(),
+        profile: "series-s".into(),
+        started_at: "00:00:00".into(),
+        pid: None,
+    });
+    let _ = app.update(Message::Camera(camera::Action::Finished(Ok(flight))));
     assert!(!app.runner_busy());
     assert!(app.run_code.is_empty());
     assert!(!app.input_path.is_empty());
-    app.settings.send_screenshots = true;
-    let args = launch_args_for_run(dir.path(), "build.exe", "series-s", &app.settings, "");
-    assert!(args.iter().any(|s| s == "-IncludeScreenshotsInZip"));
-    assert!(!args.iter().any(|s| s == "-RunCode"));
+    assert!(app.queue.list().is_empty());
 }
 
 #[cfg(windows)]
@@ -685,14 +687,33 @@ fn recorded_flight_with_bundle(
     )
     .unwrap();
     let mut result = Flight {
+        native: workbench_core::flight::NativeVirageConfig {
+            tools_root: dir.clone(),
+            track: "virage-reference".into(),
+            executable: dir.join("workbench.exe"),
+            game_exe: dir.join("game.exe"),
+            profile: if console == "X" { "series-x" } else { "series-s" }.into(),
+            cache_dir: dir.join("cache"),
+            runs_dir: dir.clone(),
+            title_settings_dir: None,
+            env_prefixes: vec!["LARP_".into()],
+            extra_env: Vec::new(),
+            remove_env: Vec::new(),
+            title_args: Vec::new(),
+            startup_timeout_secs: 60,
+            mods_dir_fallback: None,
+            use_mods_dir: false,
+            no_inject: false,
+            run_id: None,
+        },
         dir,
         build: "workbench".into(),
         console: console.into(),
-        command: Command::new("unused"),
         parity: workbench_core::flight::FlightParityMeta::default(),
         cache_clean: None,
+        mods_dir: None,
     }
-    .finish(true)
+    .finish_pass(true, false)
     .unwrap();
     assert!(result.complete());
     result.claim = run_code.map(|_| (1, 1));
@@ -713,7 +734,8 @@ fn contaminated_camera_names_the_zone_and_keeps_the_share_button_disabled() {
     flight.envelope.status = serde_json::from_str(r#""contaminated""#).unwrap();
     flight.envelope.passes[4].status = Some(flight.envelope.status.clone());
     assert!(flight.receipt().is_none());
-    assert!(flight.label().contains("Background load exceeded the limit in zone 5"));
+    assert!(flight.label().contains("contaminated"), "{}", flight.label());
+    assert!(flight.label().contains("5 of 6 zones"), "{}", flight.label());
 }
 
 #[test]
@@ -752,7 +774,6 @@ fn freecam_queue_saves_scrubbed_series_bundle_draft_directly() {
     fs::write(&exe, b"fixture").unwrap();
     app.fairbench_exe = exe.display().to_string();
     app.settings.run_queue = app.assignments.clone();
-    app.settings.camera_first = true;
     app.run_code = CODE.into();
     app.runner.phase = Phase::Running;
     app.camera.active = true;

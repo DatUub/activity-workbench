@@ -425,9 +425,10 @@ fn sanitize_tag_component(raw: &str) -> String {
 }
 
 fn is_portable_install_dir(install_dir: &Path) -> bool {
-    if !install_dir.join("activity-workbench.exe").is_file()
-        || !install_dir.join("fairbench-kit").is_dir()
-    {
+    let has_app = install_dir.join("activity-workbench.exe").is_file();
+    let has_layout = install_dir.join("activity-workbench-cli.exe").is_file()
+        || install_dir.join("fairbench-kit").is_dir();
+    if !has_app || !has_layout {
         return false;
     }
     if install_dir.join("deps").is_dir() {
@@ -666,15 +667,15 @@ pub fn stage_in_place_update(
     } else {
         extracted_dir
     };
-    if !source_dir.join("activity-workbench.exe").is_file()
-        || !source_dir
+    let has_new_layout = source_dir.join("activity-workbench-cli.exe").is_file()
+        || source_dir
             .join("fairbench-kit")
             .join("run_fairbench.ps1")
-            .is_file()
-    {
+            .is_file();
+    if !source_dir.join("activity-workbench.exe").is_file() || !has_new_layout {
         cleanup(&staging_dir);
         return Err(
-            "extracted update is missing activity-workbench.exe or fairbench-kit/run_fairbench.ps1"
+            "extracted update is missing activity-workbench.exe or runtime companion files"
                 .to_string(),
         );
     }

@@ -163,9 +163,6 @@ impl AppState {
             if warn.contains("GUI launcher") {
                 return Some("Step 2: That .exe is a GUI launcher. Pick the engine .exe instead (e.g. vodka.exe, tequila.exe, larp.exe, vesper.exe).");
             }
-            if warn.contains("XEL/XCL") {
-                return Some("Step 2: XEL/XCL is not supported by VIrage v0.7.3 yet.");
-            }
         }
         if !workbench_core::flight::virage_tools_ready(&self.builds_base_dir)
             && !self.settings.tool_downloads_enabled()

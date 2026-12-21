@@ -356,10 +356,27 @@ pub fn flight_parity_env_vars(
         if pfx == "JAXE_" {
             for (k, v) in [
                 ("JAXE_DISPLAY_MODE", preset.resolution.as_str()),
+                ("JAXE_WINDOW_MODE", "windowed"),
+                ("JAXE_UPSCALER", "6"),
                 ("JAXE_FSR_4K", "0"),
                 ("JAXE_FSR_PC", "0"),
                 ("JAXE_FIDELITYFX_FRAMEGEN", "0"),
                 ("JAXE_ALLOW_TEARING", "1"),
+            ] {
+                remove_set.remove(k);
+                set_map.insert(k.to_string(), v.to_string());
+            }
+        }
+
+        if pfx == "VESPER_" {
+            for (k, v) in [
+                ("VESPER_DISPLAY_MODE", preset.resolution.as_str()),
+                ("VESPER_BORDERLESS", "0"),
+                ("VESPER_UPSCALER", "off"),
+                ("VESPER_FSR_4K", "0"),
+                ("VESPER_PORT_RT", "1"),
+                ("VESPER_FRAME_INTERVAL_MS", "0"),
+                ("VESPER_TITLE_FPS", cap_str.as_str()),
             ] {
                 remove_set.remove(k);
                 set_map.insert(k.to_string(), v.to_string());
@@ -520,6 +537,7 @@ mod tests {
         );
         let jm: BTreeMap<String, String> = jaxe_set.into_iter().collect();
         assert_eq!(jm.get("JAXE_DISPLAY_MODE").map(String::as_str), Some("3840x2160"));
+        assert_eq!(jm.get("JAXE_UPSCALER").map(String::as_str), Some("6"));
         assert_eq!(jm.get("JAXE_FSR_4K").map(String::as_str), Some("0"));
         assert_eq!(jm.get("JAXE_FSR_PC").map(String::as_str), Some("0"));
         assert_eq!(jm.get("JAXE_FIDELITYFX_FRAMEGEN").map(String::as_str), Some("0"));

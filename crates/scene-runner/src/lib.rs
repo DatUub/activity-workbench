@@ -9,14 +9,15 @@ pub mod mod_scan;
 pub mod presentmon;
 pub mod process_tree;
 pub mod virage072;
+pub mod virage_native;
 pub mod virage_proc;
 
 pub use adapter::{
-    clean_inherited_env, detect_family, is_gui_launcher_exe, probe_port_binary,
-    probe_port_binary_bytes, AttachStrategy, BenchFlightSliceSummary, BootVerdict,
-    ConsoleProfile, FamilyAdapter, FocusSample, IssueSeverity, LaunchPlan, ModScanReport,
-    PortBinaryProbe, PortFamily, PreFlightIssue, RunContext, RunOutcome, RunPhase, RunnerError,
-    ShutdownReport,
+    clean_inherited_env, detect_family, detect_family_with_probe, is_gui_launcher_exe,
+    probe_port_binary, probe_port_binary_bytes, AttachStrategy, BenchFlightSliceSummary,
+    BootVerdict, ConsoleProfile, FamilyAdapter, FocusSample, IssueSeverity, LaunchPlan,
+    ModScanReport, PortBinaryProbe, PortFamily, PreFlightIssue, RunContext, RunOutcome, RunPhase,
+    RunnerError, ShutdownReport,
 };
 pub use families::adapter_for_family;
 pub use launch_verify::{
@@ -45,6 +46,11 @@ pub use virage072::{
     VIRAGE_0_7_3_MANIFEST_SHA256, VIRAGE_0_7_3_PIN, VIRAGE_0_7_3_RELEASE_COMMIT,
     VIRAGE_0_7_3_RUNNER_EXE_NAME, VIRAGE_0_7_3_RUNNER_SHA256, VIRAGE_0_7_3_TRACK_FILE_SHA256,
     VIRAGE_0_7_3_TRACK_SHA256, VIRAGE_0_7_3_ZIP_NAME, VIRAGE_0_7_3_ZIP_SHA256,
+};
+pub use virage_native::{
+    build_universal_port_command, build_universal_port_command_with_caps, parse_virage_track,
+    probe_port_cli_caps, reference_track_matches_pin, resolve_track_path,
+    run_native_virage_flight, NativeVirageConfig, NativeVirageOutcome, PortCliCaps, TrackPass,
 };
 pub use virage_proc::{
     build_virage_env, clear_stale_marker, invoke_verify, log_byte_offset,

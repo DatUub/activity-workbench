@@ -201,7 +201,7 @@ fn spawn_live_fps_tailer(
 
 #[allow(clippy::too_many_arguments)]
 fn run_virage_pass_process(
-    mut flight: Flight,
+    flight: Flight,
     slot: &Arc<Mutex<Option<u32>>>,
     log: &Arc<Mutex<VecDeque<String>>>,
     live_fps_slot: &Arc<Mutex<Option<f64>>>,
@@ -210,45 +210,22 @@ fn run_virage_pass_process(
     if cancel.load(Ordering::SeqCst) {
         return Err("Cancelled".into());
     }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        flight.command.creation_flags(0x08000000);
-    }
-    let mut child = {
-        let mut pid = slot.lock().map_err(|_| "Runner lock unavailable")?;
-        if cancel.load(Ordering::SeqCst) {
-            return Err("Cancelled".into());
-        }
-        let child = flight
-            .command
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| format!("VIrage launch failed. {e}"))?;
-        *pid = Some(child.id());
-        child
-    };
     let tail_stop = Arc::new(AtomicBool::new(false));
     let tailer = spawn_live_fps_tailer(flight.dir.clone(), tail_stop.clone(), live_fps_slot.clone());
-    let err_log = log.clone();
-    let stderr = child.stderr.take().unwrap();
-    let errors = std::thread::spawn(move || read_lines(stderr, &err_log));
-    read_lines(child.stdout.take().unwrap(), log);
-    let status = child.wait().map_err(|e| e.to_string())?;
+    let exec_res = flight.execute(cancel, &mut |line| push_shared_line(log, line));
     tail_stop.store(true, Ordering::SeqCst);
     let _ = tailer.join();
     if let Ok(mut pid) = slot.lock() {
-        *pid = None
+        *pid = None;
     }
-    let _ = errors.join();
     if let Err(reason) = flight.cleanup_after_exit() {
         push_shared_line(log, reason);
     }
     if cancel.load(Ordering::SeqCst) {
         return Err("Cancelled".into());
     }
-    Ok((flight, status.success()))
+    let ok = exec_res?;
+    Ok((flight, ok))
 }
 
 impl AppState {
@@ -484,6 +461,9 @@ impl AppState {
                 && console_from_fairbench_profile(&profile).as_deref() == Some(s.console.as_str())
         });
         let claim = selected.and_then(|s| {
+            if s.repo_url.trim().is_empty() {
+                return Some((s.claim_id, s.build_id));
+            }
             let target = build_target_for_spec(s, &self.site_builds)?;
             (ready_exe_for_target(&home, &target).as_ref() == Some(&exe))
                 .then_some((s.claim_id, s.build_id))
@@ -502,7 +482,6 @@ impl AppState {
         if let Ok(mut slot) = self.fairbench_pid.lock() {
             *slot = None
         }
-        self.fairbench_live_telemetry = None;
         self.camera.active = true;
         self.camera.started = Some(std::time::Instant::now());
         self.camera.recorded = 0;
@@ -977,14 +956,7 @@ impl AppState {
     }
 }
 
-fn read_lines(reader: impl Read, buffer: &Arc<Mutex<VecDeque<String>>>) {
-    for bytes in BufReader::new(reader).split(b'\n').map_while(Result::ok) {
-        push_shared_line(
-            buffer,
-            String::from_utf8_lossy(&bytes).trim_end().to_owned(),
-        );
-    }
-}
+// (read_lines removed — native VIrage runner streams lines directly)
 
 #[cfg(test)]
 mod progress_tests {

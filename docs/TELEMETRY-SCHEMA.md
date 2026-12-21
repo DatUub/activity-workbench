@@ -40,8 +40,9 @@ on-device scrubbing:
   OS name and build. This is the `pc_info` object (`pc-info.json` contents
   with private fields removed; see below).
 - **FPS, frametime, and pacing metrics per pass**: average FPS, min/max FPS,
-  1% and 0.1% lows, frame counts, pass durations, and per-pass breakdowns
-  from PresentMon and the results screen.
+  1% and 0.1% lows, frame counts, pass durations, and per-zone breakdowns
+  from the native VIrage `virage.dll` Freecam runner (no Idle CPU / background
+  load counters or `limits` object are recorded).
 - **Gate receipts**: G1–G4 and Item 5 statuses with the overall gate verdict.
 - **Fair-check status**: whether console values were held (`consoleValuesHeld`)
   and related fair-check outcomes.

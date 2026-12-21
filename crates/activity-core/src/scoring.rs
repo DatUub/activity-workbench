@@ -13,10 +13,18 @@ use std::sync::OnceLock;
 
 pub const F_CAP: f64 = 62.0;
 pub const F_SAT: f64 = 55.0;
+pub const F_SAT_FREECAM: f64 = 240.0;
 pub const HUBER_DELTA: f64 = 0.18;
 pub const NEAR_CAP_FPS: f64 = 54.0;
+pub const NEAR_CAP_FPS_FREECAM: f64 = 230.0;
 pub const NEAR_CAP_WEIGHT: f64 = 0.35;
 pub const SATURATED_ONLY_FPS: f64 = 53.0;
+pub const SATURATED_ONLY_FPS_FREECAM: f64 = 225.0;
+
+pub fn is_unlocked_kit(kit_standard: &str) -> bool {
+    let lower = kit_standard.trim().to_ascii_lowercase();
+    lower.contains("virage-freecam") || lower.contains("virage_freecam") || lower.contains("freecam")
+}
 pub const ANCHOR_DEFAULT: &str = "NVIDIA RTX 5050 Laptop 8 GB";
 pub const VENDOR_ASYMMETRY_LOG: f64 = 0.37;
 pub const SHRINK_LAMBDA: f64 = 2.0;
@@ -299,7 +307,9 @@ pub fn kit_standard_from(texts: &[&str], old_result: bool) -> &'static str {
         return "oldtest";
     }
     let joined = texts.join(" ").to_ascii_lowercase();
-    if joined.contains("fair") {
+    if is_unlocked_kit(&joined) {
+        "virage-freecam-2pass"
+    } else if joined.contains("fair") {
         "fairbench"
     } else {
         "legacy"
@@ -384,6 +394,18 @@ pub fn huber_weight(residual: f64, delta: f64) -> f64 {
 pub fn saturation_weight(fps: Option<f64>) -> f64 {
     match fps {
         Some(v) if !v.is_nan() && v >= NEAR_CAP_FPS => NEAR_CAP_WEIGHT,
+        _ => 1.0,
+    }
+}
+
+pub fn saturation_weight_for_kit(fps: Option<f64>, kit_standard: &str) -> f64 {
+    let threshold = if is_unlocked_kit(kit_standard) {
+        NEAR_CAP_FPS_FREECAM
+    } else {
+        NEAR_CAP_FPS
+    };
+    match fps {
+        Some(v) if !v.is_nan() && v >= threshold => NEAR_CAP_WEIGHT,
         _ => 1.0,
     }
 }
@@ -513,7 +535,7 @@ fn obs_weight(obs: &Observation, residual: f64, huber_delta: f64) -> f64 {
     if !obs.base_weight.is_finite() || obs.base_weight <= 0.0 {
         return 0.0;
     }
-    obs.base_weight * huber_weight(residual, huber_delta) * saturation_weight(Some(obs.fps))
+    obs.base_weight * huber_weight(residual, huber_delta) * saturation_weight_for_kit(Some(obs.fps), &obs.kit_standard)
 }
 
 pub fn normalize_observations(
@@ -537,7 +559,12 @@ pub fn normalize_observations(
             calc_w
         };
         obs.cpu_bound = cpu_bound;
-        let Some(y) = transform_y(obs.fps, transform, f_cap, f_sat).and_then(finite) else {
+        let (eff_cap, eff_sat) = if is_unlocked_kit(&obs.kit_standard) {
+            (f_cap.max(F_SAT_FREECAM + 10.0), f_sat.max(F_SAT_FREECAM))
+        } else {
+            (f_cap, f_sat)
+        };
+        let Some(y) = transform_y(obs.fps, transform, eff_cap, eff_sat).and_then(finite) else {
             continue;
         };
         obs.y = y;
@@ -789,7 +816,7 @@ impl Default for FitConfig {
             f_sat: F_SAT,
             huber_delta: HUBER_DELTA,
             shrink_lambda: SHRINK_LAMBDA,
-            kits: vec!["fairbench".to_string()],
+            kits: vec!["fairbench".to_string(), "virage-freecam-2pass".to_string()],
             max_iter: 200,
             tol: 1e-10,
         }
@@ -947,7 +974,7 @@ pub fn fit_model(observations: &[Observation], cfg: &FitConfig) -> FittedModel {
                 .map(|o| {
                     (
                         o.y - loo_alpha(&o.rig) - gamma_extra(o),
-                        o.base_weight * saturation_weight(Some(o.fps)),
+                        o.base_weight * saturation_weight_for_kit(Some(o.fps), &o.kit_standard),
                     )
                 })
                 .collect();
@@ -1158,7 +1185,7 @@ pub fn fit_model(observations: &[Observation], cfg: &FitConfig) -> FittedModel {
                 let h = huber_weight(resid, hd);
                 Some((
                     o.y - a - extra,
-                    o.base_weight * h * saturation_weight(Some(o.fps)),
+                    o.base_weight * h * saturation_weight_for_kit(Some(o.fps), &o.kit_standard),
                 ))
             })
             .collect();
@@ -1203,9 +1230,14 @@ pub fn fit_model(observations: &[Observation], cfg: &FitConfig) -> FittedModel {
                 .iter()
                 .any(|o| rigs.get(&o.rig).map_or(false, |r| r.calibrated));
         let non_anchor: Vec<&&Observation> = s_obs.iter().filter(|o| o.rig != anchor).collect();
+        let sat_threshold = if is_unlocked_kit(&skey.3) {
+            SATURATED_ONLY_FPS_FREECAM
+        } else {
+            SATURATED_ONLY_FPS
+        };
         let saturated_only = !has_anchor
             && !non_anchor.is_empty()
-            && non_anchor.iter().all(|o| o.fps >= SATURATED_ONLY_FPS);
+            && non_anchor.iter().all(|o| o.fps >= sat_threshold);
         let mut rig_list: BTreeSet<String> = BTreeSet::new();
         for o in &s_obs {
             rig_list.insert(o.rig.clone());
@@ -1272,7 +1304,7 @@ pub fn beta_from_observations(observations: &[Observation], model: &FittedModel)
             };
             Some((
                 o.y - a - extra,
-                o.base_weight * saturation_weight(Some(o.fps)),
+                o.base_weight * saturation_weight_for_kit(Some(o.fps), &o.kit_standard),
             ))
         })
         .collect();
@@ -1837,5 +1869,40 @@ mod tests {
         let model = fit_model(&data, &FitConfig::default());
         assert!(model.strata.contains_key(&skey("lx0", "linux")));
         assert!(model.strata[&skey("lx0", "linux")].intel_ref_fps.is_some());
+    }
+
+    #[test]
+    fn freecam_kit_scores_unlocked_fps_without_60fps_saturation() {
+        assert_eq!(kit_standard_from(&["virage-freecam-2pass"], false), "virage-freecam-2pass");
+        assert_eq!(kit_standard_from(&["fairbench"], false), "fairbench");
+        assert_eq!(kit_standard_from(&["virage-freecam-2pass"], true), "oldtest");
+        assert!(is_unlocked_kit("virage-freecam-2pass"));
+        assert!(!is_unlocked_kit("fairbench"));
+
+        assert_eq!(saturation_weight(Some(90.0)), NEAR_CAP_WEIGHT);
+        assert_eq!(saturation_weight_for_kit(Some(90.0), "fairbench"), NEAR_CAP_WEIGHT);
+        assert_eq!(saturation_weight_for_kit(Some(90.0), "virage-freecam-2pass"), 1.0);
+        assert_eq!(saturation_weight_for_kit(Some(235.0), "virage-freecam-2pass"), NEAR_CAP_WEIGHT);
+
+        let o_90 = Observation::make("fc1", 90.0, "NVIDIA RTX 4070", "Xbox Series S", Some("v1"), None, "virage-freecam-2pass", None);
+        let o_140 = Observation::make("fc2", 140.0, "NVIDIA RTX 4070", "Xbox Series S", Some("v1"), None, "virage-freecam-2pass", None);
+        let o_fb_90 = Observation::make("fb1", 90.0, "NVIDIA RTX 4070", "Xbox Series S", Some("v1"), None, "fairbench", None);
+        let o_fb_140 = Observation::make("fb2", 140.0, "NVIDIA RTX 4070", "Xbox Series S", Some("v1"), None, "fairbench", None);
+
+        let norm = normalize_observations(&[o_90.clone(), o_140.clone(), o_fb_90, o_fb_140], "sat_log", F_CAP, F_SAT);
+        let y_of = |id: &str| norm.iter().find(|o| o.build_id == id).unwrap().y;
+        assert!((y_of("fc1") - 90.0f64.ln()).abs() < 1e-9);
+        assert!((y_of("fc2") - 140.0f64.ln()).abs() < 1e-9);
+        assert!(y_of("fc2") > y_of("fc1") + 0.4);
+        assert!((y_of("fb1") - F_SAT.ln()).abs() < 1e-9);
+        assert!((y_of("fb2") - F_SAT.ln()).abs() < 1e-9);
+
+        let cfg = FitConfig::default();
+        assert!(cfg.kits.contains(&"virage-freecam-2pass".to_string()));
+        assert!(cfg.kits.contains(&"fairbench".to_string()));
+        let model = fit_model(&[o_90, o_140], &cfg);
+        let k1 = ("fc1".to_string(), "v1".to_string(), "Xbox Series S".to_string(), "virage-freecam-2pass".to_string());
+        assert!(model.strata.contains_key(&k1));
+        assert!(!model.strata[&k1].saturated_only);
     }
 }

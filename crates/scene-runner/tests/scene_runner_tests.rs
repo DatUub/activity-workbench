@@ -60,7 +60,7 @@ fn gui_launchers_rejected_and_family_detection_covers_all_lineages() {
     assert_eq!(detect_family(&PathBuf::from("revive-runtime.exe")), PortFamily::Victory);
     assert_eq!(detect_family(&PathBuf::from("oceandrive.exe")), PortFamily::Victory);
     assert_eq!(detect_family(&PathBuf::from("vertex.exe")), PortFamily::Victory);
-    assert_eq!(detect_family(&PathBuf::from("darner.exe")), PortFamily::Victory);
+    assert_eq!(detect_family(&PathBuf::from("darner.exe")), PortFamily::Darner);
     assert_eq!(detect_family(&PathBuf::from("vividia.exe")), PortFamily::Victory);
     assert_eq!(detect_family(&PathBuf::from("kelvaroq-engine.exe")), PortFamily::Victory);
     assert_eq!(detect_family(&PathBuf::from("mothercore.exe")), PortFamily::Larp);

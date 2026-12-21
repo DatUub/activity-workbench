@@ -9,15 +9,16 @@ gate receipts use schema v1 (`schemas/gate_receipt.schema.json`, fixtures in
 
 ## Windows build
 
-The v0.10.2 portable bundle includes `activity-workbench.exe` and the
-`fairbench-kit/` folder with its CLI, scripts, PresentMon and scrubber.
-Keep them together in a writable folder. Published builds are listed on
+The v0.11.0 portable bundle includes `activity-workbench.exe` and the
+`fairbench-kit/` folder with `activity-workbench-cli.exe` and the Freecam-only
+runner scripts. Keep them together in a writable folder. Published builds are listed on
 [GitHub Releases](https://github.com/DatUub/activity-workbench/releases).
 
 ## Quick start
 
-1. Extract the bundle and launch `activity-workbench.exe`. The kit uses
-   Windows PowerShell. PresentMon needs ETW access to capture frame data.
+1. Extract the bundle and launch `activity-workbench.exe`. Freecam uses the
+   native Rust VIrage `virage.dll` runner (no `virage.exe`, no Idle CPU wait,
+   no PresentMon/ETW requirement, and no admin prompt).
 2. In **Run queue**, enter the bot API address supplied by staff.
    `http://127.0.0.1:8765` connects to a bot running on this PC.
    Get a code from `/workbench link` in Discord. Enter it, click **Connect
@@ -60,8 +61,7 @@ Workbench works end-to-end without running or pairing a Discord bot:
 - **GUI (`Single run`):** Leave **Run code** blank, complete the 4-step checklist (GTA VI game folder with clean/TrueKeys detection, port build via **Site build**, **Git URL** release/clone, or **Browse**, console target **Series S**, **Series X**, or **Both (S + X)**, and verified VIrage `v0.7.3` downloads), and click **Start freecam**. Workbench runs **2-pass Freecam** (`Pass 1 Warmup` 6 zones → `Pass 2 Measured` 6 zones), shows live progress and live read-only FPS bars, exports scrubbed `freecam_<build>_series-<s|x>.zip` bundles (`protocol: "virage-freecam-2pass"`), and opens **Results** with build-comparison and per-zone FPS bars.
 - **Optional downloads without Discord:** Checking **Download missing verified tools from GitHub and NuGet** prompts for the privacy notice and enables verified VIrage / Agility SDK / SDL3 downloads, the public `activity.wtf` build list, **Clone URL**, GitHub update checks, and verified **Update in place** without turning on **Connect to actiVIty** (which remains reserved for Discord-bot API calls).
 - **CLI (`activity-workbench-cli`):**
-  - `activity-workbench-cli flight --exe <port.exe> --game-exe <game.exe> --console S|X|BOTH [--skip-warmup] [--run-code <AV-...>] [--home <dir>] [--download-tools] [--dry-run]`
-  - `activity-workbench-cli run --exe <port.exe> --game-exe <game.exe> [--family <name>] [--no-screenshots | --include-screenshots] [--kit <dir>] [--profile series-s|series-x] [--dry-run]`
+  - `activity-workbench-cli flight --exe <port.exe> --game-exe <game.exe> --console S|X|BOTH [--track <name|path>] [--fps-cap <1..1000>] [--skip-warmup] [--warm-cache] [--run-code <AV-...>] [--home <dir>] [--download-tools] [--dry-run]`
   - `activity-workbench-cli build --repo <git-url> [--tag <tag>] [--commit <sha>] [--home <dir>] [--force]`
   - `activity-workbench-cli scrub` / `scan` / `pack-7z` / `hw-probe` / `status`
 
@@ -78,7 +78,7 @@ Workbench uses **2-pass Freecam** (VIrage `v0.7.3`) across **Run queue**, **Sing
 - **4-step foolproof preflight:** Catches replaced `amd_fidelityfx_loader_xbox.dll` (suspected TrueKeys loader) and GUI launcher `.exe` picks (`VesperLauncher.exe`, `xeleration.exe`, `mandy-launcher.exe`, `shadder.exe`, etc.) before launch, with explicit next-step hints next to disabled buttons.
 - **Legacy FairBench ZIP compatibility:** Legacy FairBench result ZIPs remain importable under **Import result** and visible under **Legacy standard runs** when present on disk.
 
-- **Universal port family coverage:** Workbench recognizes all 16+ GTA 6 port families / 39 `activity.wtf` builds (`tequila`, `mothercore`, `vodka`, `jaxe`, `vesper`, `mandy`/`leonida`, `sixmoon`, `xel`, `xcl`, `clancy`, `dagorhir`, `funk`, `shadder`, `kaixabank`, `cnf`, `vibox`, `legend`, `minixs`, `kelvaroq`, `victory`/forks), probes binaries for exact env prefixes and `MODS_DIR`/`LOAD_DLLS`/D3D12/SDL3 requirements (only requiring the DLLs each binary actually uses), and rejects GUI launchers with actionable guidance. XEL/XCL is flagged as not supported by pinned VIrage `v0.7.3` (which passes `--execute`).
+- **Universal port family coverage:** Workbench recognizes all GTA 6 port families (`tequila`, `mothercore`, `vodka`, `jaxe`, `vesper`, `mandy`/`leonida`, `sixmoon`, `xel`, `xcl`, `clancy`, `dagorhir`, `funk`, `shadder`, `kaixabank`, `cnf`, `vibox`, `legend`, `darner`, `minixs`, `allan`, `slaktarnvi`, `vigilante`, `vivid`, `longroad`, `kelvaroq`, `victory`/forks), probes binaries for exact env prefixes, CLI flags (`run --help` omits `--execute`/`--console` for XEL/XCL), and `MODS_DIR`/`LOAD_DLLS`/D3D12/SDL3 requirements, and rejects GUI launchers (`VesperLauncher.exe`, `shadder.exe`, `revive.exe`, `xeleration.exe`, etc.) with actionable guidance. Freecam executes `virage.dll` directly via the native Rust runner (no `virage.exe`, no Idle CPU / `LoadMonitor` wait, zero `*_NO_MODS=1`, supports custom `--track`).
 - To fetch missing packages, check **Download missing verified tools from GitHub and NuGet**
   and accept the privacy notice (no Discord **Connect** required).
   Workbench checks the release and file hashes. For offline use, extract

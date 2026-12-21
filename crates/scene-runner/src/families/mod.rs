@@ -92,6 +92,7 @@ pub fn adapter_for_family(family: PortFamily) -> Box<dyn FamilyAdapter> {
         PortFamily::Tequila => Box::new(larp::LarpAdapter(PortFamily::Tequila)),
         PortFamily::Vibox => Box::new(larp::LarpAdapter(PortFamily::Vibox)),
         PortFamily::Shadder => Box::new(larp::LarpAdapter(PortFamily::Shadder)),
+        PortFamily::Darner => Box::new(larp::LarpAdapter(PortFamily::Darner)),
         PortFamily::LarpNeo => Box::new(larp_neo::LarpNeoAdapter),
         PortFamily::Cnf => Box::new(cnf::CnfAdapter),
         PortFamily::Jaxe => Box::new(jaxe::JaxeAdapter),

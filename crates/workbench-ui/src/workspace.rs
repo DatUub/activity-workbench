@@ -453,13 +453,8 @@ impl AppState {
             ))
             .push(hrule())
             .push(
-                checkbox(self.settings.idle_preflight)
-                    .label("3. Wait for idle CPU & GPU (\u{2264}15% / \u{2264}20%)")
-                    .on_toggle(|v| Message::ToggleSetting(SettingToggle::IdlePreflight, v)),
-            )
-            .push(
                 checkbox(self.settings.auto_send_runs)
-                    .label("4. Send results automatically")
+                    .label("3. Send results automatically")
                     .on_toggle(|v| Message::ToggleSetting(SettingToggle::AutoSend, v)),
             )
             .push(note(if self.settings.auto_send_runs {
@@ -519,9 +514,6 @@ impl AppState {
                         self.runner.status()
                     };
                     status = status.push(note(truncate_status_line(details, 100)).color(accent));
-                    if let Some(sample) = &self.fairbench_live_telemetry {
-                        status = status.push(note(live_telemetry_line(sample)))
-                    }
                 }
             }
             if self.runner.busy() {

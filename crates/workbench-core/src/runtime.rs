@@ -261,6 +261,14 @@ pub fn prepare_build_runtime(
         .unwrap_or_else(|| format!("{name}.exe"));
     let shaders_dir = if dir.join("shader-replace").is_dir() {
         dir.join("shader-replace")
+    } else if dir.parent().is_some_and(|p| p.join("shader-replace").is_dir()) {
+        dir.parent().unwrap().join("shader-replace")
+    } else if dir
+        .parent()
+        .and_then(|p| p.parent())
+        .is_some_and(|p| p.join("shader-replace").is_dir())
+    {
+        dir.parent().unwrap().parent().unwrap().join("shader-replace")
     } else if let Some((repo_root, _)) = &ready_marker {
         if repo_root.join("shader-replace").is_dir() {
             repo_root.join("shader-replace")
@@ -296,7 +304,8 @@ pub fn prepare_build_runtime(
             "SDL3.dll",
         ));
     }
-    if required.iter().all(|(rel, ..)| dir.join(rel).is_file()) {
+    let needs_shader_stage = shaders.is_some() && !dir.join("shader-replace").is_dir();
+    if !needs_shader_stage && required.iter().all(|(rel, ..)| dir.join(rel).is_file()) {
         return Ok(exe.to_owned());
     }
     let hash = sha256_file(exe).map_err(|e| e.to_string())?;

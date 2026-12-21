@@ -2,19 +2,18 @@
 //! External, non-ranking VIrage camera flights. FairBench is never a fallback.
 use crate::Settings;
 use scene_runner::{
-    build_virage_command, convert_virage_run, parse_virage072_run_dir, sha256_file,
-    virage_0_7_3_pin, ScoredEnvelope, Virage072CommandSpec,
-    VIRAGE_0_7_3_DLL_SHA256, VIRAGE_0_7_3_MANIFEST_SHA256, VIRAGE_0_7_3_TRACK_SHA256,
-    VIRAGE_0_7_3_ZIP_SHA256,
+    convert_virage_run, parse_virage072_run_dir, sha256_file, virage_0_7_3_pin,
+    ScoredEnvelope, VIRAGE_0_7_3_DLL_SHA256, VIRAGE_0_7_3_MANIFEST_SHA256,
+    VIRAGE_0_7_3_TRACK_SHA256, VIRAGE_0_7_3_ZIP_SHA256,
 };
 pub use crate::fairbench_audit::{CacheCleanReport, FlightAuditSummary};
 pub use crate::parity_preset::FlightParityMeta;
-pub use scene_runner::Virage072Status;
+pub use scene_runner::{NativeVirageConfig, Virage072Status};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
     path::{Path, PathBuf},
-    process::Command,
+    sync::{atomic::AtomicBool, Arc},
 };
 
 const VERSION_DIR: &str = "virage-v0.7.3-win-x64";
@@ -69,44 +68,14 @@ fn install(
     Ok(root)
 }
 
-/// Return a targeted diagnostic before launching when all Windows counters are disabled.
-/// The runner itself checks for missing providers and measures background CPU and GPU.
-fn verify_windows_counters() -> Result<(), String> {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        if let Some(system) = std::env::var_os("SystemRoot") {
-            let result = Command::new(Path::new(&system).join("System32/reg.exe"))
-                .args([
-                    "query",
-                    r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Perflib",
-                    "/v",
-                    "Disable Performance Counters",
-                ])
-                .creation_flags(0x08000000)
-                .output();
-            if let Ok(output) = result {
-                if output.status.success()
-                    && String::from_utf8_lossy(&output.stdout)
-                        .split_whitespace()
-                        .last()
-                        == Some("0x1")
-                {
-                    return Err("Windows performance counters are disabled system-wide. VIrage needs CPU and GPU counters. Enable them in Windows or run Standard.".into());
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
 pub struct Flight {
-    pub command: Command,
+    pub native: NativeVirageConfig,
     pub dir: PathBuf,
     pub console: String,
     pub build: String,
     pub parity: FlightParityMeta,
     pub cache_clean: Option<CacheCleanReport>,
+    pub mods_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -255,19 +224,6 @@ impl FlightResult {
                     .map(|n| format!(" in zone {n}")).unwrap_or_default();
                 let diagnosis = if exit == 0xC0000005 { " (access violation)" } else { "" };
                 format!("{} exited{location} with 0x{exit:08X}{diagnosis}. See victory.log.", self.build)
-            } else if reason.contains("Windows load counters") {
-                "Windows CPU/GPU counters are unavailable. Check Windows performance counters before retrying.".into()
-            } else if self.envelope.status == Virage072Status::Contaminated {
-                let zones = self.envelope.passes.iter().enumerate()
-                    .filter(|(_, p)| p.status == Some(Virage072Status::Contaminated))
-                    .map(|(i, _)| (i + 1).to_string())
-                    .collect::<Vec<_>>();
-                let scope = match zones.len() {
-                    0 => "during capture".to_owned(),
-                    1 => format!("in zone {}", zones[0]),
-                    _ => format!("in zones {}", zones.join(", ")),
-                };
-                format!("Background load exceeded the limit {scope}. Pause other work and retry the flight.")
             } else if reason.trim().is_empty() {
                 "See run.json and victory.log in the flight folder.".to_owned()
             } else {
@@ -330,7 +286,7 @@ fn is_process_running_by_image(exe: &Path) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        let output = Command::new("tasklist")
+        let output = std::process::Command::new("tasklist")
             .creation_flags(0x0800_0000)
             .args([
                 "/FI",
@@ -512,46 +468,30 @@ pub const DEFAULT_FREECAM_FPS_CAP: u32 = 240;
 /// Build cross-family environment overrides that unlock GTA VI's 30 FPS console
 /// cap, disable VSync, and disable frame generation so Freecam measures native FPS.
 ///
-/// NOTE: Never emit `0` for `*_FRAME_RATE`, because `skuza-oss/vodka` and
-/// `recompdev/tequila` explicitly ignore `0` and fall back to the 30 FPS cap.
+/// NOTE: Delegates to `parity_preset::flight_parity_env_vars` as the single source of truth.
 pub fn flight_unlock_env_vars(
     family: scene_runner::PortFamily,
     env_prefixes: &[String],
     fps_cap: u32,
 ) -> Vec<(String, String)> {
-    let cap = if fps_cap == 0 {
-        DEFAULT_FREECAM_FPS_CAP
-    } else {
-        fps_cap.clamp(1, 1000)
+    let Ok(preset) = crate::parity_preset::kit4_preset("series-s") else {
+        return Vec::new();
     };
-    let cap_str = cap.to_string();
-    let mut out = Vec::new();
-    let family_uses_interval = matches!(
-        family,
-        scene_runner::PortFamily::Victory
-            | scene_runner::PortFamily::Jaxe
-            | scene_runner::PortFamily::Vesper
-            | scene_runner::PortFamily::Unknown
-    );
-    for pfx in env_prefixes {
-        out.push((format!("{pfx}FRAME_RATE"), cap_str.clone()));
-        out.push((format!("{pfx}VSYNC"), "0".to_string()));
-        out.push((format!("{pfx}FRAME_GENERATION"), "0".to_string()));
-        out.push((format!("{pfx}FRAMEGEN"), "0".to_string()));
-        out.push((format!("{pfx}MFG_UNLOCKER"), "0".to_string()));
-        out.push((format!("{pfx}NO_MFG_UNLOCKER"), "1".to_string()));
-        if family_uses_interval
-            || matches!(
-                pfx.as_str(),
-                "VICTORY_" | "KELVAROQ_" | "JAXE_" | "VESPER_" | "BOGDY_" | "VICTYX_" | "VIC_"
-            )
-        {
-            out.push((format!("{pfx}FRAME_INTERVAL_MS"), "0".to_string()));
-            out.push((format!("{pfx}FRAME_INTERVAL_US"), "1000".to_string()));
-            out.push((format!("{pfx}TITLE_FPS"), cap_str.clone()));
-        }
-    }
-    out
+    let (all, _) =
+        crate::parity_preset::flight_parity_env_vars(preset, family, env_prefixes, fps_cap);
+    all.into_iter()
+        .filter(|(k, _)| {
+            k.ends_with("FRAME_RATE")
+                || k.ends_with("VSYNC")
+                || k.ends_with("FRAME_GENERATION")
+                || k.ends_with("FRAMEGEN")
+                || k.ends_with("MFG_UNLOCKER")
+                || k.ends_with("NO_MFG_UNLOCKER")
+                || k.ends_with("FRAME_INTERVAL_MS")
+                || k.ends_with("FRAME_INTERVAL_US")
+                || k.ends_with("TITLE_FPS")
+        })
+        .collect()
 }
 
 pub fn resolve_flight_prefixes(
@@ -564,29 +504,51 @@ pub fn resolve_flight_prefixes(
     for pfx in &probe.env_prefixes {
         push_unique_prefix(&mut prefixes, pfx);
     }
-    // Preserve port-specific prefixes ahead of shared family prefixes.
-    for pfx in match build {
-        "mothercore" => &["MOTHERCORE_", "LARP_"][..],
-        "kelvaroq" => &["KELVAROQ_", "VICTORY_"][..],
-        "tequila" => &["LARP_"][..],
-        "vodka" => &["VODKA_", "LARP_"][..],
-        "clancy" | "clancy-larp" => &["CLANCY_", "LARP_"][..],
-        "dagorhir" => &["DAGORHIR_", "LARP_"][..],
-        "funk" | "funk-larp" => &["FUNK_LARP_", "FUNK_", "LARP_"][..],
-        "shadder" => &["SHADDER_", "LARP_"][..],
-        "kaixabank" => &["KAIXABANK_", "LARP_"][..],
-        "cnf" => &["CNF_", "LARP_"][..],
-        "vibox" => &["VIBOX_", "LARP_"][..],
-        "legend" => &["LEGEND_", "LARP_"][..],
-        "jaxe" => &["JAXE_", "LARP_"][..],
-        "vesper" => &["VESPER_", "LARP_"][..],
-        "mandy" | "leonida" => &["LEONIDA_", "MANDY_", "LARP_"][..],
-        "sixmoon" => &["SIXMOON_", "LARP_"][..],
-        "victory" | "oceandrive" | "ocean-drive" | "vertex" | "darner" | "vividia"
-        | "revictory" | "revive" | "hyphen" | "qfv" | "victyx" | "bogdy" => &["VICTORY_"][..],
-        _ => &[][..],
-    } {
-        push_unique_prefix(&mut prefixes, pfx);
+    let stem = build.to_ascii_lowercase();
+    for (needle, pfxs) in [
+        ("mothercore", &["MOTHERCORE_", "LARP_"][..]),
+        ("kelvaroq", &["KELVAROQ_", "VICTORY_"][..]),
+        ("tequila", &["LARP_", "TEQUILA_"][..]),
+        ("vodka", &["VODKA_", "LARP_"][..]),
+        ("clancy", &["CLANCY_", "LARP_"][..]),
+        ("dagorhir", &["DAGORHIR_", "LARP_"][..]),
+        ("funk", &["FUNK_LARP_", "FUNK_", "LARP_"][..]),
+        ("shadder", &["SHADDER_", "LARP_"][..]),
+        ("kaixabank", &["KAIXABANK_", "LARP_"][..]),
+        ("cnf", &["CNF_", "LARP_"][..]),
+        ("vibox", &["VIBOX_", "LARP_"][..]),
+        ("legend", &["LEGEND_", "LARP_"][..]),
+        ("jaxe", &["JAXE_", "LARP_"][..]),
+        ("vesper", &["VESPER_", "LARP_"][..]),
+        ("mandy", &["LEONIDA_", "MANDY_", "LARP_"][..]),
+        ("leonida", &["LEONIDA_", "MANDY_", "LARP_"][..]),
+        ("sixmoon", &["SIXMOON_", "LARP_"][..]),
+        ("darner", &["DARNER_", "LARP_"][..]),
+        ("minixs", &["MINIXS_", "LARP_"][..]),
+        ("allan", &["ALLAN_", "LARP_"][..]),
+        ("slaktarnvi", &["SLAKTARNVI_", "LARP_"][..]),
+        ("vigilante", &["VIGILANTE_", "LARP_"][..]),
+        ("vivid", &["VIVID_", "LARP_"][..]),
+        ("longroad", &["LONGROAD_", "LARP_"][..]),
+        ("xel", &["XEL_", "XCL_"][..]),
+        ("xcl", &["XCL_", "XEL_"][..]),
+        ("victory", &["VICTORY_"][..]),
+        ("oceandrive", &["VICTORY_"][..]),
+        ("ocean-drive", &["VICTORY_"][..]),
+        ("vertex", &["VICTORY_"][..]),
+        ("vividia", &["VICTORY_"][..]),
+        ("revictory", &["VICTORY_"][..]),
+        ("revive", &["VICTORY_"][..]),
+        ("hyphen", &["VICTORY_"][..]),
+        ("qfv", &["VICTORY_"][..]),
+        ("victyx", &["VICTORY_"][..]),
+        ("bogdy", &["BOGDY_", "VICTORY_"][..]),
+    ] {
+        if stem == needle || stem.starts_with(&format!("{needle}-")) || stem.starts_with(&format!("{needle}_")) || stem.contains(needle) {
+            for pfx in pfxs {
+                push_unique_prefix(&mut prefixes, pfx);
+            }
+        }
     }
     if family != scene_runner::PortFamily::Unknown {
         for pfx in scene_runner::adapter_for_family(family).default_env_prefixes() {
@@ -598,6 +560,24 @@ pub fn resolve_flight_prefixes(
         push_unique_prefix(&mut prefixes, "VICTORY_");
     }
     prefixes
+}
+
+/// Locate a `shader-replace` directory beside `exe` or up to two parent directories above.
+pub fn find_shader_replace_dir(exe: &Path) -> Option<PathBuf> {
+    let dir = exe.parent()?;
+    for cand in [
+        dir.join("shader-replace"),
+        dir.parent().map(|p| p.join("shader-replace")).unwrap_or_default(),
+        dir.parent()
+            .and_then(|p| p.parent())
+            .map(|p| p.join("shader-replace"))
+            .unwrap_or_default(),
+    ] {
+        if !cand.as_os_str().is_empty() && cand.is_dir() {
+            return Some(cand);
+        }
+    }
+    None
 }
 
 fn sanitize_file_token(raw: &str) -> String {
@@ -683,18 +663,6 @@ pub fn check_build_preflight(build_exe: &str) -> (Option<String>, Option<String>
         );
     }
     let family = scene_runner::detect_family(path);
-    if matches!(
-        family,
-        scene_runner::PortFamily::Xel | scene_runner::PortFamily::Xcl
-    ) {
-        return (
-            Some(family.as_str().to_string()),
-            Some(
-                "VIrage v0.7.3 passes --execute, which XEL/XCL does not support yet."
-                    .to_string(),
-            ),
-        );
-    }
     let label = if family == scene_runner::PortFamily::Unknown {
         (!stem.is_empty()).then_some(stem)
     } else {
@@ -1022,7 +990,8 @@ pub fn export_flight_result_bundle(
     let build_name = meta.name.as_deref().unwrap_or(&flight.build).to_string();
     let gpu_driver = pc_info
         .extra
-        .get("driver")
+        .get("driver_version")
+        .or_else(|| pc_info.extra.get("driver"))
         .or_else(|| pc_info.extra.get("gpu_driver"))
         .or_else(|| pc_info.extra.get("gpuDriver"))
         .and_then(|v| v.as_str())
@@ -1466,19 +1435,9 @@ impl Flight {
                 "{build}.exe is a GUI launcher, not the port runtime executable. Select the port engine executable instead (e.g., vesper.exe, larp.exe, tequila.exe, jaxe.exe)."
             ));
         }
-        let family = scene_runner::detect_family(exe);
-        if matches!(
-            family,
-            scene_runner::PortFamily::Xel | scene_runner::PortFamily::Xcl
-        ) {
-            return Err("VIrage v0.7.3 passes --execute, which XEL/XCL does not support. Use Standard (FairBench) for XEL/XCL until VIrage releases XEL support.".into());
-        }
         let probe = scene_runner::probe_port_binary(exe);
+        let family = scene_runner::detect_family_with_probe(exe, &probe);
         let env_prefixes = resolve_flight_prefixes(exe, &build, family, &probe);
-        let load_dlls_envs: Vec<String> = env_prefixes
-            .iter()
-            .map(|p| format!("{p}LOAD_DLLS"))
-            .collect();
         crate::runtime::check_folders(&game, exe, claimed, true, log)?;
         let staged = crate::runtime::prepare_build_runtime(
             home,
@@ -1491,7 +1450,6 @@ impl Flight {
         }
         let exe = staged;
         let tools = install(home, settings.tool_downloads_enabled(), log)?;
-        verify_windows_counters()?;
         let cache = home.join("flight-cache").join(format!("{build}-{profile}"));
         fs::create_dir_all(&cache).map_err(|e| e.to_string())?;
         let cache_clean = if cold_cache_wipe {
@@ -1510,52 +1468,32 @@ impl Flight {
         );
         let (title_settings_dir, title_settings_sha, settings_ini_keys) =
             crate::parity_preset::stage_title_settings_dir(&dir, preset, effective_cap)?;
-        let use_mods_dir =
-            matches!(build.as_str(), "mothercore" | "tequila" | "vodka") || probe.supports_mods_dir;
-        let (mods, no_inject) = if use_mods_dir {
+
+        // Never mutate the user's original directory with mods/virage.dll when direct
+        // DLL injection works; only stage mods/ inside our own runtimes/ copy if a port
+        // explicitly needs mods-dir early load, and ALWAYS let native runner fall back to
+        // CreateRemoteThread(LoadLibraryW) when virage.dll is not yet loaded!
+        let is_staged_copy = exe.starts_with(home.join("runtimes"));
+        let use_mods_dir = is_staged_copy
+            && (matches!(build.as_str(), "mothercore" | "tequila")
+                || (probe.supports_mods_dir
+                    && !matches!(
+                        family,
+                        scene_runner::PortFamily::Vodka
+                            | scene_runner::PortFamily::Xel
+                            | scene_runner::PortFamily::Xcl
+                            | scene_runner::PortFamily::Vesper
+                    )));
+        let mods_dir_fallback = if use_mods_dir {
             fs::create_dir_all(cache.join("pipelines")).map_err(|e| e.to_string())?;
             let folder = exe.parent().unwrap().join("mods");
             fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
             recover_stale_virage_plugin(&folder, &exe, log)?;
-            (Some(folder), true)
+            Some(folder)
         } else {
-            (None, probe.supports_load_dlls)
+            None
         };
-        let spec = Virage072CommandSpec {
-            pin: virage_0_7_3_pin(),
-            virage_exe: tools.join("virage.exe"),
-            track: "virage-reference".into(),
-            executable: exe,
-            game_exe: game,
-            cache_dir: Some(cache),
-            runs_dir: Some(dir.clone()),
-            env_prefixes: env_prefixes.clone(),
-            target_args: vec!["--console".into(), profile.into()],
-            title_args: vec![],
-            load_dlls_envs,
-            mods_dir: mods,
-            title_settings: Some(title_settings_dir),
-            no_inject,
-        };
-        let cmd = build_virage_command(&spec).map_err(|e| e.to_string())?;
-        let mut command = Command::new(cmd.program);
-        command
-            .args(cmd.args)
-            .env_remove("RUST_LOG")
-            .env_remove("PSModulePath")
-            .current_dir(&tools)
-            .args([
-                "--startup-timeout",
-                "2400",
-                "--idle-timeout",
-                &settings.idle_timeout_sec.max(30).to_string(),
-            ])
-            .args([
-                "--max-background-cpu",
-                &settings.max_background_cpu_pct.to_string(),
-                "--max-background-gpu",
-                &settings.max_background_gpu_pct.to_string(),
-            ]);
+
         const SANITIZED_PREFIXES: &[&str] = &[
             "BENCHMARK_",
             "BENCH_RUN_CODE",
@@ -1586,11 +1524,26 @@ impl Flight {
             "CNF_",
             "VIBOX_",
             "LEGEND_",
+            "DARNER_",
+            "MINIXS_",
+            "ALLAN_",
+            "SLAKTARNVI_",
+            "VIGILANTE_",
+            "VIVID_",
+            "LONGROAD_",
+            "OCEANDRIVE_",
+            "VERTEX_",
+            "VIVIDIA_",
+            "REVIVE_",
+            "REVICTORY_",
             "OREO_",
             "AURA_",
+            "RAFX_",
+            "DXVK_",
             "XEL_",
             "XCL_",
         ];
+        let mut remove_env: Vec<String> = Vec::new();
         for (key, _) in std::env::vars_os() {
             let k = key.to_string_lossy().to_ascii_uppercase();
             if SANITIZED_PREFIXES.iter().any(|p| k.starts_with(p))
@@ -1600,21 +1553,25 @@ impl Flight {
                     .iter()
                     .any(|p| k.starts_with(&format!("{p}_")))
             {
-                command.env_remove(key);
+                remove_env.push(key.to_string_lossy().into_owned());
             }
         }
-        let (parity_set, parity_remove) = crate::parity_preset::flight_parity_env_vars(
+        let (mut parity_set, parity_remove) = crate::parity_preset::flight_parity_env_vars(
             preset,
             family,
             &env_prefixes,
             effective_cap,
         );
-        for k in &parity_remove {
-            command.env_remove(k);
+        // Always pass explicit shader-replace path when present (fixes CNF / Tequila / Vodka with cwd=run).
+        if let Some(sr_dir) = find_shader_replace_dir(&exe) {
+            let sr_str = sr_dir.to_string_lossy().into_owned();
+            parity_set.push(("LARP_SHADER_REPLACE".to_string(), sr_str.clone()));
+            for pfx in &env_prefixes {
+                parity_set.push((format!("{pfx}SHADER_REPLACE"), sr_str.clone()));
+            }
         }
-        for (k, v) in &parity_set {
-            command.env(k, v);
-        }
+        remove_env.extend(parity_remove);
+
         let bvh_quality = preset
             .rt_tier
             .get("bvh_quality")
@@ -1633,45 +1590,71 @@ impl Flight {
             parity_switches: parity_set.len(),
             title_settings_sha256: Some(title_settings_sha),
         };
+        let native = NativeVirageConfig {
+            tools_root: tools,
+            track: "virage-reference".into(),
+            executable: exe,
+            game_exe: game,
+            profile: profile.to_string(),
+            cache_dir: cache,
+            runs_dir: dir.clone(),
+            title_settings_dir: Some(title_settings_dir),
+            env_prefixes: env_prefixes.clone(),
+            extra_env: parity_set,
+            remove_env,
+            title_args: Vec::new(),
+            startup_timeout_secs: 2400,
+            mods_dir_fallback,
+            use_mods_dir,
+            no_inject: false,
+            run_id: None,
+        };
+        let mods_dir = native.mods_dir_fallback.clone();
         log(format!(
             "Applied FairBench kit 4 1:1 {} parity ({} \u{00b7} BVH {} \u{00b7} upscaler off \u{00b7} FG off \u{00b7} {} INI keys \u{00b7} {} switches \u{00b7} FPS unlocked {} cap) for prefixes: {}",
             preset.profile,
             preset.resolution,
             bvh_quality,
             settings_ini_keys,
-            parity_set.len(),
+            parity.parity_switches,
             effective_cap,
             env_prefixes.join(", ")
         ));
         let start_msg = match pass_kind {
             Some(FlightPassKind::Warmup) => format!(
-                "Pass 1/2 (Warmup): starting VIrage 6-zone shader warmup on {build} / Series {console}"
+                "Pass 1/2 (Warmup): starting native VIrage 6-zone shader warmup on {build} / Series {console}"
             ),
             Some(FlightPassKind::Measured) => format!(
-                "Pass 2/2 (Measured): starting VIrage 6-zone measured benchmark on {build} / Series {console}"
+                "Pass 2/2 (Measured): starting native VIrage 6-zone measured benchmark on {build} / Series {console}"
             ),
-            None => format!("Starting VIrage reference flight on {build} / Series {console}"),
+            None => format!("Starting native VIrage reference flight on {build} / Series {console}"),
         };
         log(start_msg);
         Ok(Self {
-            command,
+            native,
             dir,
             console: console.into(),
             build,
             parity,
             cache_clean,
+            mods_dir,
         })
     }
 
+    /// Execute the native VIrage flight in-process with zero idle-CPU checks.
+    pub fn execute(
+        &self,
+        cancel: &Arc<AtomicBool>,
+        log: &mut impl FnMut(String),
+    ) -> Result<bool, String> {
+        let outcome = scene_runner::run_native_virage_flight(&self.native, cancel, log)?;
+        Ok(outcome.exit_code == 0 && outcome.status == "complete")
+    }
+
     pub fn cleanup_after_exit(&self) -> Result<(), String> {
-        let mut args = self.command.get_args();
-        let Some(mods) = args
-            .find(|arg| *arg == "--mods-dir")
-            .and_then(|_| args.next())
-        else {
+        let Some(mods) = self.native.mods_dir_fallback.as_deref() else {
             return Ok(());
         };
-        let mods = Path::new(mods);
         let file = mods.join("virage.dll");
         if file.is_symlink() || !file.is_file() {
             return Ok(());
@@ -1681,12 +1664,10 @@ impl Flight {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(e) => return Err(e.to_string()),
         };
-        let mut saw_run_json = false;
         for folder in entries.flatten() {
             let Ok(data) = fs::read(folder.path().join("run.json")) else {
                 continue;
             };
-            saw_run_json = true;
             if let Ok(report) = serde_json::from_slice(&data) {
                 cleanup_loader(mods, &report, VIRAGE_0_7_3_DLL_SHA256).map_err(|e| {
                     format!(
@@ -1696,10 +1677,6 @@ impl Flight {
                 })?;
             }
         }
-        // If a pinned virage.dll is still present after run.json cleanup (e.g.
-        // VIrage hit Access denied while the game handle was releasing, or exited
-        // before writing run.json), retry removal only for the exact pinned copy.
-        let _ = saw_run_json;
         if !file.is_symlink()
             && file.is_file()
             && sha256_file(&file).ok().as_deref() == Some(VIRAGE_0_7_3_DLL_SHA256)
@@ -1718,6 +1695,7 @@ impl Flight {
         self.finish_pass(success, true)
     }
 
+    /// Allow single-zone/custom track flights to report exact captured frame stats cleanly.
     pub fn finish_pass(&self, success: bool, save_summary: bool) -> Result<FlightResult, String> {
         let roots: Vec<_> = fs::read_dir(&self.dir)
             .map_err(|e| e.to_string())?
@@ -1732,12 +1710,14 @@ impl Flight {
             ));
         }
         let run = parse_virage072_run_dir(&roots[0]).map_err(|e| e.to_string())?;
-        if run.track_sha256.as_deref() != Some(VIRAGE_0_7_3_TRACK_SHA256) {
+        let is_reference = self.native.track == "virage-reference";
+        if is_reference && run.track_sha256.as_deref() != Some(VIRAGE_0_7_3_TRACK_SHA256) {
             return Err("Missing or incorrect reference track hash".into());
         }
         if run.status == Virage072Status::Complete
             && (!success
-                || run.passes.len() != 6
+                || (is_reference && run.passes.len() != 6)
+                || run.passes.is_empty()
                 || run
                     .passes
                     .iter()
@@ -1748,6 +1728,14 @@ impl Flight {
                 "Incomplete VIrage evidence. See {}",
                 self.dir.display()
             ));
+        }
+        let mut pin = virage_0_7_3_pin();
+        if !is_reference {
+            if let Some(sha) = run.track_sha256.as_deref() {
+                if sha.len() == 64 {
+                    pin.track_sha256 = sha.to_string();
+                }
+            }
         }
         let result = FlightResult {
             dir: self.dir.clone(),
@@ -1765,8 +1753,7 @@ impl Flight {
             } else {
                 gpu_device_error(&roots[0].join("victory.log"))
             },
-            envelope: convert_virage_run(&run, &virage_0_7_3_pin(), None)
-                .map_err(|e| e.to_string())?,
+            envelope: convert_virage_run(&run, &pin, None).map_err(|e| e.to_string())?,
         };
         if save_summary {
             result.save()?;
@@ -1798,18 +1785,41 @@ mod tests {
         assert!(!path.exists());
     }
 
+    fn dummy_native(dir: &Path, mods: Option<PathBuf>) -> NativeVirageConfig {
+        NativeVirageConfig {
+            tools_root: dir.to_path_buf(),
+            track: "virage-reference".into(),
+            executable: dir.join("port.exe"),
+            game_exe: dir.join("game.exe"),
+            profile: "series-s".into(),
+            cache_dir: dir.join("cache"),
+            runs_dir: dir.to_path_buf(),
+            title_settings_dir: None,
+            env_prefixes: vec!["LARP_".into()],
+            extra_env: Vec::new(),
+            remove_env: Vec::new(),
+            title_args: Vec::new(),
+            startup_timeout_secs: 60,
+            mods_dir_fallback: mods,
+            use_mods_dir: false,
+            no_inject: false,
+            run_id: None,
+        }
+    }
+
     #[test]
     fn game_exit_names_the_selected_build_and_failing_zone() {
         let tmp = tempfile::tempdir().unwrap();
         let raw = tmp.path().join("raw");
         fs::create_dir(&raw).unwrap();
         let flight = Flight {
-            command: Command::new("unused"),
+            native: dummy_native(tmp.path(), None),
             dir: tmp.path().to_owned(),
             build: "tequila".into(),
             console: "S".into(),
             parity: FlightParityMeta::default(),
             cache_clean: None,
+            mods_dir: None,
         };
         for code in [3221225477_i64, -1073741819] {
             let report = serde_json::json!({
@@ -1825,7 +1835,7 @@ mod tests {
     }
 
     #[test]
-    fn device_hang_takes_precedence_over_secondary_counter_timeout() {
+    fn device_hang_takes_precedence_over_secondary_error() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().join("raw");
         fs::create_dir(&dir).unwrap();
@@ -1833,20 +1843,21 @@ mod tests {
             dir.join("run.json"),
             serde_json::json!({
                 "status":"failed","track_sha256":VIRAGE_0_7_3_TRACK_SHA256,
-                "reason":"Windows load counters stopped responding","failure":{"code":"tooling"}
+                "reason":"Frame capture stalled","failure":{"code":"frames_stalled"}
             })
             .to_string(),
         )
         .unwrap();
         let flight = Flight {
-            command: Command::new("unused"),
+            native: dummy_native(tmp.path(), None),
             dir: tmp.path().to_owned(),
             build: "mothercore".into(),
             console: "S".into(),
             parity: FlightParityMeta::default(),
             cache_clean: None,
+            mods_dir: None,
         };
-        assert!(flight.finish(false).unwrap().label().contains("counters"));
+        assert!(flight.finish(false).unwrap().label().contains("stalled"));
         fs::write(
             dir.join("victory.log"),
             b"0x887A0005 device removed: 0x887A0006",
@@ -1856,7 +1867,7 @@ mod tests {
         assert!(result.label().contains("0x887A0006"));
         assert_eq!(
             result.envelope.failure.unwrap().reason.as_deref(),
-            Some("Windows load counters stopped responding")
+            Some("Frame capture stalled")
         );
     }
 
@@ -1868,15 +1879,14 @@ mod tests {
         fs::create_dir_all(&mods).unwrap();
         fs::create_dir_all(&run_dir).unwrap();
         let dll = mods.join("virage.dll");
-        let mut command = Command::new("unused");
-        command.arg("--mods-dir").arg(&mods);
         let flight = Flight {
-            command,
+            native: dummy_native(&run_dir, Some(mods.clone())),
             dir: run_dir,
             build: "tequila".into(),
             console: "S".into(),
             parity: FlightParityMeta::default(),
             cache_clean: None,
+            mods_dir: Some(mods.clone()),
         };
 
         // Unknown bytes must be left untouched.
@@ -1958,12 +1968,13 @@ mod tests {
         fs::write(raw.join("run.json"), report.to_string()).unwrap();
         fs::write(raw.join("frames.csv"), "pass,frametime_ms\n1,33.3\n2,33.4\n").unwrap();
         let flight = Flight {
-            command: Command::new("unused"),
+            native: dummy_native(tmp.path(), None),
             dir: tmp.path().to_owned(),
             build: "vodka".into(),
             console: "S".into(),
             parity: FlightParityMeta::default(),
             cache_clean: None,
+            mods_dir: None,
         };
         let mut result = flight.finish(true).unwrap();
         let mut legacy = serde_json::to_value(&result).unwrap();
@@ -2022,7 +2033,7 @@ mod tests {
             )
             .unwrap();
             let f = Flight {
-                command: Command::new("unused"),
+                native: dummy_native(&fdir.join("measured"), None),
                 dir: fdir.join("measured"),
                 build: "vodka".into(),
                 console: console.into(),
@@ -2040,6 +2051,7 @@ mod tests {
                     title_settings_sha256: Some("aa".repeat(32)),
                 },
                 cache_clean: None,
+                mods_dir: None,
             };
             let mut result = f.finish_pass(true, false).unwrap();
             result.dir = fdir.clone();

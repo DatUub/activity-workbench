@@ -1,8 +1,8 @@
 [package]
 name = "workbench-cli"
-version = "0.1.0"
+version = "0.11.0"
 edition = "2021"
-description = "activity-workbench-cli binary: scrub, scan, draft build/list, status, hw-probe, pack-7z, run."
+description = "activity-workbench-cli binary: scrub, scan, draft build/list, status, hw-probe, pack-7z, flight, build."
 license = "GPL-3.0-or-later"
 
 [[bin]]

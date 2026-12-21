@@ -1661,7 +1661,7 @@ fn collect_exe_candidates(dir: &Path, system: &BuildSystem) -> Vec<PathBuf> {
 
 fn is_excluded_exe_stem(stem: &str) -> bool {
     let s = stem.to_ascii_lowercase();
-    const SUBSTRINGS: [&str; 16] = [
+    const SUBSTRINGS: [&str; 18] = [
         "launcher",
         "setup",
         "updater",
@@ -1678,8 +1678,16 @@ fn is_excluded_exe_stem(stem: &str) -> bool {
         "gimzzylarp",
         "vesperlauncher",
         "larpneo",
+        "shadder",
+        "revive",
     ];
-    if SUBSTRINGS.iter().any(|t| s.contains(t)) {
+    if SUBSTRINGS.iter().any(|t| {
+        if *t == "shadder" || *t == "revive" {
+            s == *t
+        } else {
+            s.contains(t)
+        }
+    }) {
         return true;
     }
     let tokens: Vec<&str> = s

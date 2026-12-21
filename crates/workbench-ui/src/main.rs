@@ -18,9 +18,9 @@ mod workspace;
 use run_queue::{Phase, QueueAction, RunQueue};
 
 use std::collections::{BTreeSet, VecDeque};
-use std::io::{BufRead, BufReader, Cursor, Read, Write};
+use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Once, OnceLock};
 
@@ -38,10 +38,7 @@ use workbench_core::drafts::{
 };
 use workbench_core::gate_receipt::{display_status, GateEntryView, GATE_MANUAL_REVIEW_NOTE};
 use workbench_core::runs::{list_gate_runs, load_gate_run, GateRunListing, LoadedGateRun};
-use workbench_core::settings::{
-    Settings, DEFAULT_IDLE_TIMEOUT_SEC, DEFAULT_MAX_BACKGROUND_CPU_PCT,
-    DEFAULT_MAX_BACKGROUND_GPU_PCT,
-};
+use workbench_core::settings::Settings;
 use workbench_core::telemetry::HwProbeSnapshot;
 use workbench_core::updates::{
     fetch_latest_release, is_newer_version, launch_staged_update, stage_in_place_update,
@@ -91,7 +88,6 @@ enum SettingToggle {
     Screenshots,
     AutoSend,
     GithubUpdates,
-    IdlePreflight,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -158,7 +154,6 @@ enum Message {
     BatchSent(String),
     DraftDeleted(String, Result<bool, String>),
     DirtySendResult(Result<String, String>),
-    FairBenchFinished(bool, String, Option<String>, FairBenchRunTail),
     Queue(QueueAction),
     RunAbortResult(Result<String, String>),
     ExternalLinkResult(Result<String, String>),
@@ -199,9 +194,6 @@ enum Message {
     ApiBaseUrlChanged(String),
     DeviceLabelChanged(String),
     KitPathOverrideChanged(String),
-    MaxBackgroundCpuPctChanged(String),
-    MaxBackgroundGpuPctChanged(String),
-    IdleTimeoutSecChanged(String),
     BrowseKitPath,
     FairbenchExeChanged(String),
     FairbenchConsoleChanged(String),
@@ -214,8 +206,6 @@ enum Message {
     CrashedChanged(bool),
     ClearBuildExpiry,
     UseAssignment(RunSpec),
-    #[allow(dead_code)]
-    LaunchFairBench,
     AbortFairBench,
     BuildDraft,
     SelectDraft(String),
@@ -542,207 +532,6 @@ fn parse_run_code(name: &str) -> Option<(String, Option<String>)> {
     Some((code, console))
 }
 
-/// Parse a `FAIRBENCH_ZIP=<path>` marker from one runner stdout line.
-/// The runner prints this only for a delivered (scrubbed) result ZIP,
-/// including crashed-run result ZIPs. Trailing joined-tail separators
-/// (`" | "`) and surrounding quotes are stripped; paths with spaces are
-/// kept whole.
-fn parse_fairbench_zip_line(line: &str) -> Option<String> {
-    let pos = line.find("FAIRBENCH_ZIP=")?;
-    let rest = &line[pos + "FAIRBENCH_ZIP=".len()..];
-    let rest = rest.split(" | ").next().unwrap_or(rest).trim();
-    let rest = rest.trim_matches(|c| c == '"' || c == '\'').trim();
-    if rest.is_empty() {
-        None
-    } else {
-        Some(rest.to_string())
-    }
-}
-
-/// Last `FAIRBENCH_ZIP=` value among `lines`, if any (the final delivery
-/// line is authoritative when a runner prints more than one).
-fn scan_fairbench_zip<'a>(lines: impl Iterator<Item = &'a str>) -> Option<String> {
-    lines.filter_map(parse_fairbench_zip_line).last()
-}
-
-/// One live telemetry sample parsed from a runner stdout line. Fields are
-/// optional because the kit emits partial lines: `Telemetry fps=N` (no
-/// vram yet), `Telemetry fps=N vram=N MB`, and
-/// `In world after Xs (draws=N, fps=N)` (no vram).
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-struct LiveTelemetrySample {
-    fps: Option<f64>,
-    vram_mb: Option<f64>,
-    draws: Option<u64>,
-    in_world_secs: Option<f64>,
-}
-
-impl LiveTelemetrySample {
-    fn has_any(&self) -> bool {
-        self.fps.is_some()
-            || self.vram_mb.is_some()
-            || self.draws.is_some()
-            || self.in_world_secs.is_some()
-    }
-
-    /// Merge a newer partial sample: fields present in `other` overwrite,
-    /// fields absent in `other` keep their last known value.
-    fn merge(&mut self, other: LiveTelemetrySample) {
-        if other.fps.is_some() {
-            self.fps = other.fps;
-        }
-        if other.vram_mb.is_some() {
-            self.vram_mb = other.vram_mb;
-        }
-        if other.draws.is_some() {
-            self.draws = other.draws;
-        }
-        if other.in_world_secs.is_some() {
-            self.in_world_secs = other.in_world_secs;
-        }
-    }
-}
-
-fn fmt_telemetry_number(v: f64) -> String {
-    if v.is_finite() && v.fract() == 0.0 && v.abs() < 9.0e15 {
-        format!("{}", v as i64)
-    } else {
-        format!("{v:.2}")
-            .trim_end_matches('0')
-            .trim_end_matches('.')
-            .to_string()
-    }
-}
-
-/// Compact status text for the runner card, e.g.
-/// `fps=144 vram=8123 MB draws=4521`. Absent fields are omitted, so an
-/// empty sample formats to an empty string (callers check `has_any`).
-fn live_telemetry_line(sample: &LiveTelemetrySample) -> String {
-    let mut parts: Vec<String> = Vec::new();
-    if let Some(fps) = sample.fps {
-        parts.push(format!("fps={}", fmt_telemetry_number(fps)));
-    }
-    if let Some(vram_mb) = sample.vram_mb {
-        parts.push(format!("vram={} MB", fmt_telemetry_number(vram_mb)));
-    }
-    if let Some(draws) = sample.draws {
-        parts.push(format!("draws={draws}"));
-    }
-    parts.join(" ")
-}
-
-/// Terminal/live markers accumulated from the runner stdout loop and
-/// delivered with `FairBenchFinished` (the same authoritative-tail
-/// pattern as `FAIRBENCH_ZIP=`): the last telemetry sample merged over
-/// the whole run, plus the last scrub-failed / cancelled marker values.
-#[derive(Debug, Clone, Default, PartialEq)]
-struct FairBenchRunTail {
-    telemetry: LiveTelemetrySample,
-    scrub_failed: Option<String>,
-    cancelled: Option<String>,
-}
-
-impl FairBenchRunTail {
-    fn apply(&mut self, event: FairBenchLineEvent) {
-        match event {
-            FairBenchLineEvent::Telemetry(sample) => self.telemetry.merge(sample),
-            FairBenchLineEvent::ScrubFailed(run_id) => self.scrub_failed = Some(run_id),
-            FairBenchLineEvent::Cancelled(dir) => self.cancelled = Some(dir),
-        }
-    }
-}
-
-/// Value after a `MARKER=` prefix on one runner line. Mirrors the
-/// `FAIRBENCH_ZIP=` trimming: joined-tail separators (`" | "`) and
-/// surrounding quotes are stripped. With `first_token` the value ends
-/// at the first whitespace (run ids); otherwise the whole rest is kept
-/// because directory paths may contain spaces.
-fn parse_marker_value(line: &str, marker: &str, first_token: bool) -> Option<String> {
-    let pos = line.find(marker)?;
-    let rest = &line[pos + marker.len()..];
-    let rest = rest.split(" | ").next().unwrap_or(rest).trim();
-    let rest = if first_token {
-        rest.split_whitespace().next().unwrap_or("")
-    } else {
-        rest
-    };
-    let rest = rest.trim_matches(|c| c == '"' || c == '\'').trim();
-    if rest.is_empty() {
-        None
-    } else {
-        Some(rest.to_string())
-    }
-}
-
-/// Numeric value following `key=` at a token boundary (start of line or
-/// preceded by whitespace, `(` or `,`), so substrings like `xfps=` do
-/// not count. Thousands separators (`,`) in the value are ignored.
-/// Returns `None` when the key is absent or its value is not numeric.
-fn parse_number_after_key(line: &str, key: &str) -> Option<f64> {
-    let bytes = line.as_bytes();
-    let mut search_from = 0usize;
-    while let Some(rel) = line[search_from..].find(key) {
-        let pos = search_from + rel;
-        let boundary = pos == 0 || matches!(bytes[pos - 1], b' ' | b'\t' | b'(' | b',');
-        if boundary {
-            let rest = &line[pos + key.len()..];
-            let token: String = rest
-                .chars()
-                .take_while(|c| c.is_ascii_digit() || *c == '.' || *c == '-' || *c == ',')
-                .filter(|c| *c != ',')
-                .collect();
-            return token.parse::<f64>().ok().filter(|v| v.is_finite());
-        }
-        search_from = pos + key.len();
-    }
-    None
-}
-
-fn parse_in_world_secs(line: &str) -> Option<f64> {
-    let pos = line.find("In world after ")?;
-    let rest = &line[pos + "In world after ".len()..];
-    let token: String = rest
-        .chars()
-        .take_while(|c| c.is_ascii_digit() || *c == '.' || *c == ',')
-        .filter(|c| *c != ',')
-        .collect();
-    token.parse::<f64>().ok().filter(|v| v.is_finite())
-}
-
-#[derive(Debug, Clone, PartialEq)]
-enum FairBenchLineEvent {
-    Telemetry(LiveTelemetrySample),
-    ScrubFailed(String),
-    Cancelled(String),
-}
-
-/// Parse one runner stdout line into a live/terminal event, if any.
-/// Terminal markers (`FAIRBENCH_SCRUB_FAILED=<runId>`,
-/// `FAIRBENCH_CANCELLED=<dir>`) win over telemetry on the same line.
-/// A telemetry event requires an `fps=` or `vram=` value; the
-/// `In world after Xs (draws=N, fps=N)` line qualifies via its `fps=`.
-fn parse_fairbench_line(line: &str) -> Option<FairBenchLineEvent> {
-    if let Some(run_id) = parse_marker_value(line, "FAIRBENCH_SCRUB_FAILED=", true) {
-        return Some(FairBenchLineEvent::ScrubFailed(run_id));
-    }
-    if let Some(dir) = parse_marker_value(line, "FAIRBENCH_CANCELLED=", false) {
-        return Some(FairBenchLineEvent::Cancelled(dir));
-    }
-    let sample = LiveTelemetrySample {
-        fps: parse_number_after_key(line, "fps="),
-        vram_mb: parse_number_after_key(line, "vram="),
-        draws: parse_number_after_key(line, "draws=")
-            .filter(|v| *v >= 0.0)
-            .map(|v| v as u64),
-        in_world_secs: parse_in_world_secs(line),
-    };
-    if sample.fps.is_some() || sample.vram_mb.is_some() {
-        Some(FairBenchLineEvent::Telemetry(sample))
-    } else {
-        None
-    }
-}
-
 /// Console letter for a FairBench launch profile (`series-s`/`series-x`).
 fn console_from_fairbench_profile(profile: &str) -> Option<String> {
     match profile.trim().to_ascii_lowercase().as_str() {
@@ -922,127 +711,6 @@ fn resolve_fairbench_launch_profile(
         run_code,
         dropdown_console,
     ))
-}
-
-/// Upper bounds mirroring the kit script's `ValidateRange` attributes
-/// (`-MaxBackgroundCpuPct`/`-MaxBackgroundGpuPct` 0-100,
-/// `-IdleTimeoutSec` 0-3600).
-const MAX_IDLE_PCT: f64 = 100.0;
-const MAX_IDLE_TIMEOUT_SEC: u32 = 3600;
-
-/// Format a background-load percent for a text field or a launch arg
-/// (`15.0` -> `"15"`, `12.5` -> `"12.5"`).
-fn format_idle_pct(value: f64) -> String {
-    value.to_string()
-}
-
-/// Clamp a background-load percent into the kit script's 0-100 range.
-/// Non-finite values (only reachable via a hand-edited settings file)
-/// fall back to the supplied kit default.
-fn clamp_idle_pct(value: f64, default: f64) -> f64 {
-    if value.is_finite() {
-        value.clamp(0.0, MAX_IDLE_PCT)
-    } else {
-        default
-    }
-}
-
-/// Parse a percent text field; `None` keeps the last valid setting.
-fn parse_idle_pct(text: &str) -> Option<f64> {
-    let value: f64 = text.trim().parse().ok()?;
-    if value.is_finite() {
-        Some(value.clamp(0.0, MAX_IDLE_PCT))
-    } else {
-        None
-    }
-}
-
-/// Parse the idle-timeout seconds text field (clamped to the kit
-/// script's 0-3600 range); `None` keeps the last valid setting.
-fn parse_idle_timeout_sec(text: &str) -> Option<u32> {
-    let value: u32 = text.trim().parse().ok()?;
-    Some(value.min(MAX_IDLE_TIMEOUT_SEC))
-}
-
-/// Idle-preflight arguments for `run_fairbench.ps1`. Following the
-/// existing always-explicit `-ExePath`/`-Profile` style only for the
-/// mandatory pair, the optional idle settings are passed only when
-/// they differ from the kit defaults (on, CPU 15%, GPU 20%, 120s), so
-/// a default launch stays byte-identical for older kit copies.
-/// Disabling passes the canonical `-NoIdlePreflight` opt-out.
-fn idle_preflight_launch_args(settings: &Settings) -> Vec<String> {
-    let mut args = Vec::new();
-    if !settings.idle_preflight {
-        args.push("-NoIdlePreflight".to_string());
-    }
-    let cpu_pct = clamp_idle_pct(
-        settings.max_background_cpu_pct,
-        DEFAULT_MAX_BACKGROUND_CPU_PCT,
-    );
-    if cpu_pct != DEFAULT_MAX_BACKGROUND_CPU_PCT {
-        args.push("-MaxBackgroundCpuPct".to_string());
-        args.push(format_idle_pct(cpu_pct));
-    }
-    let gpu_pct = clamp_idle_pct(
-        settings.max_background_gpu_pct,
-        DEFAULT_MAX_BACKGROUND_GPU_PCT,
-    );
-    if gpu_pct != DEFAULT_MAX_BACKGROUND_GPU_PCT {
-        args.push("-MaxBackgroundGpuPct".to_string());
-        args.push(format_idle_pct(gpu_pct));
-    }
-    let timeout_sec = settings.idle_timeout_sec.min(MAX_IDLE_TIMEOUT_SEC);
-    if timeout_sec != DEFAULT_IDLE_TIMEOUT_SEC {
-        args.push("-IdleTimeoutSec".to_string());
-        args.push(timeout_sec.to_string());
-    }
-    args
-}
-
-/// Full PowerShell argument tail for a FairBench launch:
-/// `-ExecutionPolicy Bypass -File <script> -ExePath <exe>
-/// -Profile <profile>` plus any non-default idle-preflight args.
-fn fairbench_launch_args(
-    script: &Path,
-    exe: &str,
-    profile: &str,
-    settings: &Settings,
-) -> Vec<String> {
-    let mut args = vec![
-        "-ExecutionPolicy".to_string(),
-        "Bypass".to_string(),
-        "-File".to_string(),
-        script.display().to_string(),
-        "-ExePath".to_string(),
-        exe.to_string(),
-        "-Profile".to_string(),
-        profile.to_string(),
-    ];
-    args.extend(idle_preflight_launch_args(settings));
-    args
-}
-
-fn launch_args_for_run(
-    script: &Path,
-    exe: &str,
-    profile: &str,
-    settings: &Settings,
-    code: &str,
-) -> Vec<String> {
-    let mut args = fairbench_launch_args(script, exe, profile, settings);
-    args.extend(["-GameExe".into(), settings.game_exe.trim().to_string()]);
-    if !code.is_empty() {
-        args.extend(["-RunCode".into(), code.to_string()]);
-    }
-    args.push(
-        if settings.send_screenshots {
-            "-IncludeScreenshotsInZip"
-        } else {
-            "-NoScreenshots"
-        }
-        .into(),
-    );
-    args
 }
 
 // FairBench names a cancelled folder with a run ID. The code and profile
@@ -1551,9 +1219,6 @@ struct AppState {
     selected_file: Option<String>,
     active_ops: BTreeSet<String>,
     active_run: Option<ActiveRunState>,
-    /// Last merged FairBench telemetry sample (live while a run is
-    /// active, kept afterwards as the last observed sample).
-    fairbench_live_telemetry: Option<LiveTelemetrySample>,
     fairbench_pid: Arc<Mutex<Option<u32>>>,
     fairbench_log_buffer: Arc<Mutex<VecDeque<String>>>,
     log_lines: VecDeque<String>,
@@ -1571,9 +1236,6 @@ struct AppState {
     update_progress_buffer: Arc<Mutex<VecDeque<String>>>,
     now_unix: i64,
     kit_path_override_text: String,
-    idle_cpu_text: String,
-    idle_gpu_text: String,
-    idle_timeout_text: String,
 }
 
 impl AppState {
@@ -1588,9 +1250,6 @@ impl AppState {
         let (settings, settings_warning) = Settings::load_from_with_warning(&settings_path);
         let queue = DraftQueue::new(DraftQueue::default_dir());
         let kit_override_text = settings.kit_path_override.clone().unwrap_or_default();
-        let idle_cpu_text = format_idle_pct(settings.max_background_cpu_pct);
-        let idle_gpu_text = format_idle_pct(settings.max_background_gpu_pct);
-        let idle_timeout_text = settings.idle_timeout_sec.to_string();
         let mut state = Self {
             active_tab: Tab::AssignmentsRun,
             palette_open: false,
@@ -1644,7 +1303,6 @@ impl AppState {
             selected_file: None,
             active_ops: BTreeSet::new(),
             active_run: None,
-            fairbench_live_telemetry: None,
             fairbench_pid: Arc::new(Mutex::new(None)),
             fairbench_log_buffer: Arc::new(Mutex::new(VecDeque::new())),
             log_lines: VecDeque::new(),
@@ -1657,9 +1315,6 @@ impl AppState {
             update_progress_buffer: Arc::new(Mutex::new(VecDeque::new())),
             now_unix: chrono::Utc::now().timestamp(),
             kit_path_override_text: kit_override_text,
-            idle_cpu_text,
-            idle_gpu_text,
-            idle_timeout_text,
         };
         // Fresh latest-session file for this launch; a failure here
         // surfaces through the warn-once path on the startup append.
@@ -1791,15 +1446,6 @@ impl AppState {
             Err(_) => Vec::new(),
         };
         for line in lines {
-            // Live telemetry updates UI state as lines drain (the 1s
-            // tick while a run is active). Terminal markers are handled
-            // authoritatively from the launch task's tail at finish
-            // (same pattern as FAIRBENCH_ZIP=), not toasted here.
-            if let Some(FairBenchLineEvent::Telemetry(sample)) = parse_fairbench_line(&line) {
-                self.fairbench_live_telemetry
-                    .get_or_insert_with(Default::default)
-                    .merge(sample);
-            }
             if self.camera.active && !line.trim().is_empty() {
                 self.camera.observe(&line);
             }
@@ -2411,206 +2057,6 @@ impl AppState {
         )
     }
 
-    fn launch_fairbench_task(&mut self) -> Task<Message> {
-        if self.active_run.is_some() {
-            return Task::none();
-        }
-        if let Some(issue) = self.manual_issue() {
-            if self.runner.busy() {
-                return self.pause_run(issue);
-            }
-            self.log(ToastKind::Warning, issue);
-            return Task::none();
-        }
-        self.runner.aborting = false;
-        let exe = self.fairbench_exe.trim().to_string();
-        if !Path::new(&exe).exists() {
-            self.log(ToastKind::Error, format!("executable not found: {exe}"));
-            return Task::none();
-        }
-        let kit_path = match self.effective_kit_path() {
-            Some(k) => k,
-            None => {
-                self.log(
-                    ToastKind::Error,
-                    "FairBench kit not found; set a kit path override in Settings",
-                );
-                return Task::none();
-            }
-        };
-        // A single-console claim matching the loaded run code forces
-        // the launch profile regardless of the dropdown; a both/no
-        // claim leaves the dropdown (normalized) in charge.
-        let dropdown_console = normalized_console_or_s(&self.fairbench_console);
-        let profile =
-            resolve_fairbench_launch_profile(&self.assignments, &self.run_code, &dropdown_console);
-        if let Some(forced) = self.forced_runner_console() {
-            if forced != dropdown_console {
-                self.log(
-                    ToastKind::Warning,
-                    format!(
-                        "runner console forced by claim {}: launching {forced} ({profile}) \
-                         instead of dropdown {dropdown_console}",
-                        self.run_code.trim()
-                    ),
-                );
-            }
-            self.fairbench_console = forced.clone();
-            self.console_choice = forced;
-        }
-        if let Ok(mut slot) = self.fairbench_pid.lock() {
-            *slot = None;
-        }
-        if let Ok(mut buf) = self.fairbench_log_buffer.lock() {
-            buf.clear();
-        }
-        self.fairbench_live_telemetry = None;
-        self.active_ops.insert("fairbench".to_string());
-        let code = self.run_code.trim().to_ascii_uppercase();
-        self.active_run = Some(ActiveRunState {
-            code: code.clone(),
-            expires_at: self.build_expires_at,
-            auto_send: self.settings.auto_send_runs,
-            screenshots: self.settings.send_screenshots,
-            exe: exe.clone(),
-            profile: profile.to_string(),
-            started_at: now_hms(),
-            pid: None,
-        });
-        let script = kit_path.join("run_fairbench.ps1");
-        let settings = self.settings.clone();
-        let home = self.builds_base_dir.clone();
-        let profile = profile.to_string();
-        self.camera.cancel = Default::default();
-        let cancel = self.camera.cancel.clone();
-        let log_buffer = self.fairbench_log_buffer.clone();
-        let pid_slot = self.fairbench_pid.clone();
-        Task::perform(
-            blocking(
-                move || -> Result<(bool, String, Option<String>, FairBenchRunTail), String> {
-                    let game = Path::new(settings.game_exe.trim());
-                    let check = |path: &Path| workbench_core::runtime::check_run_folders(
-                        game, path, !code.is_empty(), &mut |line| push_shared_line(&log_buffer, line),
-                    );
-                    check(Path::new(&exe))?;
-                    let staged = workbench_core::runtime::prepare_build_runtime(
-                        &home,
-                        Path::new(&exe),
-                        settings.tool_downloads_enabled(),
-                        &mut |line| push_shared_line(&log_buffer, line),
-                    )?;
-                    if staged != Path::new(&exe) {
-                        check(&staged)?;
-                    }
-                    let launch_args = launch_args_for_run(
-                        &script,
-                        &staged.to_string_lossy(),
-                        &profile,
-                        &settings,
-                        &code,
-                    );
-                    if cancel.load(std::sync::atomic::Ordering::SeqCst) {
-                        return Err("Stopped during preparation".into());
-                    }
-                    let mut command = Command::new("powershell.exe");
-                    #[cfg(windows)]
-                    {
-                        use std::os::windows::process::CommandExt;
-                        command.creation_flags(0x08000000);
-                    }
-                    let mut pid_guard = pid_slot.lock().map_err(|_| "Runner lock unavailable")?;
-                    if cancel.load(std::sync::atomic::Ordering::SeqCst) {
-                        return Err("Stopped during preparation".into());
-                    }
-                    let spawned = command
-                        .args(["-NoProfile", "-NonInteractive"])
-                        // A PowerShell 7 parent can export incompatible modules to
-                        // Windows PowerShell 5.1, hiding built-ins such as Get-FileHash.
-                        // Let powershell.exe initialize its own module search path.
-                        .env_remove("PSModulePath")
-                        .env_remove("BENCH_RUN_CODE")
-                        // Mothercore reports G1-G4 at INFO. A parent's RUST_LOG=warn
-                        // otherwise turns completed runs into missing-evidence holds.
-                        .env_remove("RUST_LOG")
-                        .args(&launch_args)
-                        .stdout(Stdio::piped())
-                        .stderr(Stdio::piped())
-                        .spawn();
-                    let mut child = match spawned {
-                        Ok(c) => c,
-                        Err(e) => {
-                            return Ok((
-                                false,
-                                format!("FairBench launch failed: {e}"),
-                                None,
-                                FairBenchRunTail::default(),
-                            ))
-                        }
-                    };
-                    *pid_guard = Some(child.id());
-                    drop(pid_guard);
-                    if let Some(stderr) = child.stderr.take() {
-                        let buf = log_buffer.clone();
-                        std::thread::spawn(move || {
-                            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-                                push_shared_line(&buf, line);
-                            }
-                        });
-                    }
-                    let mut tail: Vec<String> = Vec::new();
-                    let mut fairbench_zip: Option<String> = None;
-                    let mut run_tail = FairBenchRunTail::default();
-                    if let Some(stdout) = child.stdout.take() {
-                        for line in BufReader::new(stdout).lines() {
-                            match line {
-                                Ok(l) => {
-                                    if let Some(zip) = parse_fairbench_zip_line(&l) {
-                                        fairbench_zip = Some(zip);
-                                    }
-                                    if let Some(event) = parse_fairbench_line(&l) {
-                                        run_tail.apply(event);
-                                    }
-                                    if !l.trim().is_empty() {
-                                        tail.push(l.clone());
-                                        if tail.len() > 40 {
-                                            tail.remove(0);
-                                        }
-                                    }
-                                    push_shared_line(&log_buffer, l);
-                                }
-                                Err(_) => break,
-                            }
-                        }
-                    }
-                    match child.wait() {
-                        Ok(status) => Ok((
-                            status.success(),
-                            format!(
-                                "FairBench finished (exit {:?}): {}",
-                                status.code(),
-                                tail.join(" | ")
-                            ),
-                            fairbench_zip,
-                            run_tail,
-                        )),
-                        Err(e) => Ok((
-                            false,
-                            format!("FairBench wait failed: {e}"),
-                            fairbench_zip,
-                            run_tail,
-                        )),
-                    }
-                },
-            ),
-            |r: Result<(bool, String, Option<String>, FairBenchRunTail), String>| match r {
-                Ok((ok, text, zip, run_tail)) => {
-                    Message::FairBenchFinished(ok, text, zip, run_tail)
-                }
-                Err(e) => Message::FairBenchFinished(false, e, None, FairBenchRunTail::default()),
-            },
-        )
-    }
-
     fn abort_fairbench_task(&mut self) -> Task<Message> {
         self.camera.cancel.store(true, Ordering::SeqCst);
         self.camera.pending_consoles.clear();
@@ -2938,7 +2384,7 @@ impl AppState {
         if (self.active_ops.contains("pair") || self.active_ops.contains("unlink"))
             && matches!(
                 &message,
-                Message::LaunchFairBench | Message::SendDraft(_) | Message::BatchSendPending
+                Message::SendDraft(_) | Message::BatchSendPending
             )
         {
             return Task::none();
@@ -2949,7 +2395,6 @@ impl AppState {
                 Message::UseAssignment(_)
                     | Message::RunCodeChanged(_)
                     | Message::SiteBuildSelected(_)
-                    | Message::LaunchFairBench
                     | Message::FairbenchExeChanged(_)
                     | Message::BrowseFairbenchExe
                     | Message::CloneAndBuildClicked
@@ -3362,69 +2807,6 @@ impl AppState {
                     }
                 }
             }
-            Message::FairBenchFinished(ok, text, zip_hint, run_tail) => {
-                self.active_ops.remove("fairbench");
-                let Some(run) = self.active_run.take() else {
-                    return Task::none();
-                };
-                if let Ok(mut slot) = self.fairbench_pid.lock() {
-                    *slot = None;
-                }
-                self.drain_fairbench_log();
-                if run_tail.telemetry.has_any() {
-                    self.fairbench_live_telemetry
-                        .get_or_insert_with(Default::default)
-                        .merge(run_tail.telemetry);
-                }
-                self.push_log_line(text.clone());
-                let queued = self.runner.phase == Phase::Running;
-                self.gate_runs_loaded = false;
-                // Never search previous log lines or pick the first same-console claim.
-                let zip = zip_hint
-                    .filter(|z| !z.is_empty())
-                    .or_else(|| scan_fairbench_zip(text.split(" | ")));
-                let failure = if self.runner.aborting || run_tail.cancelled.is_some() {
-                    Some("Run stopped. No result was submitted.".to_string())
-                } else if run_tail.scrub_failed.is_some() {
-                    Some("Scrubbing failed. Nothing was submitted.".into())
-                } else if !ok {
-                    Some(format!(
-                        "FairBench failed. {}",
-                        truncate_status_line(&text, 150)
-                    ))
-                } else if !zip.as_ref().is_some_and(|p| Path::new(p).is_file()) {
-                    Some("FairBench did not deliver a result ZIP. Check the activity log.".into())
-                } else {
-                    None
-                };
-                self.runner.aborting = false;
-                if let Some(reason) = failure {
-                    if queued {
-                        return self.pause_run(reason);
-                    }
-                    self.log(ToastKind::Error, reason);
-                    return Task::none();
-                }
-                let zip = zip.unwrap();
-                self.input_path = zip.clone();
-                self.console_choice =
-                    console_from_fairbench_profile(&run.profile).unwrap_or_else(|| "S".into());
-                self.run_code = run.code.clone();
-                self.build_expires_at = run.expires_at;
-                self.crashed = false;
-                if run.code.is_empty() {
-                    self.active_tab = Tab::Gates;
-                    self.log(
-                        ToastKind::Success,
-                        format!("Local run complete. Results loaded; scrubbed ZIP: {zip}"),
-                    );
-                    return self.refresh_gate_runs_task();
-                }
-                if queued {
-                    self.runner.phase = Phase::Saving;
-                }
-                self.save_result(run, zip)
-            }
             Message::RunAbortResult(result) => match result {
                 Ok(text) => {
                     self.log(ToastKind::Info, text);
@@ -3697,7 +3079,6 @@ impl AppState {
                     SettingToggle::Screenshots => self.settings.send_screenshots = v,
                     SettingToggle::AutoSend => self.settings.auto_send_runs = v,
                     SettingToggle::GithubUpdates => self.settings.check_github_updates = v,
-                    SettingToggle::IdlePreflight => self.settings.idle_preflight = v,
                 }
                 self.save_settings();
                 if which == SettingToggle::Connect && v {
@@ -3756,30 +3137,6 @@ impl AppState {
                 self.kit_path_override_text = v.clone();
                 self.settings.kit_path_override = Some(v);
                 self.save_settings();
-                Task::none()
-            }
-            Message::MaxBackgroundCpuPctChanged(v) => {
-                self.idle_cpu_text = v.clone();
-                if let Some(pct) = parse_idle_pct(&v) {
-                    self.settings.max_background_cpu_pct = pct;
-                    self.save_settings();
-                }
-                Task::none()
-            }
-            Message::MaxBackgroundGpuPctChanged(v) => {
-                self.idle_gpu_text = v.clone();
-                if let Some(pct) = parse_idle_pct(&v) {
-                    self.settings.max_background_gpu_pct = pct;
-                    self.save_settings();
-                }
-                Task::none()
-            }
-            Message::IdleTimeoutSecChanged(v) => {
-                self.idle_timeout_text = v.clone();
-                if let Some(secs) = parse_idle_timeout_sec(&v) {
-                    self.settings.idle_timeout_sec = secs;
-                    self.save_settings();
-                }
                 Task::none()
             }
             Message::BrowseKitPath => {
@@ -3919,7 +3276,6 @@ impl AppState {
                 // (ready-marker reuse / double-start guards inside).
                 self.maybe_start_build_for_spec(&spec)
             }
-            Message::LaunchFairBench => self.launch_fairbench_task(),
             Message::AbortFairBench => {
                 self.camera
                     .cancel
@@ -4459,11 +3815,6 @@ impl AppState {
             row![
                 self.downloads_control(),
                 space().width(Length::Fill),
-                checkbox(self.settings.idle_preflight)
-                    .label("Wait for idle CPU/GPU")
-                    .on_toggle(|v| Message::ToggleSetting(SettingToggle::IdlePreflight, v))
-                    .size(16)
-                    .text_size(13),
                 button("Preferences")
                     .padding([4, 9])
                     .on_press(Message::TabSelected(Tab::Settings)),
@@ -5273,35 +4624,6 @@ impl AppState {
         }
         col = col.push(update_row);
         col = col.push(text(format!("update check: {}", self.update_status_text)).size(12));
-        col = col.push(hrule());
-        col = col.push(text("FairBench idle preflight").size(16));
-        col = col.push(
-            toggler(self.settings.idle_preflight)
-                .label("Wait for idle CPU and GPU before starting a run")
-                .on_toggle(|v| Message::ToggleSetting(SettingToggle::IdlePreflight, v)),
-        );
-        col = col.push(
-            row![
-                text("Max background CPU %:"),
-                text_input("15", &self.idle_cpu_text)
-                    .on_input(Message::MaxBackgroundCpuPctChanged)
-                    .width(Length::Fixed(90.0)),
-                text("Max background GPU %:"),
-                text_input("20", &self.idle_gpu_text)
-                    .on_input(Message::MaxBackgroundGpuPctChanged)
-                    .width(Length::Fixed(90.0)),
-                text("Idle timeout sec:"),
-                text_input("120", &self.idle_timeout_text)
-                    .on_input(Message::IdleTimeoutSecChanged)
-                    .width(Length::Fixed(90.0)),
-            ]
-            .spacing(8),
-        );
-        col = col.push(
-            text("Kit defaults: CPU 15%, GPU 20%, timeout 120s. Non-default values are passed to run_fairbench.ps1 on launch and saved in settings.json.")
-                .size(12),
-        );
-        col = col.push(hrule());
         // Hardware probe card (privacy-clean snapshot, sent once on pairing).
         col = col.push(hrule());
         col = col.push(text("Hardware probe (hw-probe)").size(16));
@@ -5879,177 +5201,6 @@ mod tests {
             snapshot_commit: "abc".to_string(),
             expires_at: 4102444800,
         }
-    }
-
-    #[test]
-    fn parse_fairbench_zip_line_extracts_path_with_spaces() {
-        assert_eq!(
-            parse_fairbench_zip_line(r"FAIRBENCH_ZIP=C:\Users\A\One Drive\fairbench_run.zip")
-                .as_deref(),
-            Some(r"C:\Users\A\One Drive\fairbench_run.zip")
-        );
-        assert_eq!(
-            parse_fairbench_zip_line(r#"12:00:01 FAIRBENCH_ZIP="C:\runs\a.zip""#).as_deref(),
-            Some(r"C:\runs\a.zip")
-        );
-        assert_eq!(parse_fairbench_zip_line("no marker here"), None);
-        assert_eq!(parse_fairbench_zip_line("FAIRBENCH_ZIP=  "), None);
-        assert_eq!(
-            parse_fairbench_zip_line("FAIRBENCH_SCRUB_FAILED=run1"),
-            None
-        );
-    }
-
-    #[test]
-    fn scan_fairbench_zip_takes_last_marker() {
-        let lines = vec![
-            "noise".to_string(),
-            r"FAIRBENCH_ZIP=C:\runs\first.zip".to_string(),
-            r"FAIRBENCH_ZIP=C:\runs\final.zip".to_string(),
-        ];
-        assert_eq!(
-            scan_fairbench_zip(lines.iter().map(|s| s.as_str())).as_deref(),
-            Some(r"C:\runs\final.zip")
-        );
-        // Joined tail text is scanned segment-wise too.
-        let tail = r"FairBench finished (exit Some(0)): a | FAIRBENCH_ZIP=C:\runs\tail.zip | done";
-        assert_eq!(
-            scan_fairbench_zip(tail.split(" | ")).as_deref(),
-            Some(r"C:\runs\tail.zip")
-        );
-    }
-
-    #[test]
-    fn parse_fairbench_line_extracts_telemetry_samples() {
-        assert_eq!(
-            parse_fairbench_line("  Telemetry fps=144 vram=8123 MB"),
-            Some(FairBenchLineEvent::Telemetry(LiveTelemetrySample {
-                fps: Some(144.0),
-                vram_mb: Some(8123.0),
-                draws: None,
-                in_world_secs: None,
-            }))
-        );
-        // vram is absent until the collector reports it.
-        assert_eq!(
-            parse_fairbench_line("  Telemetry fps=60"),
-            Some(FairBenchLineEvent::Telemetry(LiveTelemetrySample {
-                fps: Some(60.0),
-                vram_mb: None,
-                draws: None,
-                in_world_secs: None,
-            }))
-        );
-        // Fractional fps and a timestamp prefix are accepted.
-        match parse_fairbench_line("12:00:01 Telemetry fps=59.94 vram=8123.5 MB") {
-            Some(FairBenchLineEvent::Telemetry(s)) => {
-                assert_eq!(s.fps, Some(59.94));
-                assert_eq!(s.vram_mb, Some(8123.5));
-            }
-            other => panic!("expected telemetry, got {other:?}"),
-        }
-        // The world-entry line carries draws and elapsed seconds.
-        assert_eq!(
-            parse_fairbench_line("  In world after 12.5s (draws=4521, fps=60)"),
-            Some(FairBenchLineEvent::Telemetry(LiveTelemetrySample {
-                fps: Some(60.0),
-                vram_mb: None,
-                draws: Some(4521),
-                in_world_secs: Some(12.5),
-            }))
-        );
-    }
-
-    #[test]
-    fn parse_fairbench_line_extracts_terminal_markers() {
-        assert_eq!(
-            parse_fairbench_line("FAIRBENCH_SCRUB_FAILED=run-2026-001"),
-            Some(FairBenchLineEvent::ScrubFailed("run-2026-001".to_string()))
-        );
-        // Prefixed / joined-tail scrub markers stop at the run id token.
-        assert_eq!(
-            parse_fairbench_line("12:00:01 FAIRBENCH_SCRUB_FAILED=run1 | tail"),
-            Some(FairBenchLineEvent::ScrubFailed("run1".to_string()))
-        );
-        // Cancelled directories may contain spaces and stay whole.
-        assert_eq!(
-            parse_fairbench_line(r"FAIRBENCH_CANCELLED=C:\Users\A\failed runs\run1"),
-            Some(FairBenchLineEvent::Cancelled(
-                r"C:\Users\A\failed runs\run1".to_string()
-            ))
-        );
-        assert_eq!(
-            parse_fairbench_line(r#"FAIRBENCH_CANCELLED="C:\runs\a""#),
-            Some(FairBenchLineEvent::Cancelled(r"C:\runs\a".to_string()))
-        );
-        assert_eq!(parse_fairbench_line("FAIRBENCH_SCRUB_FAILED="), None);
-        assert_eq!(parse_fairbench_line("FAIRBENCH_CANCELLED=  "), None);
-    }
-
-    #[test]
-    fn parse_fairbench_line_ignores_non_telemetry_lines() {
-        assert_eq!(parse_fairbench_line("no marker here"), None);
-        assert_eq!(parse_fairbench_line(r"FAIRBENCH_ZIP=C:\runs\a.zip"), None);
-        // Non-numeric fps and non-boundary `xfps=` do not count.
-        assert_eq!(parse_fairbench_line("Telemetry fps=abc"), None);
-        assert_eq!(parse_fairbench_line("xfps=60"), None);
-        // draws without fps/vram is not a telemetry event on its own.
-        assert_eq!(parse_fairbench_line("draws=4521"), None);
-    }
-
-    #[test]
-    fn live_telemetry_merge_keeps_last_values_and_formats() {
-        let mut sample = LiveTelemetrySample::default();
-        assert!(!sample.has_any());
-        assert_eq!(live_telemetry_line(&sample), "");
-        sample.merge(LiveTelemetrySample {
-            fps: Some(144.0),
-            vram_mb: Some(8123.0),
-            draws: None,
-            in_world_secs: None,
-        });
-        assert_eq!(live_telemetry_line(&sample), "fps=144 vram=8123 MB");
-        // A partial in-world sample overwrites fps and adds draws but
-        // keeps the last vram.
-        sample.merge(LiveTelemetrySample {
-            fps: Some(60.0),
-            vram_mb: None,
-            draws: Some(4521),
-            in_world_secs: Some(12.5),
-        });
-        assert_eq!(sample.in_world_secs, Some(12.5));
-        assert_eq!(
-            live_telemetry_line(&sample),
-            "fps=60 vram=8123 MB draws=4521"
-        );
-        // Fractional values drop trailing zeros.
-        let fractional = LiveTelemetrySample {
-            fps: Some(59.9),
-            vram_mb: None,
-            draws: None,
-            in_world_secs: None,
-        };
-        assert_eq!(live_telemetry_line(&fractional), "fps=59.9");
-    }
-
-    #[test]
-    fn fairbench_run_tail_applies_events_last_marker_wins() {
-        let mut tail = FairBenchRunTail::default();
-        tail.apply(FairBenchLineEvent::Telemetry(LiveTelemetrySample {
-            fps: Some(144.0),
-            vram_mb: Some(8123.0),
-            draws: None,
-            in_world_secs: None,
-        }));
-        tail.apply(FairBenchLineEvent::ScrubFailed("run1".to_string()));
-        tail.apply(FairBenchLineEvent::ScrubFailed("run2".to_string()));
-        tail.apply(FairBenchLineEvent::Cancelled(
-            r"C:\runs\cancelled".to_string(),
-        ));
-        assert_eq!(tail.telemetry.fps, Some(144.0));
-        assert_eq!(tail.telemetry.vram_mb, Some(8123.0));
-        assert_eq!(tail.scrub_failed.as_deref(), Some("run2"));
-        assert_eq!(tail.cancelled.as_deref(), Some(r"C:\runs\cancelled"));
     }
 
     #[test]
@@ -6645,168 +5796,6 @@ mod tests {
             gate_status_color(&display_status(&entry)),
             gate_status_color("MANUAL")
         );
-    }
-
-    #[test]
-    fn idle_preflight_settings_default_to_kit_defaults() {
-        let s = Settings::default();
-        assert!(s.idle_preflight);
-        assert_eq!(s.max_background_cpu_pct, 15.0);
-        assert_eq!(s.max_background_gpu_pct, 20.0);
-        assert_eq!(s.idle_timeout_sec, 120);
-    }
-
-    #[test]
-    fn idle_preflight_settings_roundtrip_and_partial_json_defaults() {
-        let mut s = Settings::default();
-        s.idle_preflight = false;
-        s.max_background_cpu_pct = 12.5;
-        s.max_background_gpu_pct = 33.0;
-        s.idle_timeout_sec = 45;
-        let text = serde_json::to_string(&s).unwrap();
-        let loaded: Settings = serde_json::from_str(&text).unwrap();
-        assert!(!loaded.idle_preflight);
-        assert_eq!(loaded.max_background_cpu_pct, 12.5);
-        assert_eq!(loaded.max_background_gpu_pct, 33.0);
-        assert_eq!(loaded.idle_timeout_sec, 45);
-
-        // Old settings files without the idle keys load the kit defaults.
-        let partial: Settings = serde_json::from_str(r#"{"connect_activity":true}"#).unwrap();
-        assert!(partial.connect_activity);
-        assert!(partial.idle_preflight);
-        assert_eq!(partial.max_background_cpu_pct, 15.0);
-        assert_eq!(partial.max_background_gpu_pct, 20.0);
-        assert_eq!(partial.idle_timeout_sec, 120);
-        let empty: Settings = serde_json::from_str("{}").unwrap();
-        assert!(empty.idle_preflight);
-        assert_eq!(empty.idle_timeout_sec, 120);
-    }
-
-    #[test]
-    fn fairbench_launch_args_default_settings_add_no_idle_args() {
-        let args = fairbench_launch_args(
-            Path::new(r"C:\kit\run_fairbench.ps1"),
-            r"C:\game\app.exe",
-            "series-s",
-            &Settings::default(),
-        );
-        assert_eq!(
-            args,
-            vec![
-                "-ExecutionPolicy",
-                "Bypass",
-                "-File",
-                r"C:\kit\run_fairbench.ps1",
-                "-ExePath",
-                r"C:\game\app.exe",
-                "-Profile",
-                "series-s",
-            ]
-        );
-    }
-
-    #[test]
-    fn fairbench_launch_args_disabled_passes_no_idle_preflight() {
-        let mut s = Settings::default();
-        s.idle_preflight = false;
-        let args = fairbench_launch_args(
-            Path::new(r"C:\kit\run_fairbench.ps1"),
-            r"C:\game\app.exe",
-            "series-x",
-            &s,
-        );
-        assert!(
-            args.iter().any(|a| a == "-NoIdlePreflight"),
-            "args={args:?}"
-        );
-        assert!(!args.iter().any(|a| a == "-IdlePreflight"), "args={args:?}");
-        assert!(
-            !args.iter().any(|a| a == "-MaxBackgroundCpuPct"),
-            "args={args:?}"
-        );
-        assert!(
-            !args.iter().any(|a| a == "-MaxBackgroundGpuPct"),
-            "args={args:?}"
-        );
-        assert!(
-            !args.iter().any(|a| a == "-IdleTimeoutSec"),
-            "args={args:?}"
-        );
-    }
-
-    #[test]
-    fn fairbench_launch_args_nondefault_thresholds_pass_clamped_values() {
-        let mut s = Settings::default();
-        s.max_background_cpu_pct = 12.5;
-        s.max_background_gpu_pct = 33.0;
-        s.idle_timeout_sec = 45;
-        let args = fairbench_launch_args(
-            Path::new(r"C:\kit\run_fairbench.ps1"),
-            r"C:\game\app.exe",
-            "series-s",
-            &s,
-        );
-        assert!(
-            args.windows(2)
-                .any(|w| w == ["-MaxBackgroundCpuPct", "12.5"]),
-            "args={args:?}"
-        );
-        assert!(
-            args.windows(2).any(|w| w == ["-MaxBackgroundGpuPct", "33"]),
-            "args={args:?}"
-        );
-        assert!(
-            args.windows(2).any(|w| w == ["-IdleTimeoutSec", "45"]),
-            "args={args:?}"
-        );
-        assert!(
-            !args.iter().any(|a| a == "-NoIdlePreflight"),
-            "args={args:?}"
-        );
-
-        // Out-of-range stored values clamp into the kit ValidateRange.
-        let mut s2 = Settings::default();
-        s2.max_background_cpu_pct = 150.0;
-        s2.max_background_gpu_pct = -5.0;
-        s2.idle_timeout_sec = 99999;
-        let args2 = fairbench_launch_args(
-            Path::new(r"C:\kit\run_fairbench.ps1"),
-            r"C:\game\app.exe",
-            "series-s",
-            &s2,
-        );
-        assert!(
-            args2
-                .windows(2)
-                .any(|w| w == ["-MaxBackgroundCpuPct", "100"]),
-            "args={args2:?}"
-        );
-        assert!(
-            args2.windows(2).any(|w| w == ["-MaxBackgroundGpuPct", "0"]),
-            "args={args2:?}"
-        );
-        assert!(
-            args2.windows(2).any(|w| w == ["-IdleTimeoutSec", "3600"]),
-            "args={args2:?}"
-        );
-    }
-
-    #[test]
-    fn idle_pct_and_timeout_text_parsing_clamps_and_rejects_garbage() {
-        assert_eq!(format_idle_pct(15.0), "15");
-        assert_eq!(format_idle_pct(12.5), "12.5");
-        assert_eq!(parse_idle_pct(" 12.5 "), Some(12.5));
-        assert_eq!(parse_idle_pct("150"), Some(100.0));
-        assert_eq!(parse_idle_pct("-1"), Some(0.0));
-        assert_eq!(parse_idle_pct(""), None);
-        assert_eq!(parse_idle_pct("abc"), None);
-        assert_eq!(parse_idle_pct("NaN"), None);
-        assert_eq!(parse_idle_timeout_sec("120"), Some(120));
-        assert_eq!(parse_idle_timeout_sec(" 45 "), Some(45));
-        assert_eq!(parse_idle_timeout_sec("99999"), Some(MAX_IDLE_TIMEOUT_SEC));
-        assert_eq!(parse_idle_timeout_sec(""), None);
-        assert_eq!(parse_idle_timeout_sec("abc"), None);
-        assert_eq!(parse_idle_timeout_sec("-5"), None);
     }
 
     fn temp_log_test_dir(label: &str) -> PathBuf {
