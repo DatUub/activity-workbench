@@ -44,6 +44,9 @@ fn default_max_background_gpu_pct() -> f64 {
 fn default_idle_timeout_sec() -> u32 {
     DEFAULT_IDLE_TIMEOUT_SEC
 }
+fn default_camera_first() -> bool {
+    true
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Settings {
@@ -78,7 +81,7 @@ pub struct Settings {
     /// Explicit opt-in to acquiring pinned tools from GitHub and NuGet.
     #[serde(default)]
     pub download_tools: bool,
-    #[serde(default)]
+    #[serde(default = "default_camera_first")]
     pub camera_first: bool,
     /// Idle preflight before a FairBench launch (default on, kit script
     /// `-IdlePreflight`; off passes `-NoIdlePreflight`).
@@ -112,7 +115,7 @@ impl Default for Settings {
             accent: default_accent(),
             run_queue: Vec::new(),
             download_tools: false,
-            camera_first: false,
+            camera_first: true,
             idle_preflight: DEFAULT_IDLE_PREFLIGHT,
             max_background_cpu_pct: DEFAULT_MAX_BACKGROUND_CPU_PCT,
             max_background_gpu_pct: DEFAULT_MAX_BACKGROUND_GPU_PCT,

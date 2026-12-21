@@ -103,12 +103,13 @@ enum Commands {
         #[arg(long = "mod-manifest")]
         mod_manifest: Vec<PathBuf>,
     },
-    /// Run a standalone VIrage 0.7.3 six-zone freecam flight without a Discord bot.
+    /// Run a standalone 2-pass VIrage 0.7.3 six-zone freecam benchmark (warmup + measured).
     Flight {
         #[arg(long = "exe")]
         exe: PathBuf,
         #[arg(long = "game-exe")]
         game_exe: PathBuf,
+        /// Console target: S, X, or BOTH.
         #[arg(long = "console")]
         console: Option<String>,
         #[arg(long = "profile")]
@@ -118,6 +119,15 @@ enum Commands {
         /// Explicitly allow downloading verified pinned tools (VIrage / Agility SDK / SDL3).
         #[arg(long = "download-tools")]
         download_tools: bool,
+        /// Skip Pass 1 (6-zone shader warmup) and run Pass 2 (measured) only.
+        #[arg(long = "skip-warmup")]
+        skip_warmup: bool,
+        /// Optional claim run code stamped in run-info.json inside the exported bundle.
+        #[arg(long = "run-code")]
+        run_code: Option<String>,
+        /// FPS cap passed to unlock GTA VI's 30 FPS console lock (1-1000, default 240).
+        #[arg(long = "fps-cap", default_value_t = workbench_core::flight::DEFAULT_FREECAM_FPS_CAP, value_parser = clap::value_parser!(u32).range(1..=1000))]
+        fps_cap: u32,
         #[arg(long = "dry-run")]
         dry_run: bool,
         #[arg(long = "max-background-cpu")]
@@ -657,6 +667,7 @@ fn run_fairbench_command(
     Ok(status.code().unwrap_or(1))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn flight_command(
     exe: &Path,
     game_exe: &Path,
@@ -664,12 +675,32 @@ fn flight_command(
     profile_arg: Option<&str>,
     home_arg: Option<&Path>,
     download_tools: bool,
+    skip_warmup: bool,
+    run_code: Option<&str>,
+    fps_cap: u32,
     dry_run: bool,
     max_background_cpu: Option<f64>,
     max_background_gpu: Option<f64>,
     idle_timeout: Option<u32>,
 ) -> Result<i32, Box<dyn std::error::Error>> {
-    let (profile, console) = resolve_console_profile(console_arg, profile_arg)?;
+    let effective_fps_cap = if fps_cap == 0 {
+        workbench_core::flight::DEFAULT_FREECAM_FPS_CAP
+    } else {
+        fps_cap.clamp(1, 1000)
+    };
+    let targets: Vec<(&'static str, String)> =
+        if console_arg.is_some_and(|c| c.trim().eq_ignore_ascii_case("BOTH")) {
+            vec![("series-s", "S".to_string()), ("series-x", "X".to_string())]
+        } else {
+            vec![resolve_console_profile(console_arg, profile_arg)?]
+        };
+    let (profile, console) = (targets[0].0, targets[0].1.as_str());
+    let passes = if skip_warmup {
+        vec!["measured-6zone"]
+    } else {
+        vec!["warmup-6zone", "measured-6zone"]
+    };
+    let consoles: Vec<&str> = targets.iter().map(|(_, c)| c.as_str()).collect();
     let exe = std::path::absolute(exe)?;
     let game_exe = std::path::absolute(game_exe)?;
     if !exe.is_file() || !game_exe.is_file() || exe == game_exe {
@@ -691,12 +722,17 @@ fn flight_command(
         family,
         scene_runner::PortFamily::Xel | scene_runner::PortFamily::Xcl
     ) {
-        return Err("VIrage v0.7.3 passes --execute, which XEL/XCL does not support. Use Standard (FairBench) for XEL/XCL until VIrage releases XEL support.".into());
+        return Err("VIrage v0.7.3 passes --execute, which XEL/XCL does not support. XEL/XCL is not yet supported by VIrage.".into());
     }
     if dry_run {
         let probe = scene_runner::probe_port_binary(&exe);
         let env_prefixes =
             workbench_core::flight::resolve_flight_prefixes(&exe, &build, family, &probe);
+        let unlock_env: serde_json::Map<String, serde_json::Value> =
+            workbench_core::flight::flight_unlock_env_vars(family, &env_prefixes, effective_fps_cap)
+                .into_iter()
+                .map(|(k, v)| (k, serde_json::Value::String(v)))
+                .collect();
         let use_mods_dir =
             matches!(build.as_str(), "mothercore" | "tequila" | "vodka") || probe.supports_mods_dir;
         println!(
@@ -706,6 +742,10 @@ fn flight_command(
                 "game_exe": game_exe.display().to_string(),
                 "profile": profile,
                 "console": console,
+                "consoles": consoles,
+                "passes": passes,
+                "fps_cap": effective_fps_cap,
+                "unlock_env": unlock_env,
                 "family": family.as_str(),
                 "supports_mods_dir": use_mods_dir,
                 "supports_load_dlls": probe.supports_load_dlls,
@@ -736,33 +776,108 @@ fn flight_command(
     if let Some(timeout) = idle_timeout {
         settings.idle_timeout_sec = timeout.min(3600);
     }
-    let mut flight = workbench_core::flight::Flight::prepare(
-        &home,
-        &exe,
-        &settings,
-        profile,
-        &mut |line| eprintln!("{line}"),
-    )?;
-    let status = flight.command.status()?;
-    if let Err(reason) = flight.cleanup_after_exit() {
-        eprintln!("{reason}");
-    }
-    let result = flight.finish(status.success())?;
-    let complete = result.complete();
-    println!(
-        "{}",
-        serde_json::json!({
+    let build_meta = workbench_core::flight::detect_build_meta(&exe);
+    let pc_info = hw_probe::probe_hardware()
+        .map(|s| s.to_pc_info())
+        .unwrap_or_default();
+    let mut all_ok = true;
+    let mut outputs = Vec::new();
+    for (target_profile, _target_console) in targets {
+        let flight_dir = workbench_core::flight::Flight::allocate_flight_dir(&home)?;
+        let warmup = if skip_warmup {
+            Some(workbench_core::flight::WarmupSummary {
+                status: "skipped".into(),
+                zones_completed: 0,
+                avg_fps: None,
+                elapsed_secs: 0,
+                skipped: true,
+            })
+        } else {
+            let started = std::time::Instant::now();
+            let mut warm = workbench_core::flight::Flight::prepare_pass_in_dir_with_fps_cap(
+                &home,
+                &exe,
+                &settings,
+                target_profile,
+                false,
+                &flight_dir,
+                workbench_core::flight::FlightPassKind::Warmup,
+                Some(effective_fps_cap),
+                &mut |line| eprintln!("{line}"),
+            )?;
+            let status = warm.command.status()?;
+            if let Err(reason) = warm.cleanup_after_exit() {
+                eprintln!("{reason}");
+            }
+            let wres = warm.finish_pass(status.success(), false)?;
+            let w_done = wres
+                .envelope
+                .passes
+                .iter()
+                .filter(|p| p.status == Some(scene_runner::Virage072Status::Complete))
+                .count();
+            if wres.envelope.status == scene_runner::Virage072Status::Failed && w_done == 0 {
+                return Err(wres.label().into());
+            }
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            Some(workbench_core::flight::WarmupSummary {
+                status: wres.envelope.status.as_str().to_string(),
+                zones_completed: w_done,
+                avg_fps: wres.avg_fps(),
+                elapsed_secs: started.elapsed().as_secs(),
+                skipped: false,
+            })
+        };
+        let mut measured = workbench_core::flight::Flight::prepare_pass_in_dir_with_fps_cap(
+            &home,
+            &exe,
+            &settings,
+            target_profile,
+            false,
+            &flight_dir,
+            workbench_core::flight::FlightPassKind::Measured,
+            Some(effective_fps_cap),
+            &mut |line| eprintln!("{line}"),
+        )?;
+        let status = measured.command.status()?;
+        if let Err(reason) = measured.cleanup_after_exit() {
+            eprintln!("{reason}");
+        }
+        let mut result = measured.finish_pass(status.success(), false)?;
+        result.dir = flight_dir;
+        result.warmup = warmup;
+        result.build_meta = Some(build_meta.clone());
+        match workbench_core::flight::export_flight_result_bundle(
+            &result,
+            &pc_info,
+            run_code,
+            Some(&build_meta),
+        ) {
+            Ok(zip) => result.bundle_zip = Some(zip),
+            Err(e) => eprintln!("warning: could not export Freecam bundle: {e}"),
+        }
+        result.save()?;
+        let complete = result.complete();
+        all_ok &= complete;
+        outputs.push(serde_json::json!({
             "dir": result.dir.display().to_string(),
+            "bundle_zip": result.bundle_zip.as_ref().map(|p| p.display().to_string()),
             "build": result.build,
             "console": result.console,
             "status": result.envelope.status.as_str(),
             "complete": complete,
             "label": result.label(),
+            "warmup": result.warmup,
             "passes": result.envelope.passes,
             "frames_summary": result.envelope.frames_summary,
-        })
-    );
-    Ok(if complete { 0 } else { 1 })
+        }));
+    }
+    if outputs.len() == 1 {
+        println!("{}", outputs[0]);
+    } else {
+        println!("{}", serde_json::json!({ "runs": outputs }));
+    }
+    Ok(if all_ok { 0 } else { 1 })
 }
 
 fn build_command(
@@ -1104,6 +1219,9 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
             profile,
             home,
             download_tools,
+            skip_warmup,
+            run_code,
+            fps_cap,
             dry_run,
             max_background_cpu,
             max_background_gpu,
@@ -1115,6 +1233,9 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
             profile.as_deref(),
             home.as_deref(),
             download_tools,
+            skip_warmup,
+            run_code.as_deref(),
+            fps_cap,
             dry_run,
             max_background_cpu,
             max_background_gpu,

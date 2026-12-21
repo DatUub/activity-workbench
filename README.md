@@ -9,8 +9,8 @@ gate receipts use schema v1 (`schemas/gate_receipt.schema.json`, fixtures in
 
 ## Windows build
 
-The v0.9.7 portable bundle includes `activity-workbench.exe` and the
-`fairbench-kit/` folder with its scripts, saves, PresentMon and scrubber.
+The v0.10.0 portable bundle includes `activity-workbench.exe` and the
+`fairbench-kit/` folder with its CLI, scripts, PresentMon and scrubber.
 Keep them together in a writable folder. Published builds are listed on
 [GitHub Releases](https://github.com/DatUub/activity-workbench/releases).
 
@@ -57,26 +57,27 @@ Quarantined and mismatched results still require correction.
 
 Workbench works end-to-end without running or pairing a Discord bot:
 
-- **GUI (`Single run`):** Leave **Run code** blank, choose your game executable and port build executable (or pick any cloneable build from `activity.wtf` in **Site build**, or paste a public Git repo or GitHub/Gitea/Forgejo release URL like `.../releases/tag/v0.4.1` into **Git URL** to automatically fetch the latest published Windows release — or the pinned tag when specified — with SHA-256 verification, live progress, and a **Cancel** button, falling back to git clone & compile when no binary asset is available), and click **Start freecam** or **Start standard**. Local Standard and Freecam runs open straight in **Results** while keeping the scrubbed ZIP loaded under **Import result**.
+- **GUI (`Single run`):** Leave **Run code** blank, complete the 4-step checklist (GTA VI game folder with clean/TrueKeys detection, port build via **Site build**, **Git URL** release/clone, or **Browse**, console target **Series S**, **Series X**, or **Both (S + X)**, and verified VIrage `v0.7.3` downloads), and click **Start freecam**. Workbench runs **2-pass Freecam** (`Pass 1 Warmup` 6 zones → `Pass 2 Measured` 6 zones), shows live progress and live read-only FPS bars, exports scrubbed `freecam_<build>_series-<s|x>.zip` bundles (`protocol: "virage-freecam-2pass"`), and opens **Results** with build-comparison and per-zone FPS bars.
 - **Optional downloads without Discord:** Checking **Download missing verified tools from GitHub and NuGet** prompts for the privacy notice and enables verified VIrage / Agility SDK / SDL3 downloads, the public `activity.wtf` build list, **Clone URL**, GitHub update checks, and verified **Update in place** without turning on **Connect to actiVIty** (which remains reserved for Discord-bot API calls).
 - **CLI (`activity-workbench-cli`):**
-  - `activity-workbench-cli flight --exe <port.exe> --game-exe <game.exe> --profile series-s|series-x [--home <dir>] [--download-tools] [--dry-run]`
+  - `activity-workbench-cli flight --exe <port.exe> --game-exe <game.exe> --console S|X|BOTH [--skip-warmup] [--run-code <AV-...>] [--home <dir>] [--download-tools] [--dry-run]`
   - `activity-workbench-cli run --exe <port.exe> --game-exe <game.exe> [--family <name>] [--no-screenshots | --include-screenshots] [--kit <dir>] [--profile series-s|series-x] [--dry-run]`
   - `activity-workbench-cli build --repo <git-url> [--tag <tag>] [--commit <sha>] [--home <dir>] [--force]`
   - `activity-workbench-cli scrub` / `scan` / `pack-7z` / `hw-probe` / `status`
 
-## Choose a benchmark
+## Benchmark workflow (2-pass Freecam)
 
-Both benchmark modes are complementary:
+Workbench uses **2-pass Freecam** (VIrage `v0.7.3`) across **Run queue**, **Single run**, and the CLI:
 
-- **Start freecam** runs VIrage `v0.7.3`'s production-ready six-zone reference track (`abismo-key-road`, `vice-city-downtown-1`, `atlantic-coast`, `port-gellhorn-road`, `jason-house`, `fast-drive`). VIrage hooks GTA VI `1.0.2.1` in memory to skip startup screens, saves, and HUD and fly a deterministic day/night camera route across the map (verified with 2-of-2 consecutive clean 6-of-6 flights on Tequila `b24b3df` with 0.01 FPS variance: 29.57 / 29.58 FPS across ~13,285 frames). Receipts stay unranked (`ranking_eligible: false`) and separate from FairBench leaderboard drafts. It requires no virtual controller or TrueKeys, and needs Windows CPU and GPU performance counters. First launch may spend several minutes compiling shaders. Live checkpoints show warmup and flight progress; check **Results** for the final verdict.
-- **Start standard** launches the official FairBench schedule (2 warmups + 3 measured passes, PresentMon ETW capture, console parity, `G1–G4` / `Item 5` gate receipts, and ranked-claim drafts). It begins in the prison yard and leaves game memory/DXGI untouched, using `fairbench_director.dll` (a named-pipe companion for optional port C exports `fairbench_director_camera` / `fairbench_director_set_camera`) when a port exports them and falling back to keyboard/mouse input otherwise. Only this route produces a ranked-claim draft. **Results** shows the gate verdict separately from completion and console parity.
+- **Pass 1 Warmup (6 zones):** Warms shaders into the shared per-build/console cache (`abismo-key-road`, `vice-city-downtown-1`, `atlantic-coast`, `port-gellhorn-road`, `jason-house`, `fast-drive`).
+- **Pass 2 Measured (6 zones):** Cleans up, waits 2 s, and re-flies the 6 zones to record measured FPS, 1% lows, and frametimes.
+- **Automatic FPS unlock (cross-family):** GTA VI Xbox `1.0.2.1` defaults to 30 FPS inside VIrage's clean data folder. Workbench automatically unlocks the 30 FPS console cap across port families (`240` cap, VSync off, and Frame Gen off so measurements stay real native FPS; override with `--fps-cap <1..1000>` in the CLI).
+- **Series S, Series X, or Both (S + X):** Every completed run exports a scrubbed `freecam_<build>_series-<s|x>.zip` (`protocol: "virage-freecam-2pass"`), natively supported by **Drafts**, **Run queue**, and **Import result** with strict Series S vs Series X console mismatch rejection.
+- **Visual FPS bars & live readout:** **Results** displays a Build comparison FPS bar card (`All` / `Series S` / `Series X`) plus 6 per-zone FPS bars inside every flight card. Active runs show a 2-pass progress bar and live FPS bar read-only from `victory.log` (zero game hooks).
+- **4-step foolproof preflight:** Catches replaced `amd_fidelityfx_loader_xbox.dll` (suspected TrueKeys loader) and GUI launcher `.exe` picks (`VesperLauncher.exe`, `xeleration.exe`, `mandy-launcher.exe`, `shadder.exe`, etc.) before launch, with explicit next-step hints next to disabled buttons.
+- **Legacy FairBench ZIP compatibility:** Legacy FairBench result ZIPs remain importable under **Import result** and visible under **Legacy standard runs** when present on disk.
 
-- **Universal port family coverage:** Workbench recognizes all 16+ GTA 6 port families / 39 `activity.wtf` builds (`tequila`, `mothercore`, `vodka`, `jaxe`, `vesper`, `mandy`/`leonida`, `sixmoon`, `xel`, `xcl`, `clancy`, `dagorhir`, `funk`, `shadder`, `kaixabank`, `cnf`, `vibox`, `legend`, `minixs`, `kelvaroq`, `victory`/forks), probes binaries for exact env prefixes and `MODS_DIR`/`LOAD_DLLS`/D3D12/SDL3 requirements (only requiring the DLLs each binary actually uses), and rejects GUI launchers (`VesperLauncher.exe`, `xeleration.exe`, `mandy-launcher.exe`, `shadder.exe`, etc.) with actionable guidance. XEL/XCL runs under Standard (FairBench); Freecam explains explicitly that pinned VIrage `v0.7.3` passes `--execute`, which XEL/XCL does not support.
-
-- In **Run setup**, choose **Fly freecam before each queued run** to run
-  both routes. A failed flight pauses that assignment. Uncheck the option
-  and resume to proceed with the standard test alone.
+- **Universal port family coverage:** Workbench recognizes all 16+ GTA 6 port families / 39 `activity.wtf` builds (`tequila`, `mothercore`, `vodka`, `jaxe`, `vesper`, `mandy`/`leonida`, `sixmoon`, `xel`, `xcl`, `clancy`, `dagorhir`, `funk`, `shadder`, `kaixabank`, `cnf`, `vibox`, `legend`, `minixs`, `kelvaroq`, `victory`/forks), probes binaries for exact env prefixes and `MODS_DIR`/`LOAD_DLLS`/D3D12/SDL3 requirements (only requiring the DLLs each binary actually uses), and rejects GUI launchers with actionable guidance. XEL/XCL is flagged as not supported by pinned VIrage `v0.7.3` (which passes `--execute`).
 - To fetch missing packages, check **Download missing verified tools from GitHub and NuGet**
   and accept the privacy notice (no Discord **Connect** required).
   Workbench checks the release and file hashes. For offline use, extract

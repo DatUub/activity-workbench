@@ -10,7 +10,7 @@ use appearance::{
     SURFACE, TEXT, UI,
 };
 pub(super) const RUN_PLAN: &str =
-    "Standard starts in the prison yard with keyboard input. \u{00b7} 2 warmups \u{00b7} 3 measured passes";
+    "Freecam (VIrage v0.7.3) \u{00b7} Pass 1 Warmup (6 zones) \u{2192} Pass 2 Measured (6 zones) \u{00b7} FPS unlocked (240 cap \u{00b7} VSync off \u{00b7} native frames)";
 
 fn eyebrow<'a>(label: &'static str, c: Color) -> iced::widget::Text<'a> {
     text(label).font(LABEL).size(11).color(c)
@@ -347,7 +347,7 @@ impl AppState {
                 .push(note("Testing a build on this PC?"))
                 .push(spacer())
                 .push(tool(
-                    "Start a local run",
+                    "Start a local Freecam run",
                     (!self.runner_busy()).then_some(Message::LocalRun),
                 )),
         );
@@ -358,12 +358,12 @@ impl AppState {
 
     fn setup(&self, accent: Color) -> Element<'_, Message> {
         let busy = self.runner_busy();
-        let kit_ok = self
-            .effective_kit_path()
-            .is_some_and(|p| p.join("run_fairbench.ps1").is_file());
         let game = Path::new(self.settings.game_exe.trim());
         let exists = game.is_file();
-        let mut game_input = text_input("Select the game .exe", &self.settings.game_exe)
+        let game_ok = exists && self.game_truekeys_warning.is_none();
+        let tools_on_disk = workbench_core::flight::virage_tools_ready(&self.builds_base_dir);
+        let tools_ready = tools_on_disk || self.settings.tool_downloads_enabled();
+        let mut game_input = text_input("Select game_scarlett_master.exe", &self.settings.game_exe)
             .padding(9)
             .size(14);
         if !busy {
@@ -372,25 +372,51 @@ impl AppState {
         let mut setup = stack()
             .push(
                 line()
-                    .push(strong("Run setup", 21))
+                    .push(strong("Readiness checklist", 21))
                     .push(spacer())
                     .push(chip(
-                        if exists && kit_ok {
+                        if game_ok && tools_ready {
                             "Ready"
                         } else {
                             "Setup needed"
                         },
-                        if exists && kit_ok { SUCCESS } else { AMBER },
+                        if game_ok && tools_ready {
+                            SUCCESS
+                        } else {
+                            AMBER
+                        },
                     )),
             )
             .push(hrule())
-            .push(strong("Game executable", 15))
+            .push(
+                line()
+                    .push(strong("1. GTA VI game executable", 15))
+                    .push(spacer())
+                    .push(chip(
+                        if game_ok {
+                            "Clean"
+                        } else if exists {
+                            "TrueKeys?"
+                        } else {
+                            "Missing"
+                        },
+                        if game_ok {
+                            SUCCESS
+                        } else if exists {
+                            DANGER
+                        } else {
+                            AMBER
+                        },
+                    )),
+            )
             .push(
                 line()
                     .push(game_input.width(Length::Fill))
                     .push(tool("Browse", (!busy).then_some(q(Q::BrowseGame)))),
             );
-        if exists {
+        if let Some(warn) = &self.game_truekeys_warning {
+            setup = setup.push(note(truncate_status_line(warn, 110)).color(DANGER));
+        } else if exists {
             setup = setup.push(note(truncate_status_line(
                 &game.file_name().unwrap_or_default().to_string_lossy(),
                 40,
@@ -399,45 +425,47 @@ impl AppState {
             setup = setup.push(note("File missing. Choose a different executable.").color(AMBER));
         }
         setup = setup
+            .push(hrule())
             .push(
                 line()
-                    .push(strong("FairBench kit", 15))
+                    .push(strong("2. VIrage v0.7.3 tools", 15))
                     .push(spacer())
-                    .push(
-                        note(if kit_ok { "Detected" } else { "Missing" }).color(if kit_ok {
+                    .push(chip(
+                        if tools_on_disk {
+                            "Ready"
+                        } else if self.settings.tool_downloads_enabled() {
+                            "Auto-download"
+                        } else {
+                            "Enable downloads"
+                        },
+                        if tools_on_disk {
                             SUCCESS
+                        } else if self.settings.tool_downloads_enabled() {
+                            accent
                         } else {
                             AMBER
-                        }),
-                    )
-                    .push(tool("Choose", (!busy).then_some(Message::BrowseKitPath))),
+                        },
+                    )),
             )
-            .push(hrule())
             .push(self.downloads_control())
-            .push(
-                checkbox(self.settings.camera_first)
-                    .label("Fly freecam before each queued run")
-                    .on_toggle_maybe(
-                        (!busy).then_some(|v| Message::Camera(camera::Action::QueueFirst(v))),
-                    ),
-            )
             .push(note(
-                "VIrage flies six zones through the camera plug-in. Share from Results.",
+                "2-pass Freecam flies 6 zones twice: Pass 1 warms shaders, Pass 2 measures FPS & exports a scrubbed Series S/X bundle.",
             ))
+            .push(hrule())
             .push(
                 checkbox(self.settings.idle_preflight)
-                    .label("Wait for idle CPU and GPU")
+                    .label("3. Wait for idle CPU & GPU (\u{2264}15% / \u{2264}20%)")
                     .on_toggle(|v| Message::ToggleSetting(SettingToggle::IdlePreflight, v)),
             )
             .push(
                 checkbox(self.settings.auto_send_runs)
-                    .label("Send results automatically")
+                    .label("4. Send results automatically")
                     .on_toggle(|v| Message::ToggleSetting(SettingToggle::AutoSend, v)),
             )
             .push(note(if self.settings.auto_send_runs {
-                "Each draft is scrubbed and saved before upload."
+                "Each Series S/X Freecam bundle is scrubbed and saved before upload."
             } else {
-                "Review saved drafts before sending."
+                "Review saved Series S/X drafts before sending."
             }));
         let mut side = stack();
         if let Some(job) = self.settings.run_queue.first() {
@@ -463,16 +491,37 @@ impl AppState {
                     fmt_countdown(job.expires_at - self.now_unix)
                 )));
             if self.runner.busy() {
-                let details = if self.active_ops.contains("fetch-build") {
-                    self.build_last_line
-                        .as_deref()
-                        .unwrap_or(&self.build_status)
+                if self.camera.active {
+                    status = status.push(fps_bars::progress_bar(
+                        self.camera.overall_fraction(),
+                        self.camera.progress_title(),
+                        self.camera.progress(),
+                        accent,
+                    ));
+                    if let Some(fps) = self.camera.live_fps {
+                        status = status.push(fps_bars::fps_bar_row(
+                            "Live FPS".into(),
+                            Some(("Live".into(), accent)),
+                            fps,
+                            fps.max(60.0) * 1.1,
+                            "Read-only victory.log".into(),
+                            accent,
+                        ));
+                    } else {
+                        status = status.push(note("Measuring via VIrage DXGI\u{2026}"));
+                    }
                 } else {
-                    self.runner.status()
-                };
-                status = status.push(note(truncate_status_line(details, 100)).color(accent));
-                if let Some(sample) = &self.fairbench_live_telemetry {
-                    status = status.push(note(live_telemetry_line(sample)))
+                    let details = if self.active_ops.contains("fetch-build") {
+                        self.build_last_line
+                            .as_deref()
+                            .unwrap_or(&self.build_status)
+                    } else {
+                        self.runner.status()
+                    };
+                    status = status.push(note(truncate_status_line(details, 100)).color(accent));
+                    if let Some(sample) = &self.fairbench_live_telemetry {
+                        status = status.push(note(live_telemetry_line(sample)))
+                    }
                 }
             }
             if self.runner.busy() {
@@ -484,8 +533,8 @@ impl AppState {
             side = side.push(panel(setup));
             if self.runner.last_result.is_none() {
                 side=side.push(panel(stack().push(eyebrow("HOW IT WORKS",accent))
-                    .push(strong("One run per console",19))
-                    .push(note("Claim a build in Discord. Choose one console or both here. Workbench compiles the assigned revision and saves each result separately."))));
+                    .push(strong("One 2-pass Freecam run per console",19))
+                    .push(note("Claim a build in Discord. Choose Series S, Series X, or both here. Workbench prepares the build, runs Pass 1 Warmup + Pass 2 Measured (6 zones each), and saves scrubbed Series S/X bundles with FPS bars."))));
             }
         }
         if let Some(msg) = &self.runner.last_result {
@@ -587,7 +636,12 @@ impl AppState {
         let mut list = stack();
         if n > 0 || count > 0 {
             if self.camera.active {
-                list = list.push(note(self.camera.progress()).color(accent));
+                list = list.push(fps_bars::progress_bar(
+                    self.camera.overall_fraction(),
+                    self.camera.progress_title(),
+                    self.camera.progress(),
+                    accent,
+                ));
             } else {
                 list = list.push(note(RUN_PLAN));
             }
@@ -671,7 +725,7 @@ impl AppState {
             }));
         } else {
             if n == 0 && count > 0 {
-                available=available.push(note(if !remaining.iter().any(|s|s.repo_url.trim().is_empty()){"Start all in the order shown, or add individual runs to arrange your queue."}else{"Use Single for claims that require a manual build."}));
+                available=available.push(note(if !remaining.iter().any(|s|s.repo_url.trim().is_empty()){"Start all in the order shown, or add individual runs to arrange your queue."}else{"Use Single run for local or manual builds."}));
             }
             for spec in remaining {
                 let saved = self.pending_run(spec);

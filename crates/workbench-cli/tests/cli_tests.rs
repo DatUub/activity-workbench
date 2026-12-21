@@ -678,5 +678,5 @@ fn cli_flight_dry_run_supports_families_and_rejects_launchers_and_xel() {
         .unwrap();
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("XEL/XCL") && stderr.contains("FairBench"), "{stderr}");
+    assert!(stderr.contains("XEL/XCL") && stderr.contains("not yet supported by VIrage"), "{stderr}");
 }

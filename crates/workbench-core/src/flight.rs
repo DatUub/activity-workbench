@@ -3,10 +3,11 @@
 use crate::Settings;
 use scene_runner::{
     build_virage_command, convert_virage_run, parse_virage072_run_dir, sha256_file,
-    virage_0_7_3_pin, ScoredEnvelope, Virage072CommandSpec, Virage072Status,
+    virage_0_7_3_pin, ScoredEnvelope, Virage072CommandSpec,
     VIRAGE_0_7_3_DLL_SHA256, VIRAGE_0_7_3_MANIFEST_SHA256, VIRAGE_0_7_3_TRACK_SHA256,
     VIRAGE_0_7_3_ZIP_SHA256,
 };
+pub use scene_runner::Virage072Status;
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
@@ -104,6 +105,36 @@ pub struct Flight {
     pub build: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FlightPassKind {
+    Warmup,
+    Measured,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct WarmupSummary {
+    pub status: String,
+    pub zones_completed: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avg_fps: Option<f64>,
+    pub elapsed_secs: u64,
+    #[serde(default)]
+    pub skipped: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct FlightBuildMeta {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_url: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FlightResult {
     pub dir: PathBuf,
@@ -117,6 +148,12 @@ pub struct FlightResult {
     pub claim: Option<(i64, i64)>,
     #[serde(default)]
     pub sent: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warmup: Option<WarmupSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle_zip: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_meta: Option<FlightBuildMeta>,
 }
 
 impl FlightResult {
@@ -133,6 +170,24 @@ impl FlightResult {
                 .frames_summary
                 .as_ref()
                 .is_some_and(|f| f.count > 0 && f.mean_ms.is_finite() && f.mean_ms > 0.)
+    }
+    pub fn avg_fps(&self) -> Option<f64> {
+        let mean_ms = self.envelope.frames_summary.as_ref()?.mean_ms;
+        (mean_ms.is_finite() && mean_ms > 0.0).then_some(1000.0 / mean_ms)
+    }
+    pub fn low_1pct_fps(&self) -> Option<f64> {
+        let vals: Vec<f64> = self
+            .envelope
+            .passes
+            .iter()
+            .filter_map(|p| p.low_1pct_avg_fps)
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .collect();
+        if !vals.is_empty() {
+            return Some(vals.iter().sum::<f64>() / vals.len() as f64);
+        }
+        let p99_ms = self.envelope.frames_summary.as_ref()?.p99_ms;
+        (p99_ms.is_finite() && p99_ms > 0.0).then_some(1000.0 / p99_ms)
     }
     pub fn save(&self) -> Result<(), String> {
         fs::write(
@@ -211,8 +266,13 @@ impl FlightResult {
                 reason
             }
         };
+        let pass_tag = if self.warmup.is_some() {
+            "2-pass / "
+        } else {
+            ""
+        };
         format!(
-            "{} / Series {} / {} / {count} of 6 zones / {detail}",
+            "{} / Series {} / {pass_tag}{} / {count} of 6 zones / {detail}",
             self.build,
             self.console,
             self.envelope.status.as_str()
@@ -352,6 +412,53 @@ fn sibling_build_info_prefixes(exe: &Path, build: &str) -> Vec<String> {
     out
 }
 
+pub const DEFAULT_FREECAM_FPS_CAP: u32 = 240;
+
+/// Build cross-family environment overrides that unlock GTA VI's 30 FPS console
+/// cap, disable VSync, and disable frame generation so Freecam measures native FPS.
+///
+/// NOTE: Never emit `0` for `*_FRAME_RATE`, because `skuza-oss/vodka` and
+/// `recompdev/tequila` explicitly ignore `0` and fall back to the 30 FPS cap.
+pub fn flight_unlock_env_vars(
+    family: scene_runner::PortFamily,
+    env_prefixes: &[String],
+    fps_cap: u32,
+) -> Vec<(String, String)> {
+    let cap = if fps_cap == 0 {
+        DEFAULT_FREECAM_FPS_CAP
+    } else {
+        fps_cap.clamp(1, 1000)
+    };
+    let cap_str = cap.to_string();
+    let mut out = Vec::new();
+    let family_uses_interval = matches!(
+        family,
+        scene_runner::PortFamily::Victory
+            | scene_runner::PortFamily::Jaxe
+            | scene_runner::PortFamily::Vesper
+            | scene_runner::PortFamily::Unknown
+    );
+    for pfx in env_prefixes {
+        out.push((format!("{pfx}FRAME_RATE"), cap_str.clone()));
+        out.push((format!("{pfx}VSYNC"), "0".to_string()));
+        out.push((format!("{pfx}FRAME_GENERATION"), "0".to_string()));
+        out.push((format!("{pfx}FRAMEGEN"), "0".to_string()));
+        out.push((format!("{pfx}MFG_UNLOCKER"), "0".to_string()));
+        out.push((format!("{pfx}NO_MFG_UNLOCKER"), "1".to_string()));
+        if family_uses_interval
+            || matches!(
+                pfx.as_str(),
+                "VICTORY_" | "KELVAROQ_" | "JAXE_" | "VESPER_" | "BOGDY_" | "VICTYX_" | "VIC_"
+            )
+        {
+            out.push((format!("{pfx}FRAME_INTERVAL_MS"), "0".to_string()));
+            out.push((format!("{pfx}FRAME_INTERVAL_US"), "1000".to_string()));
+            out.push((format!("{pfx}TITLE_FPS"), cap_str.clone()));
+        }
+    }
+    out
+}
+
 pub fn resolve_flight_prefixes(
     exe: &Path,
     build: &str,
@@ -398,7 +505,535 @@ pub fn resolve_flight_prefixes(
     prefixes
 }
 
+fn sanitize_file_token(raw: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches(['-', '.', '_']);
+    if trimmed.is_empty() {
+        "build".to_string()
+    } else {
+        trimmed.chars().take(48).collect()
+    }
+}
+
+/// True when the pinned VIrage v0.7.3 tool directory is already present on disk.
+pub fn virage_tools_ready(home: &Path) -> bool {
+    home.join("tools")
+        .join(VERSION_DIR)
+        .join("manifest.json")
+        .is_file()
+}
+
+/// Fast read-only game-folder check for UI preflight (run outside `view()`).
+/// Returns a plain-English warning when a replaced `amd_fidelityfx_loader_xbox.dll`
+/// (suspected TrueKeys loader) is found.
+pub fn check_game_preflight(game_exe: &str) -> Option<String> {
+    let trimmed = game_exe.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let path = Path::new(trimmed);
+    let game_dir = path.parent()?;
+    if !path.is_file() || !game_dir.is_dir() {
+        return None;
+    }
+    let report = scene_runner::scan_mods_read_only(game_dir, game_dir, None, true);
+    if report.suspected_truekeys_loader {
+        Some(
+            "Game folder amd_fidelityfx_loader_xbox.dll looks replaced (possible TrueKeys loader). Choose a clean GTA VI folder before launching Freecam."
+                .to_string(),
+        )
+    } else if report.truekeys_detected {
+        Some(
+            "TrueKeys files detected in the game folder. Choose a clean GTA VI folder for accurate results."
+                .to_string(),
+        )
+    } else {
+        None
+    }
+}
+
+/// Fast read-only build executable check for UI preflight (run outside `view()`).
+/// Returns `(detected_family_label, warning_message)`.
+pub fn check_build_preflight(build_exe: &str) -> (Option<String>, Option<String>) {
+    let trimmed = build_exe.trim();
+    if trimmed.is_empty() {
+        return (None, None);
+    }
+    let path = Path::new(trimmed);
+    if !path.is_file() {
+        return (None, None);
+    }
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if scene_runner::is_gui_launcher_exe(path) || stem == "xeleration" {
+        return (
+            Some("launcher".to_string()),
+            Some(format!(
+                "{stem}.exe is a GUI launcher, not the port runtime executable. Pick the engine .exe instead (e.g. vodka.exe, tequila.exe, larp.exe, vesper.exe, jaxe.exe)."
+            )),
+        );
+    }
+    let family = scene_runner::detect_family(path);
+    if matches!(
+        family,
+        scene_runner::PortFamily::Xel | scene_runner::PortFamily::Xcl
+    ) {
+        return (
+            Some(family.as_str().to_string()),
+            Some(
+                "VIrage v0.7.3 passes --execute, which XEL/XCL does not support yet."
+                    .to_string(),
+            ),
+        );
+    }
+    let label = if family == scene_runner::PortFamily::Unknown {
+        (!stem.is_empty()).then_some(stem)
+    } else {
+        Some(family.as_str().to_string())
+    };
+    (label, None)
+}
+
+/// Read build metadata from `build_ready.json` (walking up to 4 ancestors)
+/// and/or `build-info/<stem>.json` beside `exe`.
+pub fn detect_build_meta(exe: &Path) -> FlightBuildMeta {
+    let mut meta = FlightBuildMeta::default();
+    let stem = exe
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    if let (Some(dir), Some(stem)) = (exe.parent(), stem.as_deref()) {
+        for cand in [
+            dir.join("build-info").join(format!("{stem}.json")),
+            dir.parent()
+                .map(|p| p.join("build-info").join(format!("{stem}.json")))
+                .unwrap_or_default(),
+        ] {
+            if cand.as_os_str().is_empty() || !cand.is_file() {
+                continue;
+            }
+            if let Ok(val) = fs::read(&cand)
+                .ok()
+                .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+                .ok_or(())
+            {
+                if meta.name.is_none() {
+                    meta.name = val
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+                }
+                if meta.commit.is_none() {
+                    meta.commit = val
+                        .get("commit")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+                }
+            }
+        }
+    }
+    if let Some(dir) = exe.parent() {
+        for ancestor in dir.ancestors().take(4) {
+            let marker = ancestor.join("build_ready.json");
+            if !marker.is_file() {
+                continue;
+            }
+            if let Ok(val) = fs::read(&marker)
+                .ok()
+                .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+                .ok_or(())
+            {
+                if meta.name.is_none() {
+                    meta.name = val
+                        .get("site_id")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+                }
+                if meta.commit.is_none() {
+                    meta.commit = val
+                        .get("commit")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+                }
+                if meta.tag.is_none() {
+                    meta.tag = val
+                        .get("tag")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+                }
+                if meta.repo_url.is_none() {
+                    meta.repo_url = val
+                        .get("repo_url")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+                }
+                break;
+            }
+        }
+    }
+    if meta.name.is_none() {
+        meta.name = stem;
+    }
+    meta
+}
+
+fn strip_ansi(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' && chars.peek() == Some(&'[') {
+            chars.next();
+            for nc in chars.by_ref() {
+                if nc.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Pure read-only tail reader extracting the latest `<num> fps` reading from
+/// a port's `victory.log` without touching the game process or DXGI.
+pub fn parse_live_fps_from_log_tail(log_path: &Path) -> Option<f64> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = fs::File::open(log_path).ok()?;
+    let len = file.metadata().ok()?.len();
+    let start = len.saturating_sub(16 * 1024);
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut buf = Vec::new();
+    file.take(16 * 1024).read_to_end(&mut buf).ok()?;
+    let text = strip_ansi(&String::from_utf8_lossy(&buf));
+    for line in text.lines().rev() {
+        let lower = line.to_ascii_lowercase();
+        if let Some(pos) = lower.find(" fps") {
+            let prefix = lower[..pos].trim_end();
+            let token_start = prefix
+                .rfind(|c: char| !(c.is_ascii_digit() || c == '.'))
+                .map(|i| i + 1)
+                .unwrap_or(0);
+            if let Ok(fps) = prefix[token_start..].parse::<f64>() {
+                if fps.is_finite() && (0.5..=2000.0).contains(&fps) {
+                    return Some(fps);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Locate the most recently modified `victory.log` under `run_dir` (depth 2).
+pub fn find_active_victory_log(run_dir: &Path) -> Option<PathBuf> {
+    let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
+    let mut visit = |p: PathBuf| {
+        if p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("victory.log")) && p.is_file() {
+            if let Ok(mtime) = p.metadata().and_then(|m| m.modified()) {
+                if best.as_ref().is_none_or(|(b, _)| mtime >= *b) {
+                    best = Some((mtime, p));
+                }
+            }
+        }
+    };
+    if let Ok(entries) = fs::read_dir(run_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_file() {
+                visit(p);
+            } else if p.is_dir() {
+                if let Ok(sub) = fs::read_dir(&p) {
+                    for s in sub.flatten() {
+                        let sp = s.path();
+                        if sp.is_file() {
+                            visit(sp);
+                        } else if sp.is_dir() {
+                            if let Ok(sub2) = fs::read_dir(&sp) {
+                                for s2 in sub2.flatten() {
+                                    visit(s2.path());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
+fn find_run_file(flight_dir: &Path, filename: &str) -> Option<PathBuf> {
+    for sub in [flight_dir.join("measured"), flight_dir.to_path_buf()] {
+        if !sub.is_dir() {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(&sub) else {
+            continue;
+        };
+        let mut dirs: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        dirs.sort();
+        for p in dirs {
+            let cand = if p.is_dir() { p.join(filename) } else { p };
+            if cand
+                .file_name()
+                .is_some_and(|n| n.eq_ignore_ascii_case(filename))
+                && cand.is_file()
+            {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
+/// Export a privacy-scrubbed Series S / Series X Freecam result bundle ZIP
+/// (`freecam_<build>_series-<s|x>.zip`) usable by Drafts, Import result, and
+/// `kit_result::inspect`. Fails closed if any PII remains after scrubbing.
+pub fn export_flight_result_bundle(
+    flight: &FlightResult,
+    pc_info: &crate::telemetry::PcInfo,
+    run_code: Option<&str>,
+    build_meta: Option<&FlightBuildMeta>,
+) -> Result<PathBuf, String> {
+    use crate::scrub::{
+        entries_to_zip_bytes, scan_payload_for_pii, scrub_pc_info, scrub_text, ScrubbedEntry,
+    };
+    use std::collections::BTreeMap;
+    use std::io::{Read, Seek, SeekFrom, Write};
+
+    let console = match flight.console.trim().to_ascii_uppercase().as_str() {
+        "S" => "S",
+        "X" => "X",
+        other => return Err(format!("Unsupported console for Freecam bundle: {other}")),
+    };
+    let profile = if console == "S" {
+        "series-s"
+    } else {
+        "series-x"
+    };
+    let meta = build_meta
+        .cloned()
+        .or_else(|| flight.build_meta.clone())
+        .unwrap_or_else(|| FlightBuildMeta {
+            name: Some(flight.build.clone()),
+            ..Default::default()
+        });
+    let frames = flight.envelope.frames_summary.as_ref();
+    let mean_ms = frames.map(|f| f.mean_ms).unwrap_or(0.0);
+    let avg_fps = flight.avg_fps().unwrap_or(0.0);
+    let low_1pct_fps = flight.low_1pct_fps().unwrap_or(0.0);
+    let p95_ms = frames.map(|f| f.p95_ms).unwrap_or(0.0);
+    let p99_ms = frames.map(|f| f.p99_ms).unwrap_or(0.0);
+    let total_frames = frames.map(|f| f.count).unwrap_or(0);
+    let complete = flight.complete();
+    let overall_status = match flight.envelope.status {
+        Virage072Status::Complete if complete => "COMPLETE",
+        Virage072Status::Contaminated => "CONTAMINATED",
+        _ => "FAILED",
+    };
+
+    let manifest_val = serde_json::json!({
+        "schema": 1,
+        "protocol": "virage-freecam-2pass",
+        "engine": "virage",
+        "virageVersion": "0.7.3",
+        "trackSha256": flight.envelope.track_sha256,
+        "profile": profile,
+        "console": console,
+        "build": meta.name.as_deref().unwrap_or(&flight.build),
+        "commit": meta.commit,
+        "tag": meta.tag,
+        "repoUrl": meta.repo_url,
+        "warmup": flight.warmup,
+        "passSchedule": [
+            { "index": 0, "name": "warmup-6zone", "measured": false },
+            { "index": 1, "name": "freecam", "measured": true }
+        ]
+    });
+    let freecam_val = serde_json::json!({
+        "protocol": "virage-freecam-2pass",
+        "console": console,
+        "profile": profile,
+        "build": meta.name.as_deref().unwrap_or(&flight.build),
+        "complete": complete,
+        "crashed": !complete,
+        "avg_fps": avg_fps,
+        "median_fps": avg_fps,
+        "low_1pct_fps": low_1pct_fps,
+        "mean_ms": mean_ms,
+        "median_ms": mean_ms,
+        "p95_ms": p95_ms,
+        "p99_ms": p99_ms,
+        "total_frames": total_frames,
+        "warmup": flight.warmup,
+        "zones": flight.envelope.passes,
+    });
+    let run_summary_val = serde_json::json!({
+        "protocol": "virage-freecam-2pass",
+        "overallStatus": overall_status,
+        "console": console,
+        "profile": profile,
+        "build": meta.name.as_deref().unwrap_or(&flight.build),
+        "avgFps": avg_fps,
+        "low1Fps": low_1pct_fps,
+        "p95Ms": p95_ms,
+        "p99Ms": p99_ms,
+        "totalFrames": total_frames,
+        "warmup": flight.warmup,
+        "zones": flight.envelope.passes,
+    });
+    let build_info_val = serde_json::json!({
+        "name": meta.name.as_deref().unwrap_or(&flight.build),
+        "commit": meta.commit,
+        "tag": meta.tag,
+        "repoUrl": meta.repo_url,
+        "console": console,
+        "profile": profile,
+    });
+
+    let mut files_map: BTreeMap<String, String> = BTreeMap::new();
+    let mut entries: Vec<ScrubbedEntry> = Vec::new();
+    let push_json = |name: &str,
+                     val: serde_json::Value,
+                     entries: &mut Vec<ScrubbedEntry>,
+                     files_map: &mut BTreeMap<String, String>| {
+        let (cleaned, counts) = scrub_pc_info(&val, &[]);
+        let text = serde_json::to_string_pretty(&cleaned).unwrap_or_default();
+        files_map.insert(name.to_string(), text.clone());
+        entries.push(ScrubbedEntry {
+            name: name.to_string(),
+            counts,
+            report: Default::default(),
+            text: Some(text.clone()),
+            data: text.into_bytes(),
+        });
+    };
+
+    let (pc_cleaned, pc_counts) = scrub_pc_info(&pc_info.to_value(), &[]);
+    let pc_text = serde_json::to_string_pretty(&pc_cleaned).unwrap_or_default();
+    entries.push(ScrubbedEntry {
+        name: "pc-info.json".to_string(),
+        counts: pc_counts,
+        report: Default::default(),
+        text: Some(pc_text.clone()),
+        data: pc_text.into_bytes(),
+    });
+    push_json("manifest.json", manifest_val, &mut entries, &mut files_map);
+    push_json("freecam.json", freecam_val, &mut entries, &mut files_map);
+    push_json(
+        "run_summary.json",
+        run_summary_val,
+        &mut entries,
+        &mut files_map,
+    );
+    push_json("build-info.json", build_info_val, &mut entries, &mut files_map);
+
+    if let Some(code) = run_code.map(str::trim).filter(|s| !s.is_empty()) {
+        let run_info_val = serde_json::json!({
+            "runCode": code,
+            "console": console,
+            "protocol": "virage-freecam-2pass",
+        });
+        push_json("run-info.json", run_info_val, &mut entries, &mut files_map);
+    }
+
+    if let Some(run_json_path) = find_run_file(&flight.dir, "run.json") {
+        if let Ok(raw) = fs::read_to_string(&run_json_path) {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                push_json("virage_run.json", val, &mut entries, &mut files_map);
+            } else {
+                let (text, counts) = scrub_text(&raw, &[]);
+                files_map.insert("virage_run.json".to_string(), text.clone());
+                entries.push(ScrubbedEntry {
+                    name: "virage_run.json".to_string(),
+                    counts,
+                    report: Default::default(),
+                    text: Some(text.clone()),
+                    data: text.into_bytes(),
+                });
+            }
+        }
+    }
+
+    if let Some(log_path) = find_run_file(&flight.dir, "victory.log") {
+        if let Ok(mut f) = fs::File::open(&log_path) {
+            const TAIL_MAX: u64 = 256 * 1024;
+            let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+            let _ = f.seek(SeekFrom::Start(len.saturating_sub(TAIL_MAX)));
+            let mut tail_bytes = Vec::new();
+            if f.take(TAIL_MAX).read_to_end(&mut tail_bytes).is_ok() {
+                let raw = strip_ansi(&String::from_utf8_lossy(&tail_bytes));
+                let (text, counts) = scrub_text(&raw, &[]);
+                files_map.insert("victory_tail.log".to_string(), text.clone());
+                entries.push(ScrubbedEntry {
+                    name: "victory_tail.log".to_string(),
+                    counts,
+                    report: Default::default(),
+                    text: Some(text.clone()),
+                    data: text.into_bytes(),
+                });
+            }
+        }
+    }
+
+    let probe = serde_json::json!({
+        "pc_info": pc_cleaned,
+        "payload": {
+            "files": files_map,
+        }
+    });
+    let pii = scan_payload_for_pii(&probe, &[]);
+    if !pii.is_empty() {
+        return Err(format!(
+            "Freecam bundle blocked by PII check: {:?}",
+            pii.keys().collect::<Vec<_>>()
+        ));
+    }
+
+    let zip_bytes = entries_to_zip_bytes(&entries)
+        .map_err(|e| format!("Failed packing Freecam bundle ZIP: {e}"))?;
+    fs::create_dir_all(&flight.dir).map_err(|e| e.to_string())?;
+    let zip_name = format!(
+        "freecam_{}_series-{}.zip",
+        sanitize_file_token(&flight.build),
+        console.to_ascii_lowercase()
+    );
+    let out_path = flight.dir.join(zip_name);
+    let mut tmp = tempfile::NamedTempFile::new_in(&flight.dir).map_err(|e| e.to_string())?;
+    tmp.write_all(&zip_bytes).map_err(|e| e.to_string())?;
+    tmp.persist(&out_path).map_err(|e| e.error.to_string())?;
+    Ok(out_path)
+}
+
 impl Flight {
+    pub fn allocate_flight_dir(home: &Path) -> Result<PathBuf, String> {
+        let dir = home
+            .join("flights")
+            .join(chrono::Utc::now().format("%Y%m%dT%H%M%S%.6fZ").to_string());
+        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        Ok(dir)
+    }
+
     pub fn prepare(
         home: &Path,
         exe: &Path,
@@ -415,6 +1050,69 @@ impl Flight {
         settings: &Settings,
         profile: &str,
         claimed: bool,
+        log: &mut impl FnMut(String),
+    ) -> Result<Self, String> {
+        let dir = home
+            .join("flights")
+            .join(chrono::Utc::now().format("%Y%m%dT%H%M%S%.6fZ").to_string());
+        Self::prepare_pass_internal(home, exe, settings, profile, claimed, dir, None, None, log)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_pass_in_dir(
+        home: &Path,
+        exe: &Path,
+        settings: &Settings,
+        profile: &str,
+        claimed: bool,
+        parent_dir: &Path,
+        pass_kind: FlightPassKind,
+        log: &mut impl FnMut(String),
+    ) -> Result<Self, String> {
+        Self::prepare_pass_in_dir_with_fps_cap(
+            home, exe, settings, profile, claimed, parent_dir, pass_kind, None, log,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_pass_in_dir_with_fps_cap(
+        home: &Path,
+        exe: &Path,
+        settings: &Settings,
+        profile: &str,
+        claimed: bool,
+        parent_dir: &Path,
+        pass_kind: FlightPassKind,
+        fps_cap: Option<u32>,
+        log: &mut impl FnMut(String),
+    ) -> Result<Self, String> {
+        let sub = match pass_kind {
+            FlightPassKind::Warmup => parent_dir.join("warmup"),
+            FlightPassKind::Measured => parent_dir.join("measured"),
+        };
+        Self::prepare_pass_internal(
+            home,
+            exe,
+            settings,
+            profile,
+            claimed,
+            sub,
+            Some(pass_kind),
+            fps_cap,
+            log,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_pass_internal(
+        home: &Path,
+        exe: &Path,
+        settings: &Settings,
+        profile: &str,
+        claimed: bool,
+        dir: PathBuf,
+        pass_kind: Option<FlightPassKind>,
+        fps_cap: Option<u32>,
         log: &mut impl FnMut(String),
     ) -> Result<Self, String> {
         let console = match profile {
@@ -464,9 +1162,6 @@ impl Flight {
         let exe = staged;
         let tools = install(home, settings.tool_downloads_enabled(), log)?;
         verify_windows_counters()?;
-        let dir = home
-            .join("flights")
-            .join(chrono::Utc::now().format("%Y%m%dT%H%M%S%.6fZ").to_string());
         let cache = home.join("flight-cache").join(format!("{build}-{profile}"));
         fs::create_dir_all(&cache).map_err(|e| e.to_string())?;
         fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -560,9 +1255,28 @@ impl Flight {
                 command.env_remove(key);
             }
         }
+        let effective_cap = fps_cap
+            .filter(|v| *v > 0)
+            .unwrap_or(DEFAULT_FREECAM_FPS_CAP)
+            .clamp(1, 1000);
+        let unlock_envs = flight_unlock_env_vars(family, &env_prefixes, effective_cap);
+        for (k, v) in &unlock_envs {
+            command.env(k, v);
+        }
         log(format!(
-            "Starting VIrage reference flight on {build} / Series {console}"
+            "FPS unlocked (cap {effective_cap} \u{00b7} VSync off \u{00b7} Frame Gen off) for prefixes: {}",
+            env_prefixes.join(", ")
         ));
+        let start_msg = match pass_kind {
+            Some(FlightPassKind::Warmup) => format!(
+                "Pass 1/2 (Warmup): starting VIrage 6-zone shader warmup on {build} / Series {console}"
+            ),
+            Some(FlightPassKind::Measured) => format!(
+                "Pass 2/2 (Measured): starting VIrage 6-zone measured benchmark on {build} / Series {console}"
+            ),
+            None => format!("Starting VIrage reference flight on {build} / Series {console}"),
+        };
+        log(start_msg);
         Ok(Self {
             command,
             dir,
@@ -623,6 +1337,10 @@ impl Flight {
     }
 
     pub fn finish(&self, success: bool) -> Result<FlightResult, String> {
+        self.finish_pass(success, true)
+    }
+
+    pub fn finish_pass(&self, success: bool, save_summary: bool) -> Result<FlightResult, String> {
         let roots: Vec<_> = fs::read_dir(&self.dir)
             .map_err(|e| e.to_string())?
             .flatten()
@@ -659,6 +1377,9 @@ impl Flight {
             build: self.build.clone(),
             claim: None,
             sent: false,
+            warmup: None,
+            bundle_zip: None,
+            build_meta: None,
             gpu_error: if run.status == Virage072Status::Complete {
                 None
             } else {
@@ -667,7 +1388,9 @@ impl Flight {
             envelope: convert_virage_run(&run, &virage_0_7_3_pin(), None)
                 .map_err(|e| e.to_string())?,
         };
-        result.save()?;
+        if save_summary {
+            result.save()?;
+        }
         Ok(result)
     }
 }
@@ -787,5 +1510,198 @@ mod tests {
         fs::write(&dll, b"not the pinned plugin").unwrap();
         cleanup_loader(&mods, &report, &hash).unwrap();
         assert!(!dll.exists());
+    }
+
+    #[test]
+    fn parse_live_fps_from_log_tail_reads_latest_ansi_or_plain_fps() {
+        let tmp = tempfile::tempdir().unwrap();
+        let log = tmp.path().join("victory.log");
+        fs::write(
+            &log,
+            "\x1b[32mINFO\x1b[0m larp_gpu::host: 24.5 fps, 40.8 ms/frame\n\
+             \x1b[32mINFO\x1b[0m larp_gpu::host: 31.25 fps, 32.0 ms/frame\n\
+             unrelated trailing line\n",
+        )
+        .unwrap();
+        assert_eq!(parse_live_fps_from_log_tail(&log), Some(31.25));
+    }
+
+    #[test]
+    fn two_pass_warmup_summary_roundtrips_and_legacy_summary_still_loads() {
+        let tmp = tempfile::tempdir().unwrap();
+        let raw = tmp.path().join("raw");
+        fs::create_dir(&raw).unwrap();
+        let report = serde_json::json!({
+            "status":"complete",
+            "track_sha256":VIRAGE_0_7_3_TRACK_SHA256,
+            "passes": (1..=6).map(|i| serde_json::json!({"index":i,"part":format!("zone-{i}"),"status":"complete","fps_mean":30.0})).collect::<Vec<_>>()
+        });
+        fs::write(raw.join("run.json"), report.to_string()).unwrap();
+        fs::write(raw.join("frames.csv"), "pass,frametime_ms\n1,33.3\n2,33.4\n").unwrap();
+        let flight = Flight {
+            command: Command::new("unused"),
+            dir: tmp.path().to_owned(),
+            build: "vodka".into(),
+            console: "S".into(),
+        };
+        let mut result = flight.finish(true).unwrap();
+        let mut legacy = serde_json::to_value(&result).unwrap();
+        legacy.as_object_mut().unwrap().remove("warmup");
+        legacy.as_object_mut().unwrap().remove("bundle_zip");
+        legacy.as_object_mut().unwrap().remove("build_meta");
+        let loaded_legacy: FlightResult = serde_json::from_value(legacy).unwrap();
+        assert!(loaded_legacy.warmup.is_none());
+        assert!(loaded_legacy.bundle_zip.is_none());
+        assert!(loaded_legacy.complete());
+
+        result.warmup = Some(WarmupSummary {
+            status: "complete".into(),
+            zones_completed: 6,
+            avg_fps: Some(29.4),
+            elapsed_secs: 420,
+            skipped: false,
+        });
+        result.save().unwrap();
+        let reloaded: FlightResult =
+            serde_json::from_slice(&fs::read(tmp.path().join("summary.json")).unwrap()).unwrap();
+        assert_eq!(reloaded.warmup.as_ref().unwrap().zones_completed, 6);
+        assert!(reloaded.label().contains("2-pass"));
+    }
+
+    #[test]
+    fn export_flight_result_bundle_creates_scrubbed_series_s_and_x_draft_zips() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pc_info = crate::telemetry::PcInfo {
+            gpu: "AMD Radeon RX 9070 XT".into(),
+            cpu: "Test CPU".into(),
+            ram_mb: 32768,
+            vram_mb: 16384,
+            os: "Windows 11".into(),
+            extra: Default::default(),
+        };
+        for console in ["S", "X"] {
+            let fdir = tmp.path().join(format!("flight-{console}"));
+            let measured_raw = fdir.join("measured").join("run-1");
+            fs::create_dir_all(&measured_raw).unwrap();
+            let report = serde_json::json!({
+                "status":"complete",
+                "track_sha256":VIRAGE_0_7_3_TRACK_SHA256,
+                "path": r"C:\Users\Alice\Games\secret.exe",
+                "passes": (1..=6).map(|i| serde_json::json!({"index":i,"part":format!("zone-{i}"),"status":"complete","fps_mean":30.5,"low_1pct_fps":24.2})).collect::<Vec<_>>()
+            });
+            fs::write(measured_raw.join("run.json"), report.to_string()).unwrap();
+            fs::write(
+                measured_raw.join("frames.csv"),
+                "pass,frametime_ms\n1,32.5\n2,33.0\n3,33.1\n",
+            )
+            .unwrap();
+            fs::write(
+                measured_raw.join("victory.log"),
+                "INFO boot path=C:\\Users\\Alice\\Downloads\\vodka.exe\nINFO 30.5 fps\n",
+            )
+            .unwrap();
+            let f = Flight {
+                command: Command::new("unused"),
+                dir: fdir.join("measured"),
+                build: "vodka".into(),
+                console: console.into(),
+            };
+            let mut result = f.finish_pass(true, false).unwrap();
+            result.dir = fdir.clone();
+            result.warmup = Some(WarmupSummary {
+                status: "complete".into(),
+                zones_completed: 6,
+                avg_fps: Some(29.8),
+                elapsed_secs: 300,
+                skipped: false,
+            });
+            let meta = FlightBuildMeta {
+                name: Some("vodka".into()),
+                commit: Some("abcdef1".into()),
+                tag: Some("v0.8.1".into()),
+                repo_url: Some("https://github.com/skuza-oss/vodka".into()),
+            };
+            let zip_path = export_flight_result_bundle(
+                &result,
+                &pc_info,
+                Some("AV-1234"),
+                Some(&meta),
+            )
+            .unwrap();
+            assert!(zip_path.is_file());
+            assert!(zip_path
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .contains(&format!("series-{}", console.to_ascii_lowercase())));
+
+            let queue = crate::drafts::DraftQueue::new(tmp.path().join(format!("drafts-{console}")));
+            let draft = crate::drafts::build_draft(
+                &queue,
+                &zip_path,
+                "AV-1234",
+                console,
+                &crate::drafts::BuildOptions::default(),
+            )
+            .unwrap();
+            assert_eq!(draft.status, crate::drafts::DraftStatus::Pending, "pii={:?}", draft.pii_counts);
+            assert!(draft.stats.avg_fps > 29.0);
+            assert_eq!(draft.stats.total_frames, 3);
+            assert!(!draft.files.iter().any(|fl| fl.text.contains("Alice")));
+
+            let wrong_console = if console == "S" { "X" } else { "S" };
+            assert!(crate::drafts::build_draft(
+                &queue,
+                &zip_path,
+                "AV-1234",
+                wrong_console,
+                &crate::drafts::BuildOptions::default(),
+            )
+            .is_err());
+        }
+    }
+
+    #[test]
+    fn flight_unlock_env_vars_unlocks_larp_jaxe_vesper_and_victory_families() {
+        let map_for = |family, prefixes: &[&str], cap| -> std::collections::BTreeMap<String, String> {
+            let pfx: Vec<String> = prefixes.iter().map(|s| s.to_string()).collect();
+            flight_unlock_env_vars(family, &pfx, cap)
+                .into_iter()
+                .collect()
+        };
+
+        let larp = map_for(
+            scene_runner::PortFamily::Tequila,
+            &["LARP_", "VODKA_", "TEQUILA_"],
+            240,
+        );
+        for p in ["LARP_", "VODKA_", "TEQUILA_"] {
+            assert_eq!(larp.get(&format!("{p}FRAME_RATE")).map(String::as_str), Some("240"));
+            assert_eq!(larp.get(&format!("{p}VSYNC")).map(String::as_str), Some("0"));
+            assert_eq!(larp.get(&format!("{p}FRAME_GENERATION")).map(String::as_str), Some("0"));
+            assert_eq!(larp.get(&format!("{p}FRAMEGEN")).map(String::as_str), Some("0"));
+            assert_eq!(larp.get(&format!("{p}MFG_UNLOCKER")).map(String::as_str), Some("0"));
+            assert_eq!(larp.get(&format!("{p}NO_MFG_UNLOCKER")).map(String::as_str), Some("1"));
+            assert!(!larp.contains_key(&format!("{p}FRAME_INTERVAL_US")));
+            assert!(!larp.contains_key(&format!("{p}TITLE_FPS")));
+        }
+
+        for (family, pfx) in [
+            (scene_runner::PortFamily::Jaxe, "JAXE_"),
+            (scene_runner::PortFamily::Vesper, "VESPER_"),
+            (scene_runner::PortFamily::Victory, "VICTORY_"),
+            (scene_runner::PortFamily::Victory, "KELVAROQ_"),
+        ] {
+            let m = map_for(family, &[pfx], 240);
+            assert_eq!(m.get(&format!("{pfx}FRAME_RATE")).map(String::as_str), Some("240"));
+            assert_eq!(m.get(&format!("{pfx}VSYNC")).map(String::as_str), Some("0"));
+            assert_eq!(m.get(&format!("{pfx}FRAME_INTERVAL_MS")).map(String::as_str), Some("0"));
+            assert_eq!(m.get(&format!("{pfx}FRAME_INTERVAL_US")).map(String::as_str), Some("1000"));
+            assert_eq!(m.get(&format!("{pfx}TITLE_FPS")).map(String::as_str), Some("240"));
+        }
+
+        // Passing 0 must fall back to 240 so LARP_FRAME_RATE=0 never leaves the 30 FPS lock in place.
+        let zero = map_for(scene_runner::PortFamily::Vodka, &["LARP_"], 0);
+        assert_eq!(zero.get("LARP_FRAME_RATE").map(String::as_str), Some("240"));
     }
 }

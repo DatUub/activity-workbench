@@ -92,15 +92,12 @@ impl AppState {
             || self.active_ops.contains("fairbench-auto-send")
     }
     pub(super) fn common_issue(&self) -> Option<&'static str> {
-        if !self
-            .effective_kit_path()
-            .is_some_and(|p| p.join("run_fairbench.ps1").is_file())
-        {
-            Some("Choose the FairBench kit folder in Settings.")
-        } else if self.settings.game_exe.trim().is_empty() {
-            Some("Choose your game executable.")
+        if self.settings.game_exe.trim().is_empty() {
+            Some("Choose your GTA VI game executable.")
         } else if !Path::new(self.settings.game_exe.trim()).is_file() {
             Some("Game file not found. Choose the game executable again.")
+        } else if self.game_truekeys_warning.is_some() {
+            Some("Game folder has a replaced amd_fidelityfx_loader_xbox.dll (possible TrueKeys). Choose a clean game folder.")
         } else {
             None
         }
@@ -147,24 +144,43 @@ impl AppState {
         self.camera_issue()
     }
     pub(super) fn camera_issue(&self) -> Option<&'static str> {
+        if self.settings.game_exe.trim().is_empty() {
+            return Some("Step 1: Choose your GTA VI game executable.");
+        }
         if !Path::new(self.settings.game_exe.trim()).is_file() {
-            return Some("Choose a game executable.");
+            return Some("Step 1: Game file not found. Browse to game_scarlett_master.exe.");
+        }
+        if self.game_truekeys_warning.is_some() {
+            return Some("Step 1: Game folder has a replaced amd_fidelityfx_loader_xbox.dll (possible TrueKeys). Choose a clean game folder.");
         }
         if !Path::new(self.fairbench_exe.trim()).is_file() {
-            return Some("Choose or compile the build executable.");
+            return Some("Step 2: Pick a site build, paste a Git URL, or browse to a port .exe.");
         }
         if Path::new(self.fairbench_exe.trim()) == Path::new(self.settings.game_exe.trim()) {
-            return Some("Choose separate build and game executables.");
+            return Some("Step 2: Build executable must be separate from game_scarlett_master.exe.");
+        }
+        if let Some(warn) = &self.build_preflight_warning {
+            if warn.contains("GUI launcher") {
+                return Some("Step 2: That .exe is a GUI launcher. Pick the engine .exe instead (e.g. vodka.exe, tequila.exe, larp.exe, vesper.exe).");
+            }
+            if warn.contains("XEL/XCL") {
+                return Some("Step 2: XEL/XCL is not supported by VIrage v0.7.3 yet.");
+            }
+        }
+        if !workbench_core::flight::virage_tools_ready(&self.builds_base_dir)
+            && !self.settings.tool_downloads_enabled()
+        {
+            return Some("Step 4: Enable verified tool downloads (accepting the privacy notice) so Workbench can fetch VIrage v0.7.3.");
         }
         if !self.run_code.trim().is_empty() {
             if !valid_code(&self.run_code) {
-                return Some("Enter the claim code from Discord or clear it for a local run.");
+                return Some("Step 3: Enter the claim code from Discord or clear it for a local run.");
             }
             if self
                 .build_expires_at
                 .is_some_and(|t| t <= chrono::Utc::now().timestamp())
             {
-                return Some("Claim expired. Refresh your assignments.");
+                return Some("Step 3: Claim expired. Refresh your assignments.");
             }
         }
         None
@@ -191,6 +207,8 @@ impl AppState {
         self.run_code.clear();
         self.build_expires_at = None;
         self.fairbench_exe.clear();
+        self.build_preflight_warning = None;
+        self.build_detected_family = None;
         self.selected_site_build_label = None;
         self.build_status = "idle".into();
         self.build_last_line = None;
@@ -285,11 +303,7 @@ impl AppState {
             return self.pause_run(issue);
         }
         self.runner.phase = Phase::Running;
-        if self.settings.camera_first {
-            self.start_camera()
-        } else {
-            self.launch_fairbench_task()
-        }
+        self.start_camera()
     }
     pub(super) fn handle_queue(&mut self, action: QueueAction) -> Task<Message> {
         use QueueAction::*;
@@ -438,7 +452,8 @@ impl AppState {
                 return Task::none();
             }
             Game(path) if !self.runner_busy() => {
-                self.settings.game_exe = path.trim_matches('"').to_string()
+                self.settings.game_exe = path.trim_matches('"').to_string();
+                self.refresh_game_preflight();
             }
             BrowseGame if !self.runner_busy() => {
                 if let Some(p) = rfd::FileDialog::new()
@@ -447,6 +462,7 @@ impl AppState {
                     .pick_file()
                 {
                     self.settings.game_exe = p.display().to_string();
+                    self.refresh_game_preflight();
                 }
             }
             _ => return Task::none(),

@@ -12,6 +12,7 @@ mod appearance;
 mod camera;
 #[cfg(test)]
 mod flow_tests;
+mod fps_bars;
 mod run_queue;
 mod workspace;
 use run_queue::{Phase, QueueAction, RunQueue};
@@ -877,11 +878,15 @@ fn fairbench_profile_for_console(console: &str) -> &'static str {
     }
 }
 
-/// Human label for a console letter, as shown next to the runner picker.
+/// Human label for a console letter or `"BOTH"`, shown next to the runner picker.
 fn fairbench_profile_label(console: &str) -> &'static str {
-    match fairbench_profile_for_console(console) {
-        "series-x" => "Series X 4K (series-x)",
-        _ => "Series S 1080p (series-s)",
+    if console.trim().eq_ignore_ascii_case("BOTH") {
+        "Both \u{2014} Series S (1080p) then Series X (4K), 2-pass each"
+    } else {
+        match fairbench_profile_for_console(console) {
+            "series-x" => "Series X 4K (series-x)",
+            _ => "Series S 1080p (series-s)",
+        }
     }
 }
 
@@ -1522,6 +1527,9 @@ struct AppState {
     build_cancel: Arc<AtomicBool>,
     build_pid: Arc<Mutex<Option<u32>>>,
     camera: camera::CameraState,
+    game_truekeys_warning: Option<String>,
+    build_preflight_warning: Option<String>,
+    build_detected_family: Option<String>,
     fairbench_exe: String,
     fairbench_console: String,
     input_path: String,
@@ -1612,6 +1620,9 @@ impl AppState {
             build_cancel: Arc::new(AtomicBool::new(false)),
             build_pid: Arc::new(Mutex::new(None)),
             camera: camera::CameraState::default(),
+            game_truekeys_warning: None,
+            build_preflight_warning: None,
+            build_detected_family: None,
             fairbench_exe: String::new(),
             fairbench_console: "S".to_string(),
             input_path: String::new(),
@@ -1652,6 +1663,8 @@ impl AppState {
         // Fresh latest-session file for this launch; a failure here
         // surfaces through the warn-once path on the startup append.
         let _ = truncate_latest_log_file(&state.latest_log_path);
+        state.refresh_game_preflight();
+        state.refresh_build_preflight();
         let startup_line = format!(
             "{} [info] workbench started, settings={}, log={}",
             now_hms(),
@@ -1822,6 +1835,17 @@ impl AppState {
             self.update_status_text = line.clone();
             self.push_log_line(format!("{} [update] {line}", now_hms()));
         }
+    }
+
+    fn refresh_game_preflight(&mut self) {
+        self.game_truekeys_warning =
+            workbench_core::flight::check_game_preflight(&self.settings.game_exe);
+    }
+
+    fn refresh_build_preflight(&mut self) {
+        let (family, warning) = workbench_core::flight::check_build_preflight(&self.fairbench_exe);
+        self.build_detected_family = family;
+        self.build_preflight_warning = warning;
     }
 
     fn save_settings(&mut self) {
@@ -2196,6 +2220,7 @@ impl AppState {
         if is_pinned {
             if let Some(exe) = ready_exe_for_target(&base_dir, &target) {
                 self.fairbench_exe = exe.display().to_string();
+                self.refresh_build_preflight();
                 self.build_status = format!("ready: {}", exe.display());
                 self.log(
                     ToastKind::Info,
@@ -2979,6 +3004,10 @@ impl AppState {
                 let _ = instant;
                 self.now_unix = chrono::Utc::now().timestamp();
                 self.drain_fairbench_log();
+                if self.camera.active {
+                    self.camera.live_fps =
+                        self.camera.live_fps_slot.lock().ok().and_then(|g| *g);
+                }
                 self.drain_build_log();
                 self.drain_update_progress();
                 Task::none()
@@ -3187,11 +3216,12 @@ impl AppState {
                 match result {
                     Ok(exe) => {
                         self.fairbench_exe = exe.display().to_string();
+                        self.refresh_build_preflight();
                         self.build_status = format!("ready: {}", exe.display());
                         self.log(
                             ToastKind::Success,
                             format!(
-                                "build ready: {} (loaded into FairBench runner)",
+                                "build ready: {} (loaded into Freecam runner)",
                                 exe.display()
                             ),
                         );
@@ -3754,10 +3784,16 @@ impl AppState {
             }
             Message::FairbenchExeChanged(v) => {
                 self.fairbench_exe = v;
+                self.refresh_build_preflight();
                 Task::none()
             }
             Message::FairbenchConsoleChanged(v) => {
-                self.fairbench_console = v;
+                let upper = v.trim().to_ascii_uppercase();
+                self.fairbench_console = if upper == "BOTH" {
+                    "BOTH".to_string()
+                } else {
+                    normalized_console_or_s(&upper)
+                };
                 Task::none()
             }
             Message::BrowseFairbenchExe => {
@@ -3766,6 +3802,7 @@ impl AppState {
                     .pick_file()
                 {
                     self.fairbench_exe = path.display().to_string();
+                    self.refresh_build_preflight();
                 }
                 Task::none()
             }
@@ -3791,6 +3828,8 @@ impl AppState {
             Message::RunCodeChanged(v) => {
                 if !self.run_code.eq_ignore_ascii_case(v.trim()) {
                     self.fairbench_exe.clear();
+                    self.build_preflight_warning = None;
+                    self.build_detected_family = None;
                 }
                 self.build_expires_at = self
                     .assignments
@@ -3936,6 +3975,21 @@ impl AppState {
 
     fn single_view(&self) -> Element<'_, Message> {
         let importing = self.active_tab == Tab::Import;
+        let accent = appearance::Accent::for_settings(&self.settings).1;
+        fn compact_card<'a>(content: Element<'a, Message>) -> Element<'a, Message> {
+            container(content)
+                .width(Length::Fill)
+                .padding([8, 12])
+                .style(|_| container::Style {
+                    background: Some(iced::Background::Color(appearance::SURFACE)),
+                    border: iced::Border::default()
+                        .rounded(12)
+                        .width(1)
+                        .color(appearance::EDGE),
+                    ..Default::default()
+                })
+                .into()
+        }
         let mut col = column![row![
             text(if importing {
                 "Import result"
@@ -3943,121 +3997,104 @@ impl AppState {
                 "Single run"
             })
             .font(appearance::DISPLAY)
-            .size(27),
+            .size(24),
             space().width(Length::Fill),
             button(if importing {
                 "Back to single run"
             } else {
                 "Import result"
             })
+            .padding([5, 10])
             .on_press(Message::TabSelected(if importing {
                 Tab::Single
             } else {
                 Tab::Import
             })),
-            button("Clear selection").on_press_maybe(
-                (!self.runner_busy()).then_some(Message::Queue(QueueAction::ClearSelection))
-            )
+            button("Clear selection")
+                .padding([5, 10])
+                .on_press_maybe(
+                    (!self.runner_busy()).then_some(Message::Queue(QueueAction::ClearSelection))
+                )
         ]
         .align_y(iced::Alignment::Center)
-        .spacing(10),]
+        .spacing(8),]
         .width(Length::Fill)
-        .spacing(14);
+        .spacing(6);
         if importing {
-            col=col.push(text("Select a folder or ZIP, then confirm its claim code and console before reviewing the scrubbed draft.").size(15));
+            col = col.push(text("Select a folder or ZIP (Freecam 2-pass bundle or legacy FairBench ZIP), then confirm its claim code and console before reviewing the scrubbed draft.").size(14).color(appearance::MUTED));
             return scrollable(col.push(self.import_view()).padding([4, 14]))
                 .height(Length::Fill)
                 .width(Length::Fill)
                 .into();
         }
-        col=col.push(text("Leave the code empty for a local run. A Discord claim code loads the assigned build.").size(15))
-            .push(row![
-                text("Run code").width(132),
-                text_input("Optional for local runs", &self.run_code)
-                    .on_input(Message::RunCodeChanged).width(275),
-            ].align_y(iced::Alignment::Center).spacing(8))
-            .push(row![
-                text("Game executable").width(132),
-                text_input("Choose the game .exe", &self.settings.game_exe)
-                    .on_input(|v| Message::Queue(QueueAction::Game(v))).width(Length::Fill),
-                button("Browse").on_press(Message::Queue(QueueAction::BrowseGame))
-            ].align_y(iced::Alignment::Center).spacing(8));
 
-        // FairBench runner card.
-        let kit_path = self.effective_kit_path();
-        let kit_found = kit_path
-            .as_ref()
-            .map(|p| p.join("run_fairbench.ps1").exists())
-            .unwrap_or(false);
-        let mut kit_row = row![].spacing(8);
-        kit_row = kit_row.push(badge(
-            if kit_found {
-                "Kit detected"
-            } else {
-                "Kit missing"
-            },
-            if kit_found {
-                Color::from_rgb8(35, 95, 55)
-            } else {
-                Color::from_rgb8(140, 60, 30)
-            },
-        ));
-        if let Some(p) = &kit_path {
-            kit_row = kit_row.push(text(p.display().to_string()).size(12));
-        }
-        kit_row = kit_row
-            .push(space().width(Length::Fill))
-            .push(
-                button("Choose kit")
-                    .on_press_maybe((!self.runner_busy()).then_some(Message::BrowseKitPath)),
-            )
-            .align_y(iced::Alignment::Center);
-        let launch_enabled = self.manual_issue().is_none() && !self.runner_busy();
-        // Single source of truth for the runner console: a claim
-        // matching the loaded run code forces it (read-only badge);
-        // no claim / a both-consoles claim leaves a manual picker.
-        let claim_console = self.current_claim_runner_console();
-        let forced_console = match &claim_console {
-            ClaimRunnerConsole::Forced(c) => Some(c.clone()),
-            _ => None,
-        };
-        let effective_runner_console = forced_console
-            .clone()
-            .unwrap_or_else(|| normalized_console_or_s(&self.fairbench_console));
-        let profile_label = fairbench_profile_label(&effective_runner_console);
-        let exe_row = row![
-            text("Build executable").width(132),
-            text_input("Choose or compile the build .exe", &self.fairbench_exe)
-                .on_input(Message::FairbenchExeChanged)
-                .width(Length::Fill),
-            button("Browse").on_press(Message::BrowseFairbenchExe)
-        ]
-        .align_y(iced::Alignment::Center)
-        .spacing(8);
-        col = col.push(exe_row);
-        let mut exe_row = row![text("Console").width(132)]
+        // Compact 2-pass Freecam explainer banner.
+        col = col.push(compact_card(
+            row![
+                text("2-Pass Freecam (VIrage v0.7.3)")
+                    .font(appearance::DISPLAY)
+                    .size(14),
+                text("Warmup (6 zones) \u{2192} Measured (6 zones) \u{2192} Series S/X ZIP + FPS Bars")
+                    .size(12)
+                    .color(appearance::MUTED),
+                space().width(Length::Fill),
+                fps_bars::pill_badge("FPS unlocked \u{00b7} 240 cap \u{00b7} VSync off \u{00b7} native".into(), appearance::SUCCESS),
+                fps_bars::pill_badge("Idle \u{2264}15% / \u{2264}20%".into(), accent),
+            ]
+            .spacing(8)
             .align_y(iced::Alignment::Center)
-            .spacing(8);
-        if let Some(forced) = &forced_console {
-            exe_row = exe_row.push(badge(
-                &forced_console_badge_label(forced),
-                Color::from_rgb8(35, 95, 55),
-            ));
+            .width(Length::Fill)
+            .into(),
+        ));
+
+        // Step 1: GTA VI Game Folder.
+        let game_path = Path::new(self.settings.game_exe.trim());
+        let game_exists = game_path.is_file();
+        let game_clean = game_exists && self.game_truekeys_warning.is_none();
+        let game_badge = if game_clean {
+            fps_bars::pill_badge("Clean".into(), appearance::SUCCESS)
+        } else if game_exists {
+            fps_bars::pill_badge("TrueKeys warning".into(), appearance::DANGER)
         } else {
-            exe_row = exe_row
-                .push(
-                    pick_list(
-                        vec!["S".to_string(), "X".to_string()],
-                        Some(&self.fairbench_console),
-                        Message::FairbenchConsoleChanged,
-                    )
-                    .width(Length::Fixed(80.0)),
-                )
-                .push(text(profile_label).size(12));
+            fps_bars::pill_badge("Required".into(), appearance::AMBER)
+        };
+        let mut step1 = column![
+            row![
+                text("Step 1 \u{00b7} GTA VI game folder")
+                    .font(appearance::DISPLAY)
+                    .size(15),
+                space().width(Length::Fill),
+                game_badge,
+            ]
+            .spacing(8)
+            .align_y(iced::Alignment::Center),
+            row![
+                text_input("Browse to game_scarlett_master.exe", &self.settings.game_exe)
+                    .padding([5, 8])
+                    .size(13)
+                    .on_input(|v| Message::Queue(QueueAction::Game(v)))
+                    .width(Length::Fill),
+                button("Browse").padding([5, 10]).on_press_maybe(
+                    (!self.runner_busy()).then_some(Message::Queue(QueueAction::BrowseGame))
+                ),
+            ]
+            .align_y(iced::Alignment::Center)
+            .spacing(8),
+        ]
+        .spacing(5)
+        .width(Length::Fill);
+        if let Some(warn) = &self.game_truekeys_warning {
+            step1 = step1.push(text(warn.as_str()).size(12).color(appearance::DANGER));
+        } else if !self.settings.game_exe.trim().is_empty() && !game_exists {
+            step1 = step1.push(
+                text("File not found. Choose your GTA VI game_scarlett_master.exe.")
+                    .size(12)
+                    .color(appearance::AMBER),
+            );
         }
-        let exe_row = exe_row.width(Length::Fill);
-        // Clone & build row: verified site builds with a repo, plus
-        // the live build status. Success auto-fills the exe above.
+        col = col.push(compact_card(step1.into()));
+
+        // Step 2: Port Build (Site build, Git URL, or local .exe).
         let buildable = buildable_site_builds(&self.site_builds);
         let build_labels: Vec<String> = buildable.iter().map(site_build_label).collect();
         let has_build_selection = self
@@ -4069,7 +4106,7 @@ impl AppState {
         let build_status_text = if build_running {
             match &self.build_last_line {
                 Some(last) if !last.trim().is_empty() => {
-                    format!("{} — {last}", self.build_status)
+                    format!("{} \u{2014} {last}", self.build_status)
                 }
                 _ => self.build_status.clone(),
             }
@@ -4077,55 +4114,40 @@ impl AppState {
             self.build_status.clone()
         };
         let can_clone_build = has_build_selection && !self.runner_busy() && !build_running;
-        col = col
-            .push(exe_row)
-            .push(self.downloads_control())
-            .push(text("The VIrage camera plug-in flies six zones without a save or gamepad. Only standard runs create official drafts.").size(14))
-            .push(text(workspace::RUN_PLAN).size(14).color(appearance::MUTED));
-        let mut actions = row![
-            button("Start freecam")
-                .style(appearance::primary)
-                .padding([10, 18])
-                .on_press_maybe(
-                    (self.camera_issue().is_none() && !self.runner_busy())
-                        .then_some(Message::Camera(camera::Action::Launch))
-                ),
-            button("Start standard")
-                .padding([10, 18])
-                .on_press_maybe(launch_enabled.then_some(Message::LaunchFairBench))
-        ]
-        .spacing(12)
-        .align_y(iced::Alignment::Center);
-        if self.active_run.is_some() {
-            actions = actions.push(
-                button("Stop run")
-                    .style(iced::widget::button::danger)
-                    .on_press(Message::AbortFairBench),
-            );
-        } else if build_running {
-            actions = actions.push(
-                row![
-                    text("Preparing the build...").color(appearance::MUTED),
-                    button("Cancel")
-                        .style(iced::widget::button::danger)
-                        .on_press(Message::CancelBuildFetch),
-                ]
-                .spacing(10)
-                .align_y(iced::Alignment::Center),
-            );
-        } else if let Some(issue) = self.manual_issue() {
-            actions = actions.push(text(issue).size(15).color(appearance::AMBER));
-        }
-        col = col.push(actions);
-        let mut runner = column![
+        let build_exe_exists = Path::new(self.fairbench_exe.trim()).is_file();
+        let build_badge = if let Some(warn) = &self.build_preflight_warning {
+            if warn.contains("GUI launcher") {
+                fps_bars::pill_badge("Launcher .exe".into(), appearance::DANGER)
+            } else {
+                fps_bars::pill_badge("Unsupported".into(), appearance::AMBER)
+            }
+        } else if let Some(family) = &self.build_detected_family {
+            fps_bars::pill_badge(format!("Family: {family}"), appearance::SUCCESS)
+        } else if build_exe_exists {
+            fps_bars::pill_badge("Ready".into(), appearance::SUCCESS)
+        } else {
+            fps_bars::pill_badge("Required".into(), appearance::AMBER)
+        };
+        let mut step2 = column![
             row![
-                text("Site build"),
+                text("Step 2 \u{00b7} Port build")
+                    .font(appearance::DISPLAY)
+                    .size(15),
+                space().width(Length::Fill),
+                build_badge,
+            ]
+            .spacing(8)
+            .align_y(iced::Alignment::Center),
+            row![
+                text("Site build").width(86).size(13),
                 pick_list(
                     build_labels,
                     self.selected_site_build_label.as_ref(),
                     Message::SiteBuildSelected,
                 )
                 .placeholder("Choose a site build")
+                .padding([5, 8])
+                .text_size(13)
                 .style(|theme, status| {
                     let mut s = iced::widget::pick_list::default(theme, status);
                     s.placeholder_color = appearance::MUTED;
@@ -4133,8 +4155,8 @@ impl AppState {
                     s
                 })
                 .width(Length::Fill),
-                button("Refresh").on_press(Message::RefreshSiteBuilds),
-                button("Clone & build").on_press_maybe(if can_clone_build {
+                button("Refresh").padding([5, 10]).on_press(Message::RefreshSiteBuilds),
+                button("Clone & build").padding([5, 10]).on_press_maybe(if can_clone_build {
                     Some(Message::CloneAndBuildClicked)
                 } else {
                     None
@@ -4142,98 +4164,368 @@ impl AppState {
             ]
             .align_y(iced::Alignment::Center)
             .spacing(8),
+        ]
+        .spacing(5)
+        .width(Length::Fill);
+
+        if let Some(sb) = self.selected_site_build() {
+            let mut meta_parts = Vec::new();
+            if !sb.author.trim().is_empty() {
+                meta_parts.push(format!("by {}", sb.author.trim()));
+            }
+            if !sb.status.trim().is_empty() {
+                meta_parts.push(sb.status.trim().to_string());
+            }
+            if sb.verified {
+                meta_parts.push("verified".to_string());
+            }
+            if let Some(tag) = sb.tag.as_deref().filter(|t| !t.trim().is_empty()) {
+                meta_parts.push(format!("tag {tag}"));
+            } else if let Some(v) = sb.version_raw.as_deref().filter(|t| !t.trim().is_empty()) {
+                meta_parts.push(format!("v{v}"));
+            }
+            if let Some(c) = sb.commit.as_deref().filter(|t| !t.trim().is_empty()) {
+                meta_parts.push(c.chars().take(9).collect::<String>());
+            }
+            if let Some(host) = sb.repo_host.as_deref().filter(|t| !t.trim().is_empty()) {
+                meta_parts.push(host.to_string());
+            }
+            if !meta_parts.is_empty() {
+                step2 = step2.push(
+                    text(meta_parts.join(" \u{00b7} "))
+                        .size(11)
+                        .color(appearance::MUTED),
+                );
+            }
+        }
+
+        // Latest local Series S / X FPS bar preview for the selected build or exe.
+        let match_name = self
+            .selected_site_build()
+            .map(|b| b.name.clone())
+            .or_else(|| self.build_detected_family.clone())
+            .or_else(|| {
+                Path::new(self.fairbench_exe.trim())
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .map(|s| s.to_string())
+            });
+        if let Some(needle) = match_name.filter(|s| !s.trim().is_empty()) {
+            let needle_l = needle.trim().to_ascii_lowercase();
+            let preview_rows: Vec<_> =
+                fps_bars::build_comparison_rows(&self.camera.history, fps_bars::ResultsConsoleFilter::All)
+                    .into_iter()
+                    .filter(|r| {
+                        let b = r.build.trim().to_ascii_lowercase();
+                        b == needle_l || b.contains(&needle_l) || needle_l.contains(&b)
+                    })
+                    .take(2)
+                    .collect();
+            if !preview_rows.is_empty() {
+                let pmax = preview_rows
+                    .iter()
+                    .map(|r| r.avg_fps)
+                    .fold(60.0_f64, f64::max)
+                    * 1.1;
+                for pr in preview_rows {
+                    let c_color = if pr.console == "X" {
+                        iced::color!(0x4d9fff)
+                    } else {
+                        accent
+                    };
+                    step2 = step2.push(fps_bars::fps_bar_row(
+                        format!("Last local: {}", pr.build),
+                        Some((format!("Series {}", pr.console), c_color)),
+                        pr.avg_fps,
+                        pmax,
+                        format!("{} frames", pr.frames),
+                        accent,
+                    ));
+                }
+            }
+        }
+
+        let mut git_row = row![
+            text("Git URL").width(86).size(13),
+            text_input(
+                "https://github.com/owner/repo or .../releases/tag/v1.0",
+                &self.custom_repo_url,
+            )
+            .padding([5, 8])
+            .size(13)
+            .on_input(Message::CustomRepoUrlChanged)
+            .width(Length::Fill),
+            button("Clone URL").padding([5, 10]).on_press_maybe(
+                (!self.custom_repo_url.trim().is_empty() && !self.runner_busy() && !build_running)
+                    .then_some(Message::CloneCustomRepoClicked)
+            ),
+        ]
+        .align_y(iced::Alignment::Center)
+        .spacing(8);
+        if build_running {
+            git_row = git_row.push(
+                button("Cancel")
+                    .padding([5, 10])
+                    .style(iced::widget::button::danger)
+                    .on_press(Message::CancelBuildFetch),
+            );
+        }
+        step2 = step2.push(git_row).push(
             row![
-                text("Git URL"),
-                text_input(
-                    "https://github.com/owner/repo or .../releases/tag/v1.0",
-                    &self.custom_repo_url,
-                )
-                .on_input(Message::CustomRepoUrlChanged)
-                .width(Length::Fill),
-                button("Clone URL").on_press_maybe(
-                    (!self.custom_repo_url.trim().is_empty() && !self.runner_busy() && !build_running)
-                        .then_some(Message::CloneCustomRepoClicked)
+                text("Build exe").width(86).size(13),
+                text_input("Choose or compile the port .exe", &self.fairbench_exe)
+                    .padding([5, 8])
+                    .size(13)
+                    .on_input(Message::FairbenchExeChanged)
+                    .width(Length::Fill),
+                button("Browse").padding([5, 10]).on_press_maybe(
+                    (!self.runner_busy()).then_some(Message::BrowseFairbenchExe)
                 ),
             ]
             .align_y(iced::Alignment::Center)
             .spacing(8),
-            kit_row,
+        );
+        if let Some(warn) = &self.build_preflight_warning {
+            step2 = step2.push(text(warn.as_str()).size(12).color(appearance::DANGER));
+        }
+        if build_status_text != "idle" {
+            step2 = step2.push(
+                text(truncate_status_line(&build_status_text, 120))
+                    .size(12)
+                    .color(appearance::MUTED),
+            );
+        }
+        col = col.push(compact_card(step2.into()));
+
+        // Step 3: Console target & optional Discord run code.
+        let claim_console = self.current_claim_runner_console();
+        let forced_console = match &claim_console {
+            ClaimRunnerConsole::Forced(c) => Some(c.clone()),
+            _ => None,
+        };
+        let is_both = forced_console.is_none()
+            && self.fairbench_console.trim().eq_ignore_ascii_case("BOTH");
+        let effective_label = if is_both {
+            "BOTH".to_string()
+        } else {
+            forced_console
+                .clone()
+                .unwrap_or_else(|| normalized_console_or_s(&self.fairbench_console))
+        };
+        let mut console_row = row![text("Console").width(86).size(13)]
+            .align_y(iced::Alignment::Center)
+            .spacing(6);
+        if let Some(forced) = &forced_console {
+            console_row = console_row.push(badge(
+                &forced_console_badge_label(forced),
+                Color::from_rgb8(35, 95, 55),
+            ));
+        } else {
+            for (val, label) in [
+                ("S", "Series S (1080p)"),
+                ("X", "Series X (4K)"),
+                ("BOTH", "Both (S + X)"),
+            ] {
+                let selected = effective_label == val;
+                let value_owned = val.to_string();
+                console_row = console_row.push(
+                    button(text(label).size(12))
+                        .padding([5, 11])
+                        .style(move |theme: &Theme, status| {
+                            if selected {
+                                appearance::primary(theme, status)
+                            } else {
+                                appearance::secondary(theme, status)
+                            }
+                        })
+                        .on_press_maybe(
+                            (!self.runner_busy())
+                                .then_some(Message::FairbenchConsoleChanged(value_owned)),
+                        ),
+                );
+            }
+            console_row = console_row.push(
+                text(fairbench_profile_label(&effective_label))
+                    .size(11)
+                    .color(appearance::MUTED),
+            );
+        }
+        let step3 = column![
             row![
-                checkbox(self.settings.idle_preflight)
-                    .label("Wait for idle CPU and GPU")
-                    .on_toggle(|v| Message::ToggleSetting(SettingToggle::IdlePreflight, v)),
+                text("Step 3 \u{00b7} Console target & claim")
+                    .font(appearance::DISPLAY)
+                    .size(15),
                 space().width(Length::Fill),
-                button("Run preferences").on_press(Message::TabSelected(Tab::Settings)),
+                text(if matches!(claim_console, ClaimRunnerConsole::Both) {
+                    "Claim allows both consoles"
+                } else {
+                    "Exports scrubbed Series S/X bundle"
+                })
+                .size(11)
+                .color(if matches!(claim_console, ClaimRunnerConsole::Both) {
+                    accent
+                } else {
+                    appearance::MUTED
+                }),
+            ]
+            .align_y(iced::Alignment::Center)
+            .width(Length::Fill),
+            console_row,
+            row![
+                text("Run code").width(86).size(13),
+                text_input("Optional \u{2014} leave blank for local run", &self.run_code)
+                    .padding([5, 8])
+                    .size(13)
+                    .on_input(Message::RunCodeChanged)
+                    .width(Length::Fixed(270.0)),
+                text("Discord claim code auto-loads the assigned build.")
+                    .size(11)
+                    .color(appearance::MUTED),
             ]
             .align_y(iced::Alignment::Center)
             .spacing(8),
         ]
-        .spacing(12);
-        if build_status_text != "idle" {
-            runner = runner.push(
-                text(truncate_status_line(&build_status_text, 115))
-                    .size(14)
-                    .color(appearance::MUTED),
+        .spacing(5)
+        .width(Length::Fill);
+        col = col.push(compact_card(step3.into()));
+
+        // Step 4: Tools & Launch (Freecam-only!).
+        let tools_on_disk = workbench_core::flight::virage_tools_ready(&self.builds_base_dir);
+        let tools_badge = if tools_on_disk {
+            fps_bars::pill_badge("VIrage v0.7.3 ready".into(), appearance::SUCCESS)
+        } else if self.settings.tool_downloads_enabled() {
+            fps_bars::pill_badge("Auto-download enabled".into(), accent)
+        } else {
+            fps_bars::pill_badge("Enable downloads".into(), appearance::AMBER)
+        };
+        let cta_label = if is_both {
+            "Start freecam (Series S + X \u{00b7} 2-pass each)"
+        } else if effective_label == "X" {
+            "Start freecam (Series X \u{00b7} 2-pass)"
+        } else {
+            "Start freecam (Series S \u{00b7} 2-pass)"
+        };
+        let camera_issue = self.camera_issue();
+        let mut actions = row![button(cta_label)
+            .style(appearance::primary)
+            .padding([8, 16])
+            .on_press_maybe(
+                (camera_issue.is_none() && !self.runner_busy())
+                    .then_some(Message::Camera(camera::Action::Launch))
+            )]
+        .spacing(10)
+        .align_y(iced::Alignment::Center);
+        if self.active_run.is_some() {
+            actions = actions.push(
+                button("Stop run")
+                    .padding([8, 14])
+                    .style(iced::widget::button::danger)
+                    .on_press(Message::AbortFairBench),
             );
+        } else if build_running {
+            actions = actions.push(text("Preparing the build\u{2026}").size(12).color(appearance::MUTED));
+        } else if let Some(issue) = camera_issue {
+            actions = actions.push(text(issue).size(12).color(appearance::AMBER));
         }
-        if matches!(claim_console, ClaimRunnerConsole::Both) {
-            runner = runner.push(text("claim allows both — choose console").size(12));
-        }
-        if let Some(sample) = self
-            .fairbench_live_telemetry
-            .as_ref()
-            .filter(|s| s.has_any())
-        {
-            let label = if self.active_run.is_some() {
-                "live telemetry"
-            } else {
-                "last telemetry"
-            };
-            runner =
-                runner.push(text(format!("{label}: {}", live_telemetry_line(sample))).size(12));
-        }
+
+        let mut step4 = column![
+            row![
+                text("Step 4 \u{00b7} Tools & launch")
+                    .font(appearance::DISPLAY)
+                    .size(15),
+                space().width(Length::Fill),
+                tools_badge,
+            ]
+            .spacing(8)
+            .align_y(iced::Alignment::Center),
+            row![
+                self.downloads_control(),
+                space().width(Length::Fill),
+                checkbox(self.settings.idle_preflight)
+                    .label("Wait for idle CPU/GPU")
+                    .on_toggle(|v| Message::ToggleSetting(SettingToggle::IdlePreflight, v))
+                    .size(16)
+                    .text_size(13),
+                button("Preferences")
+                    .padding([4, 9])
+                    .on_press(Message::TabSelected(Tab::Settings)),
+            ]
+            .align_y(iced::Alignment::Center)
+            .spacing(10),
+            actions,
+        ]
+        .spacing(6)
+        .width(Length::Fill);
+
         if let Some(run) = &self.active_run {
-            runner = runner.push(text(format!(
-                "{} running since {}: {} [{}]{}",
-                if self.camera.active {
-                    "VIrage"
-                } else {
-                    "FairBench"
-                },
-                run.started_at,
-                run.exe,
-                run.profile,
-                run.pid.map(|p| format!(" pid {p}")).unwrap_or_default()
-            )));
+            step4 = step4.push(
+                text(format!(
+                    "{} running since {}: {} [{}]{}",
+                    if self.camera.active {
+                        "VIrage"
+                    } else {
+                        "Runner"
+                    },
+                    run.started_at,
+                    run.exe,
+                    run.profile,
+                    run.pid.map(|p| format!(" pid {p}")).unwrap_or_default()
+                ))
+                .size(12)
+                .color(appearance::MUTED),
+            );
             if self.camera.active {
-                runner = runner.push(text(self.camera.progress()).size(14));
+                step4 = step4.push(fps_bars::progress_bar(
+                    self.camera.overall_fraction(),
+                    self.camera.progress_title(),
+                    self.camera.progress(),
+                    accent,
+                ));
+                if let Some(fps) = self.camera.live_fps {
+                    step4 = step4.push(fps_bars::fps_bar_row(
+                        "Live FPS".into(),
+                        Some(("Live".into(), accent)),
+                        fps,
+                        fps.max(60.0) * 1.1,
+                        "Read-only victory.log".into(),
+                        accent,
+                    ));
+                } else {
+                    step4 = step4.push(
+                        text("Measuring via VIrage DXGI\u{2026}")
+                            .size(12)
+                            .color(appearance::MUTED),
+                    );
+                }
             }
-            let mut pane = column![text("Live log").size(14)]
+            let mut pane = column![text("Live log").size(13)]
                 .spacing(2)
                 .width(Length::Fill);
             for line in &self.log_lines {
                 pane = pane.push(text(line.as_str()).font(Font::MONOSPACE).size(11));
             }
-            runner = runner.push(
+            step4 = step4.push(
                 scrollable(pane)
                     .height(Length::Fixed(120.0))
                     .width(Length::Fill),
             );
         }
-        col = col.push(card(runner));
+        col = col.push(compact_card(step4.into()));
 
         if let Some(last) = &self.runner.last_result {
             col = col.push(
                 row![
                     text(truncate_status_line(last, 95))
-                        .size(15)
+                        .size(13)
                         .width(Length::Fill),
-                    button("View drafts").on_press(Message::TabSelected(Tab::Drafts))
+                    button("View drafts")
+                        .padding([5, 10])
+                        .on_press(Message::TabSelected(Tab::Drafts))
                 ]
                 .spacing(10),
             );
         }
-        scrollable(col.padding([4, 14]))
+        scrollable(col.padding([2, 10]))
             .height(Length::Fill)
             .width(Length::Fill)
             .into()
@@ -4666,46 +4958,28 @@ impl AppState {
     }
 
     fn gates_view(&self) -> Element<'_, Message> {
-        let logs_display = match self.gate_logs_dir() {
-            Some(p) => p.display().to_string(),
-            None => {
-                "assets/fairbench-kit/logs (kit not detected; set a kit path override in Settings)"
-                    .to_string()
-            }
-        };
         let mut col = column![
             text("Results").font(appearance::DISPLAY).size(27),
             hrule(),
-            row![
-                button("Refresh").on_press_maybe(if self.gate_runs_loading {
-                    None
-                } else {
-                    Some(Message::RefreshGateRuns)
-                }),
-                text(format!("logs dir: {logs_display}")).size(12),
-            ]
+            row![button("Refresh").on_press_maybe(if self.gate_runs_loading {
+                None
+            } else {
+                Some(Message::RefreshGateRuns)
+            })]
             .spacing(8),
         ]
         .spacing(10)
         .width(Length::Fill);
 
-        if !self.camera.history.is_empty() {
-            col = col.push(self.camera_view());
-        }
-        col = col.push(
-            text("Standard benchmarks")
-                .font(appearance::DISPLAY)
-                .size(21),
-        );
-        if self.gate_runs_loading && self.gate_runs.is_empty() {
-            col = col.push(text("Loading gate runs..."));
-        } else if self.gate_runs.is_empty() {
-            col = col.push(text(format!(
-                "No gate runs found under {logs_display}. Run FairBench first \
-                 (see Run queue or Single run) so a gate_receipt.json is written, or \
-                 check the kit path override in Settings."
-            )));
+        col = col.push(self.camera_view());
+        if self.gate_runs.is_empty() {
+            // Keep Results focused on Freecam FPS bars unless legacy FairBench receipts exist.
         } else {
+            col = col.push(
+                text("Legacy standard runs")
+                    .font(appearance::DISPLAY)
+                    .size(21),
+            );
             // Left: run list (name + overall badge).
             let mut left = column![text("Runs").size(16)]
                 .spacing(6)

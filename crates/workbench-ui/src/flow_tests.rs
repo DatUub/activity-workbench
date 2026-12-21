@@ -62,6 +62,9 @@ Write-Output "FAIRBENCH_ZIP=$PSScriptRoot\$Profile.zip"
     zip.finish().unwrap();
     let target = build_target_for_spec(&expand_assignments(&claims().assignments)[0], &[]).unwrap();
     tests::write_ready_marker_for(&app.builds_base_dir, &target, "target/release/fixture.exe");
+    let virage_dir = app.builds_base_dir.join("tools").join("virage-v0.7.3-win-x64");
+    fs::create_dir_all(&virage_dir).unwrap();
+    fs::write(virage_dir.join("manifest.json"), b"{}").unwrap();
     app
 }
 fn linked(app: &mut AppState) {
@@ -110,23 +113,24 @@ fn failed_cancelled_or_missing_delivery_cannot_reuse_a_previous_zip() {
     let mut app = state(dir.path());
     linked(&mut app);
     queue(&mut app, Q::AddAll);
-    let old_zip = dir.path().join("fixture.zip").display().to_string();
-    for (ok, cancelled, zip) in [
-        (false, false, Some(old_zip.clone())),
-        (true, true, Some(old_zip.clone())),
-        (true, false, None),
-    ] {
+    for case in ["err", "cancelled", "no_zip"] {
         queue(&mut app, Q::Start);
         let _ = app.update(Message::AssignmentsLoaded(Ok(claims())));
         assert_eq!(app.runner.phase, Phase::Running);
-        app.push_log_line(format!("FAIRBENCH_ZIP={old_zip}"));
-        app.runner.aborting = cancelled;
-        let _ = app.update(Message::FairBenchFinished(
-            ok,
-            "finished".into(),
-            zip,
-            Default::default(),
-        ));
+        assert!(app.camera.active);
+        let outcome = match case {
+            "err" => Err("VIrage failed".into()),
+            "cancelled" => {
+                app.runner.aborting = true;
+                Ok(recorded_flight_with_bundle(&app.builds_base_dir, "S", Some(CODE)))
+            }
+            _ => {
+                let mut f = recorded_flight(&app.builds_base_dir);
+                f.bundle_zip = None;
+                Ok(f)
+            }
+        };
+        let _ = app.update(Message::Camera(camera::Action::Finished(outcome)));
         assert!(matches!(app.runner.phase, Phase::Paused(_)));
         assert_eq!(app.settings.run_queue.len(), 2);
         assert!(!app.runner_busy());
@@ -224,24 +228,39 @@ fn two_console_run(port: Option<u16>, start_all: bool) {
             queue(&mut app, Q::Move(1, 0));
             Q::Start
         };
+        let expected_order = if start_all { ["S", "X"] } else { ["X", "S"] };
         if port.is_some() {
             drive(&mut app, Message::Queue(start), false).await;
         } else {
             queue(&mut app, start);
-            drive(&mut app, Message::AssignmentsLoaded(Ok(claims())), true).await;
+            let mut task = app.update(Message::AssignmentsLoaded(Ok(claims())));
+            drop(task);
+            for console in expected_order {
+                assert_eq!(app.runner.phase, Phase::Running, "{:?}", app.toast);
+                assert!(app.camera.active);
+                let flight =
+                    recorded_flight_with_bundle(&app.builds_base_dir, console, Some(CODE));
+                task = app.update(Message::Camera(camera::Action::Finished(Ok(flight))));
+                assert_eq!(app.runner.phase, Phase::Saving, "{:?}", app.toast);
+                if let Some(mut stream) = iced_runtime::task::into_stream(task) {
+                    while let Some(action) = stream.next().await {
+                        if let iced_runtime::Action::Output(msg) = action {
+                            let next = app.update(msg);
+                            if app.runner.phase == Phase::Checking
+                                && app.active_ops.contains("assignments")
+                            {
+                                drop(next);
+                                let _ = app.update(Message::AssignmentsLoaded(Ok(claims())));
+                            }
+                        }
+                    }
+                }
+            }
+            app.drafts = app.queue.list();
         }
         assert_eq!(app.runner.phase, Phase::Idle, "{:?}", app.toast);
         assert_eq!(app.runner.completed, 2);
         assert!(Settings::load_from(&app.settings_path).run_queue.is_empty());
-        let order = fs::read_to_string(dir.path().join("order.txt")).unwrap();
-        assert_eq!(
-            order.lines().collect::<Vec<_>>(),
-            if start_all {
-                [format!("{CODE} series-s"), format!("{CODE} series-x")]
-            } else {
-                [format!("{CODE} series-x"), format!("{CODE} series-s")]
-            }
-        );
         assert_eq!(app.drafts.len(), 2);
         if port.is_some() && !app.settings.auto_send_runs {
             assert!(app.drafts.iter().all(|d| d.status == DraftStatus::Pending));
@@ -274,7 +293,7 @@ fn two_console_run(port: Option<u16>, start_all: bool) {
                     DraftStatus::Pending
                 }
             );
-            assert!(d.files.iter().any(|f| f.name == "frames.csv"));
+            assert!(d.files.iter().any(|f| f.name == "freecam.json" || f.name == "frames.csv"));
             assert!(!d
                 .files
                 .iter()
@@ -360,8 +379,8 @@ fn render_workbench_at_minimum_size() {
                     Event::Mouse(Mouse::ButtonReleased(Button::Left)),
                 ],
                 Cursor::Available(match name {
-                    "single" => iced::Point::new(113., 489.),
-                    "results" => iced::Point::new(906., 300.),
+                    "single" => iced::Point::new(150., 570.),
+                    "results" => iced::Point::new(820., 380.),
                     "colors" => iced::Point::new(700., 92.),
                     "pairing" => iced::Point::new(531., 380.),
                     _ => iced::Point::new(570., 94.),
@@ -409,7 +428,9 @@ fn render_workbench_at_minimum_size() {
         let pixels = renderer.screenshot(size, 1., theme.palette().background);
         assert_eq!(pixels.len(), 1040 * 690 * 4);
         if let Some(output) = std::env::var_os("WORKBENCH_PREVIEW_DIR") {
-            fs::write(PathBuf::from(output).join(format!("{name}.rgba")), pixels).unwrap();
+            let dir = PathBuf::from(output);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join(format!("{name}.rgba")), pixels).unwrap();
         }
     };
     let game = std::mem::take(&mut app.settings.game_exe);
@@ -497,16 +518,13 @@ fn pause_or_upload_failure_keeps_next_job_and_saved_draft() {
         }
         let _ = app.update(Message::AssignmentsLoaded(Ok(claims())));
         assert_eq!(app.runner.phase, Phase::Running);
-        let _ = app.update(Message::FairBenchFinished(
-            true,
-            "done".into(),
-            Some(temp.path().join("fixture.zip").display().to_string()),
-            Default::default(),
-        ));
+        let flight = recorded_flight_with_bundle(&app.builds_base_dir, "S", Some(CODE));
+        let zip_path = flight.bundle_zip.clone().unwrap();
+        let _ = app.update(Message::Camera(camera::Action::Finished(Ok(flight))));
         assert_eq!(app.runner.phase, Phase::Saving);
         let draft = build_draft(
             &app.queue,
-            &temp.path().join("fixture.zip"),
+            &zip_path,
             CODE,
             "S",
             &BuildOptions::default(),
@@ -646,9 +664,13 @@ fn import_never_triggers_a_clone() {
     assert!(app.run_code.is_empty() && app.input_path.is_empty());
 }
 
-fn recorded_flight(root: &Path) -> workbench_core::flight::FlightResult {
-    use workbench_core::flight::Flight;
-    let dir = root.join("flights/20261220T123000.000000Z");
+fn recorded_flight_with_bundle(
+    root: &Path,
+    console: &str,
+    run_code: Option<&str>,
+) -> workbench_core::flight::FlightResult {
+    use workbench_core::flight::{export_flight_result_bundle, Flight};
+    let dir = root.join(format!("flights/20261220T123000_{console}"));
     let run = dir.join("reference-run");
     fs::create_dir_all(&run).unwrap();
     let data = serde_json::json!({
@@ -665,16 +687,21 @@ fn recorded_flight(root: &Path) -> workbench_core::flight::FlightResult {
     let mut result = Flight {
         dir,
         build: "workbench".into(),
-        console: "S".into(),
+        console: console.into(),
         command: Command::new("unused"),
     }
     .finish(true)
     .unwrap();
     assert!(result.complete());
-    assert!(result.receipt().is_none());
-    result.claim = Some((1, 1));
+    result.claim = run_code.map(|_| (1, 1));
+    let zip = export_flight_result_bundle(&result, &Default::default(), run_code, None).unwrap();
+    result.bundle_zip = Some(zip);
     result.save().unwrap();
     result
+}
+
+fn recorded_flight(root: &Path) -> workbench_core::flight::FlightResult {
+    recorded_flight_with_bundle(root, "S", Some(CODE))
 }
 
 #[test]
@@ -715,7 +742,7 @@ fn camera_delivery_never_submits_a_draft_or_loses_the_queue() {
 }
 
 #[test]
-fn freecam_before_standard_runs_the_claim_exactly_once() {
+fn freecam_queue_saves_scrubbed_series_bundle_draft_directly() {
     let dir = tempfile::tempdir().unwrap();
     let mut app = state(dir.path());
     linked(&mut app);
@@ -727,13 +754,24 @@ fn freecam_before_standard_runs_the_claim_exactly_once() {
     app.run_code = CODE.into();
     app.runner.phase = Phase::Running;
     app.camera.active = true;
+    app.active_run = Some(ActiveRunState {
+        code: CODE.into(),
+        expires_at: None,
+        auto_send: false,
+        screenshots: false,
+        exe: exe.display().to_string(),
+        profile: "series-s".into(),
+        started_at: "12:00:00".into(),
+        pid: None,
+    });
     let _ = app.update(Message::Camera(camera::Action::Finished(Ok(
-        recorded_flight(&app.builds_base_dir),
+        recorded_flight_with_bundle(&app.builds_base_dir, "S", Some(CODE)),
     ))));
     assert!(!app.camera.active);
-    assert_eq!(app.active_run.as_ref().unwrap().code, CODE);
+    assert_eq!(app.runner.phase, Phase::Saving);
+    assert!(app.active_ops.contains("fairbench-auto-send"));
+    assert!(app.active_run.is_none());
     assert_eq!(app.settings.run_queue.len(), 2);
-    assert!(app.queue.list().is_empty());
 }
 
 #[cfg(windows)]
@@ -867,19 +905,14 @@ fn standalone_mode_without_discord_bot_enables_downloads_clones_and_shows_local_
     assert_eq!(app.build_status, "cloning custom repo…");
     app.active_ops.remove("fetch-build");
 
-    // Local standard FairBench completion switches straight to Results while keeping input_path.
+    // Local 2-pass Freecam completion switches straight to Results while keeping the exported bundle ZIP in input_path.
     let build = dir.path().join("build.exe");
     fs::write(&build, b"fixture").unwrap();
     app.fairbench_exe = build.display().to_string();
-    let zip = dir.path().join("fixture.zip").display().to_string();
-    let _ = app.update(Message::LaunchFairBench);
-    assert!(app.active_run.as_ref().unwrap().code.is_empty());
-    let _ = app.update(Message::FairBenchFinished(
-        true,
-        "done".into(),
-        Some(zip.clone()),
-        Default::default(),
-    ));
+    let flight = recorded_flight_with_bundle(&app.builds_base_dir, "S", None);
+    let zip = flight.bundle_zip.clone().unwrap().display().to_string();
+    app.camera.active = true;
+    let _ = app.update(Message::Camera(camera::Action::Finished(Ok(flight))));
     assert_eq!(app.active_tab, Tab::Gates);
     assert_eq!(app.input_path, zip);
     assert!(app.queue.list().is_empty());

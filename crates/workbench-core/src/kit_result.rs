@@ -39,7 +39,8 @@ pub(crate) fn inspect(
         && root.contains_key("build-info.json");
     let fairbench = root.contains_key("manifest.json")
         && (root.contains_key("fair.json") || root.contains_key("run_summary.json"));
-    if !official && !fairbench {
+    let freecam = root.contains_key("freecam.json") && root.contains_key("manifest.json");
+    if !official && !fairbench && !freecam {
         return Ok(None);
     }
 
@@ -54,10 +55,14 @@ pub(crate) fn inspect(
     };
     let manifest = read("manifest.json")?;
     let fair = read("fair.json")?;
+    let freecam_doc = read("freecam.json")?;
     let summary = read("run_summary.json")?;
     let site = read("site.json")?;
     for tag in [
         &manifest["profile"],
+        &manifest["console"],
+        &freecam_doc["profile"],
+        &freecam_doc["console"],
         &fair["profile"],
         &fair["console"],
         &site["console"],
@@ -99,6 +104,21 @@ pub(crate) fn inspect(
         }
     }
     let mut stats = FrameStats::default();
+    if freecam {
+        crashed |= freecam_doc["crashed"] == true || freecam_doc["complete"] == false;
+        if !crashed {
+            stats.avg_fps = number(&freecam_doc["avg_fps"]);
+            stats.median_fps = number(&freecam_doc["median_fps"]);
+            stats.median_ms = number(&freecam_doc["median_ms"]);
+            if stats.median_ms == 0.0 {
+                stats.median_ms = number(&freecam_doc["mean_ms"]);
+            }
+            stats.p95_ms = number(&freecam_doc["p95_ms"]);
+            stats.p99_ms = number(&freecam_doc["p99_ms"]);
+            stats.total_frames = freecam_doc["total_frames"].as_u64().unwrap_or_default();
+        }
+        return Ok(Some(ResultSummary { stats, crashed }));
+    }
     let order = if console == "S" {
         ["openworld-rtoff", "openworld", "prologue"]
     } else {
@@ -221,5 +241,33 @@ mod tests {
         let result = inspect(&summary_oom, "S").unwrap().unwrap();
         assert!(result.crashed);
         assert_eq!(result.stats.avg_fps, 0.0);
+    }
+
+    #[test]
+    fn freecam_2pass_bundle_inspects_series_s_and_x_and_rejects_console_mismatch() {
+        let s_files = vec![
+            file("manifest.json", r#"{"protocol":"virage-freecam-2pass","profile":"series-s","console":"S"}"#),
+            file(
+                "freecam.json",
+                r#"{"protocol":"virage-freecam-2pass","profile":"series-s","console":"S","complete":true,"crashed":false,"avg_fps":29.6,"median_fps":29.6,"mean_ms":33.8,"p95_ms":37.0,"p99_ms":43.5,"total_frames":13288}"#,
+            ),
+        ];
+        let s = inspect(&s_files, "S").unwrap().unwrap();
+        assert!(!s.crashed);
+        assert!((s.stats.avg_fps - 29.6).abs() < 0.01);
+        assert_eq!(s.stats.total_frames, 13288);
+        assert!(inspect(&s_files, "X").is_err());
+
+        let x_files = vec![
+            file("manifest.json", r#"{"protocol":"virage-freecam-2pass","profile":"series-x","console":"X"}"#),
+            file(
+                "freecam.json",
+                r#"{"protocol":"virage-freecam-2pass","profile":"series-x","console":"X","complete":true,"crashed":false,"avg_fps":34.2,"median_fps":34.2,"mean_ms":29.2,"p95_ms":32.1,"p99_ms":38.0,"total_frames":14000}"#,
+            ),
+        ];
+        let x = inspect(&x_files, "X").unwrap().unwrap();
+        assert!(!x.crashed);
+        assert!((x.stats.avg_fps - 34.2).abs() < 0.01);
+        assert!(inspect(&x_files, "S").is_err());
     }
 }
