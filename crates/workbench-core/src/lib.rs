@@ -39,6 +39,8 @@ pub use runs::{list_gate_runs, load_gate_run, GateRunListing, LoadedGateRun};
 pub use settings::Settings;
 pub use telemetry::{DraftRequest, Payload, PcInfo};
 pub use updates::{
-    fetch_latest_release, fetch_latest_release_from, is_newer_version, parse_latest_release_json,
-    ReleaseInfo, GITHUB_LATEST_RELEASE_URL, GITHUB_RELEASE_TAG_URL_BASE,
+    fetch_latest_release, fetch_latest_release_from, is_newer_version, launch_staged_update,
+    parse_latest_release_json, parse_sha256sums_for_file, stage_in_place_update,
+    validate_official_release_asset_url, ReleaseInfo, StagedUpdate,
+    GITHUB_LATEST_RELEASE_URL, GITHUB_RELEASE_DOWNLOAD_PREFIX, GITHUB_RELEASE_TAG_URL_BASE,
 };

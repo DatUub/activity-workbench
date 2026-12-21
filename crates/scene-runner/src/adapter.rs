@@ -521,6 +521,8 @@ const NOISE_PREFIXES: &[&str] = &[
     "TEST_",
     "PER_TEST_TITLES_",
     "XDG_",
+    "PELINE_",
+    "PIPELINE_",
 ];
 
 /// Bounded read-only inspection results for a port executable.
@@ -550,12 +552,12 @@ fn contains_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
         .any(|w| w.iter().zip(needle_lower).all(|(a, b)| a.to_ascii_lowercase() == *b))
 }
 
-/// Pure, bounded (16 MiB max) probe of a port binary for family env prefixes,
+/// Pure, bounded (128 MiB max) probe of a port binary for family env prefixes,
 /// DLL/mods hooks, and SDL3/D3D12 runtime dependencies. Handles concatenated
 /// Rust string tables without NUL separators.
 pub fn probe_port_binary(exe_path: &Path) -> PortBinaryProbe {
     use std::io::Read;
-    const MAX_SCAN_BYTES: usize = 16 * 1024 * 1024;
+    const MAX_SCAN_BYTES: usize = 128 * 1024 * 1024;
     let Ok(file) = std::fs::File::open(exe_path) else {
         return PortBinaryProbe::default();
     };
@@ -684,5 +686,39 @@ pub fn probe_port_binary_bytes(bytes: &[u8]) -> PortBinaryProbe {
         supports_load_dlls,
         imports_sdl3,
         imports_d3d12,
+    }
+}
+
+#[cfg(test)]
+mod probe_tests {
+    use super::*;
+
+    #[test]
+    fn probe_scans_past_16_mib_and_filters_pipeline_noise() {
+        let mut buf = vec![0u8; 17 * 1024 * 1024];
+        buf[0..2].copy_from_slice(b"MZ");
+        let tail_offset = 16 * 1024 * 1024 + 512 * 1024;
+        let payload = b"SDL3.dll\0D3D12Core.dll\0D3D12SDKVersion\0LARP_MODS_DIR\0PELINE_CACHE_DIR\0PIPELINE_CACHE_DIR\0";
+        buf[tail_offset..tail_offset + payload.len()].copy_from_slice(payload);
+
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("big_port.exe");
+        std::fs::write(&exe, &buf).unwrap();
+
+        let probe = probe_port_binary(&exe);
+        assert!(probe.is_pe);
+        assert!(probe.imports_sdl3);
+        assert!(probe.imports_d3d12);
+        assert!(probe.supports_mods_dir);
+        assert!(
+            probe.env_prefixes.iter().any(|p| p == "LARP_"),
+            "prefixes={:?}",
+            probe.env_prefixes
+        );
+        assert!(
+            !probe.env_prefixes.iter().any(|p| p == "PELINE_" || p == "PIPELINE_"),
+            "prefixes={:?}",
+            probe.env_prefixes
+        );
     }
 }

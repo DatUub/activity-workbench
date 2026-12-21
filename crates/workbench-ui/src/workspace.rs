@@ -201,11 +201,17 @@ impl AppState {
             );
         }
         if let Some(info) = &self.update_info {
-            page = page.push(
-                line()
-                    .push(note(update_banner_text(&info.tag_name)))
-                    .push(tool("View release", Some(Message::OpenReleasePage))),
-            );
+            let mut banner = line().push(note(update_banner_text(&info.tag_name)));
+            if self.active_ops.contains("install-update") {
+                banner = banner.push(tool("Updating…", None));
+            } else if info.can_update_in_place() {
+                banner = banner.push(cta(
+                    "Update in place",
+                    (!self.runner_busy()).then_some(Message::InstallUpdate),
+                ));
+            }
+            banner = banner.push(tool("View release", Some(Message::OpenReleasePage)));
+            page = page.push(banner);
         }
         let body = match self.active_tab {
             Tab::AssignmentsRun => self.dashboard(accent.1),

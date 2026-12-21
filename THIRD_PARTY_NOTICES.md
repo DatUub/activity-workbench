@@ -704,14 +704,16 @@ Repository URLs are the crate's `repository` metadata (falling back to `homepage
 | --- | --- | --- |
 | libbz2-rs-sys | 0.2.8 | [https://github.com/trifectatechfoundation/libbzip2-rs](https://github.com/trifectatechfoundation/libbzip2-rs) |
 
-Group total check: 499 of 499 third-party crates listed above.
+Group total check: 505 of 505 third-party crates listed above.
 
 
 
 ## Workbench typefaces
 
-Workbench embeds the following fonts from Google Fonts. Each font ships with
-its own copyright notice and SIL Open Font License in `assets/fonts/`.
+Workbench embeds the following unmodified fonts from Google Fonts. Each font
+remains licensed under the **SIL Open Font License 1.1** (not sublicensed under
+GPL-3.0) and ships with its own verbatim copyright notice and `OFL.txt` text in
+`assets/fonts/`.
 
 - [Urbanist](https://github.com/google/fonts/tree/main/ofl/urbanist) — Copyright 2021 The Urbanist Project Authors (https://github.com/coreyhu/Urbanist). [License](assets/fonts/urbanist/OFL.txt)
 - [Questrial](https://github.com/google/fonts/tree/main/ofl/questrial) — Copyright 2011 The Questrial Project Authors (https://github.com/googlefonts/questrial). [License](assets/fonts/questrial/OFL.txt)
@@ -807,14 +809,22 @@ attributed there and in `run_fairbench.ps1` comments.
 ### External tools invoked but not redistributed
 
 - **VIrage** (<https://github.com/VIrage-bench/VIrage>;
-  `virage.dll` / `BenchFlightRunner.exe` / `virage.exe`): the external
-  GPL-3.0 scene/camera runner that `crates/scene-runner` drives across a
-  process boundary. It is **not** in this repository and no VIrage code or
-  binary is redistributed here; you supply it yourself (pinned v0.7.2
-  hashes only, in `crates/scene-runner/src/virage072.rs`). Its GPL-3.0
-  terms apply to that tool itself. Its public `PortSettings` format
-  documentation is credited as the reference for `activity-core`'s
-  clean-room `port_manifest` parser.
+  `virage.dll` / `virage.exe`): the external GPL-3.0-or-later scene/camera
+  runner that `crates/scene-runner` drives across a process boundary. It is
+  **not** in this repository and no VIrage code or binary is redistributed in
+  this repo or release ZIPs; pinned v0.7.2 / v0.7.3 hashes live in
+  `crates/scene-runner/src/virage072.rs` and
+  `crates/workbench-core/src/flight.rs`, and Workbench downloads it directly
+  for the user only on explicit opt-in. Its GPL-3.0-or-later terms apply to
+  that tool itself. Its public `PortSettings` format documentation is credited
+  as the reference for `activity-core`'s clean-room `port_manifest` parser.
+- **Microsoft Direct3D 12 Agility SDK 1.620.2** (`api.nuget.org`; Microsoft
+  Software License Terms) and **SDL3 3.4.22**
+  (<https://github.com/libsdl-org/SDL>; Zlib License): optional external
+  third-party runtime packages fetched directly by the user on explicit opt-in
+  into local `runtimes/` when preparing third-party game ports. Neither is
+  linked into Workbench, and neither is bundled or redistributed by this
+  repository.
 - **amd-smi / nvidia-smi**: system-vendor tools the telemetry sampler calls
   when present on the host. Not redistributed here.
 - **Intel PresentMon ETW provider / Windows performance counters**: part of

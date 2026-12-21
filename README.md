@@ -9,7 +9,7 @@ gate receipts use schema v1 (`schemas/gate_receipt.schema.json`, fixtures in
 
 ## Windows build
 
-The v0.9.6 portable bundle includes `activity-workbench.exe` and the
+The v0.9.7 portable bundle includes `activity-workbench.exe` and the
 `fairbench-kit/` folder with its scripts, saves, PresentMon and scrubber.
 Keep them together in a writable folder. Published builds are listed on
 [GitHub Releases](https://github.com/DatUub/activity-workbench/releases).
@@ -57,8 +57,8 @@ Quarantined and mismatched results still require correction.
 
 Workbench works end-to-end without running or pairing a Discord bot:
 
-- **GUI (`Single run`):** Leave **Run code** blank, choose your game executable and port build executable (or pick any cloneable build from `activity.wtf` in **Site build**, or paste a public Git repo or GitHub/Gitea/Forgejo release URL like `.../releases/tag/v0.4.1` into **Git URL** to download & verify prebuilt Windows binaries directly with live progress and a **Cancel** button, falling back to git clone & compile when no binary asset is available), and click **Start freecam** or **Start standard**. Local Standard and Freecam runs open straight in **Results** while keeping the scrubbed ZIP loaded under **Import result**.
-- **Optional downloads without Discord:** Checking **Download missing verified tools from GitHub and NuGet** prompts for the privacy notice and enables verified VIrage / Agility SDK / SDL3 downloads, the public `activity.wtf` build list, and **Clone URL** without turning on **Connect to actiVIty** (which remains reserved for Discord-bot API calls and GitHub update checks).
+- **GUI (`Single run`):** Leave **Run code** blank, choose your game executable and port build executable (or pick any cloneable build from `activity.wtf` in **Site build**, or paste a public Git repo or GitHub/Gitea/Forgejo release URL like `.../releases/tag/v0.4.1` into **Git URL** to automatically fetch the latest published Windows release — or the pinned tag when specified — with SHA-256 verification, live progress, and a **Cancel** button, falling back to git clone & compile when no binary asset is available), and click **Start freecam** or **Start standard**. Local Standard and Freecam runs open straight in **Results** while keeping the scrubbed ZIP loaded under **Import result**.
+- **Optional downloads without Discord:** Checking **Download missing verified tools from GitHub and NuGet** prompts for the privacy notice and enables verified VIrage / Agility SDK / SDL3 downloads, the public `activity.wtf` build list, **Clone URL**, GitHub update checks, and verified **Update in place** without turning on **Connect to actiVIty** (which remains reserved for Discord-bot API calls).
 - **CLI (`activity-workbench-cli`):**
   - `activity-workbench-cli flight --exe <port.exe> --game-exe <game.exe> --profile series-s|series-x [--home <dir>] [--download-tools] [--dry-run]`
   - `activity-workbench-cli run --exe <port.exe> --game-exe <game.exe> [--family <name>] [--no-screenshots | --include-screenshots] [--kit <dir>] [--profile series-s|series-x] [--dry-run]`
@@ -128,11 +128,13 @@ depending on the repo (including 1-level subdirectory roots).
   failure pauses the run. Workbench rebuilds older cached builds once
   when their markers cannot confirm the requested checkout.
 - **Manually (standalone or paired):** in the runner card, **Refresh** loads
-  the verified builds from activity.wtf; pick one and hit **Clone & build** —
-  or paste any public git URL into **Git URL** and click **Clone URL** (or run
+  cloneable builds from activity.wtf; pick one and hit **Clone & build** to
+  grab the latest published Windows release (falling back to git clone & compile;
+  Discord claim runs remain pinned to their claim snapshot) — or paste any
+  public git URL or release URL into **Git URL** and click **Clone URL** (or run
   `activity-workbench-cli build --repo <url>`).
-  Line-by-line clone/build output streams into the Activity Log, and the
-  status label shows `idle / cloning… / building… / ready: <exe> / error`.
+  Line-by-line download/clone/build output streams into the Activity Log, and the
+  status label shows `idle / fetching latest release… / cloning… / building… / ready: <exe> / error`.
 - **Reuse:** a finished build leaves `build_ready.json` in its folder;
   later runs reuse that exe instead of rebuilding. Delete the
   `builds/<slug>/` folder to force a fresh clone.
@@ -229,19 +231,19 @@ both files. **Log folder** opens the logs in the file manager. The
 
 Opt-in, never opt-out. All network and sharing switches in `settings.json` default OFF:
 
-- `connect_activity` — master switch for Discord-bot API calls and GitHub update checks; OFF means no bot socket is ever opened.
-- `download_tools` — requires accepted transparency (does NOT require `connect_activity`, so standalone users need no Discord bot). It permits fetching pinned VIrage, Microsoft Agility SDK, SDL3 packages, public `activity.wtf` build listings, and public git clones on demand.
+- `connect_activity` — master switch for Discord-bot API calls; OFF means no bot socket is ever opened.
+- `download_tools` — requires accepted transparency (does NOT require `connect_activity`, so standalone users need no Discord bot). It permits fetching pinned VIrage, Microsoft Agility SDK, SDL3 packages, public `activity.wtf` build listings, public git clones/releases, GitHub update checks, and verified in-place updates on demand.
 - `send_screenshots` — OFF strips screenshots from drafts.
 - `auto_send_runs` — OFF means manual send only, one attempt per click.
 - `check_github_updates` — ON makes one background GitHub
   `releases/latest` GET (`api.github.com/repos/DatUub/activity-workbench`)
-  shortly after launch, only when `connect_activity` is on and the
-  Transparency Screen has been accepted (**Check now** in Settings re-runs the same check on demand). The returned release tag
-  is compared with the compiled-in app version; if newer, a banner
-  offers an **View release** button (and the Activity Log line
-  carries the release URL). Nothing is ever downloaded or
-  auto-installed. OFF — or Connect off at launch —
-  means no GitHub request is made.
+  shortly after launch, whenever `download_tools` or `connect_activity` is on
+  and the Transparency Screen has been accepted (**Check now** in Settings
+  re-runs the same check on demand). The returned release tag is compared with
+  the compiled-in app version; if newer, a banner offers **Update in place**
+  (which downloads the official portable ZIP, verifies SHA-256 fail-closed,
+  stages replacement while preserving user data, and restarts) and **View
+  release**. Nothing is auto-installed without clicking **Update in place**.
 
 Pairing additionally requires accepting the Transparency Screen.
 Scrubbing replaces only private substrings (`[folder]`, `[user]`,
@@ -337,5 +339,5 @@ third-party inventory (Rust crates and the MIT-licensed Intel
   (`assets/fairbench-kit/tools/PresentMon.exe`) ships its license text at
   `assets/fairbench-kit/tools/PresentMon.LICENSE.txt`, also reproduced in
   `THIRD_PARTY_NOTICES.md`.
-- **Rust crates** — the 499 third-party crates in `Cargo.lock` are
+- **Rust crates** — the 505 third-party crates in `Cargo.lock` are
   credited in [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).

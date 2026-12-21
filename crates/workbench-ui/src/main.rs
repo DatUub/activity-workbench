@@ -42,7 +42,10 @@ use workbench_core::settings::{
     DEFAULT_MAX_BACKGROUND_GPU_PCT,
 };
 use workbench_core::telemetry::HwProbeSnapshot;
-use workbench_core::updates::{fetch_latest_release, is_newer_version, ReleaseInfo};
+use workbench_core::updates::{
+    fetch_latest_release, is_newer_version, launch_staged_update, stage_in_place_update,
+    ReleaseInfo, StagedUpdate,
+};
 
 /// Compiled app version (the `workbench-ui` package version), compared
 /// against the latest GitHub release tag by the update check.
@@ -179,6 +182,8 @@ enum Message {
     DoUnlink,
     ForgetLocalPairing,
     CheckUpdates,
+    InstallUpdate,
+    UpdateStaged(Result<StagedUpdate, String>),
     OpenReleasePage,
     OpenTransparencyModal,
     CloseTransparencyModal,
@@ -1371,12 +1376,36 @@ fn truncate_status_line(text: &str, max_chars: usize) -> String {
 }
 
 /// A newer GitHub release found by the update check, stored for the
-/// persistent banner. Nothing is auto-downloaded or auto-installed; the
-/// banner only offers to open `html_url` in the OS browser.
+/// persistent banner and optional verified in-place self-update.
 #[derive(Debug, Clone, PartialEq)]
 struct UpdateInfo {
     tag_name: String,
     html_url: String,
+    windows_zip_url: Option<String>,
+    windows_zip_name: Option<String>,
+    windows_zip_sha256: Option<String>,
+    sha256sums_url: Option<String>,
+}
+
+impl UpdateInfo {
+    fn can_update_in_place(&self) -> bool {
+        self.windows_zip_url.is_some()
+    }
+
+    fn to_release_info(&self) -> ReleaseInfo {
+        ReleaseInfo {
+            tag_name: self.tag_name.clone(),
+            name: None,
+            html_url: self.html_url.clone(),
+            published_at: None,
+            prerelease: false,
+            draft: false,
+            windows_zip_url: self.windows_zip_url.clone(),
+            windows_zip_name: self.windows_zip_name.clone(),
+            windows_zip_sha256: self.windows_zip_sha256.clone(),
+            sha256sums_url: self.sha256sums_url.clone(),
+        }
+    }
 }
 
 impl From<&ReleaseInfo> for UpdateInfo {
@@ -1384,6 +1413,10 @@ impl From<&ReleaseInfo> for UpdateInfo {
         Self {
             tag_name: info.tag_name.clone(),
             html_url: info.html_url.clone(),
+            windows_zip_url: info.windows_zip_url.clone(),
+            windows_zip_name: info.windows_zip_name.clone(),
+            windows_zip_sha256: info.windows_zip_sha256.clone(),
+            sha256sums_url: info.sha256sums_url.clone(),
         }
     }
 }
@@ -1526,6 +1559,7 @@ struct AppState {
     /// Last update-check status shown in Settings near "Check now"
     /// (`not checked`, `checking…`, up-to-date / available / failed).
     update_status_text: String,
+    update_progress_buffer: Arc<Mutex<VecDeque<String>>>,
     now_unix: i64,
     kit_path_override_text: String,
     idle_cpu_text: String,
@@ -1608,6 +1642,7 @@ impl AppState {
             toast: None,
             update_info: None,
             update_status_text: "not checked".to_string(),
+            update_progress_buffer: Arc::new(Mutex::new(VecDeque::new())),
             now_unix: chrono::Utc::now().timestamp(),
             kit_path_override_text: kit_override_text,
             idle_cpu_text,
@@ -1775,6 +1810,17 @@ impl AppState {
         for line in lines {
             self.build_last_line = Some(line.clone());
             self.push_log_line(format!("{} {line}", now_hms()));
+        }
+    }
+
+    fn drain_update_progress(&mut self) {
+        let lines: Vec<String> = match self.update_progress_buffer.lock() {
+            Ok(mut buf) => buf.drain(..).collect(),
+            Err(_) => Vec::new(),
+        };
+        for line in lines {
+            self.update_status_text = line.clone();
+            self.push_log_line(format!("{} [update] {line}", now_hms()));
         }
     }
 
@@ -2113,7 +2159,7 @@ impl AppState {
             }
             return Task::none();
         }
-        if !self.network_allowed("update check") {
+        if !self.public_network_allowed("update check") {
             return Task::none();
         }
         self.active_ops.insert("update-check".to_string());
@@ -2146,17 +2192,20 @@ impl AppState {
             return Task::none();
         }
         let base_dir = self.builds_base_dir.clone();
-        if let Some(exe) = ready_exe_for_target(&base_dir, &target) {
-            self.fairbench_exe = exe.display().to_string();
-            self.build_status = format!("ready: {}", exe.display());
-            self.log(
-                ToastKind::Info,
-                format!(
-                    "ready build already available: {} (skipping clone/build)",
-                    exe.display()
-                ),
-            );
-            return Task::none();
+        let is_pinned = target.commit.is_some() || target.version.is_some();
+        if is_pinned {
+            if let Some(exe) = ready_exe_for_target(&base_dir, &target) {
+                self.fairbench_exe = exe.display().to_string();
+                self.build_status = format!("ready: {}", exe.display());
+                self.log(
+                    ToastKind::Info,
+                    format!(
+                        "ready build already available: {} (skipping clone/build)",
+                        exe.display()
+                    ),
+                );
+                return Task::none();
+            }
         }
         if !self.public_network_allowed("Clone and build") {
             self.build_status =
@@ -2238,7 +2287,7 @@ impl AppState {
             );
             return Task::none();
         };
-        let Some(target) = BuildTarget::from_site_build(&site) else {
+        let Some(target) = BuildTarget::from_site_build_latest(&site) else {
             self.log(
                 ToastKind::Warning,
                 format!(
@@ -2263,7 +2312,7 @@ impl AppState {
             );
             return Task::none();
         }
-        self.start_build_fetch(target, "cloning…".to_string())
+        self.start_build_fetch(target, "fetching latest release…".to_string())
     }
 
     /// Standalone "Clone URL" for a user-supplied public git repo or release URL.
@@ -2931,6 +2980,7 @@ impl AppState {
                 self.now_unix = chrono::Utc::now().timestamp();
                 self.drain_fairbench_log();
                 self.drain_build_log();
+                self.drain_update_progress();
                 Task::none()
             }
             Message::TabSelected(tab) => {
@@ -3386,6 +3436,96 @@ impl AppState {
                 Task::none()
             }
             Message::CheckUpdates => self.update_check_task(true),
+            Message::InstallUpdate => {
+                if self.active_ops.contains("install-update") {
+                    self.log(ToastKind::Warning, "in-place update already in progress");
+                    return Task::none();
+                }
+                if self.runner_busy() {
+                    self.log(
+                        ToastKind::Warning,
+                        "Wait for the active benchmark run to finish before updating.",
+                    );
+                    return Task::none();
+                }
+                if !self.public_network_allowed("in-place update") {
+                    return Task::none();
+                }
+                let Some(info) = self.update_info.clone() else {
+                    self.log(ToastKind::Warning, "No update available to install.");
+                    return Task::none();
+                };
+                if !info.can_update_in_place() {
+                    self.log(
+                        ToastKind::Warning,
+                        "This release has no Windows portable ZIP for in-place update; use View release instead.",
+                    );
+                    return Task::none();
+                }
+                let Some(install_dir) = std::env::current_exe()
+                    .ok()
+                    .and_then(|p| p.parent().map(Path::to_path_buf))
+                else {
+                    self.log(
+                        ToastKind::Warning,
+                        "Could not determine installation folder for in-place update.",
+                    );
+                    return Task::none();
+                };
+                if let Ok(mut buf) = self.update_progress_buffer.lock() {
+                    buf.clear();
+                }
+                let tag = normalize_version_tag(&info.tag_name);
+                self.active_ops.insert("install-update".to_string());
+                self.update_status_text = format!("downloading {tag}…");
+                self.log(ToastKind::Info, format!("Starting verified update to {tag}…"));
+                let release = info.to_release_info();
+                let version = APP_VERSION.to_string();
+                let buffer = self.update_progress_buffer.clone();
+                Task::perform(
+                    blocking(move || {
+                        let mut on_progress = |line: String| push_shared_line(&buffer, line);
+                        stage_in_place_update(&release, &install_dir, &version, &mut on_progress)
+                    }),
+                    Message::UpdateStaged,
+                )
+            }
+            Message::UpdateStaged(result) => {
+                self.active_ops.remove("install-update");
+                self.drain_update_progress();
+                match result {
+                    Ok(staged) => {
+                        let tag = normalize_version_tag(&staged.tag_name);
+                        match launch_staged_update(&staged) {
+                            Ok(()) => {
+                                self.update_status_text =
+                                    format!("Applying update {tag} and restarting…");
+                                self.log(
+                                    ToastKind::Success,
+                                    format!("Applying update {tag} and restarting…"),
+                                );
+                                iced::exit()
+                            }
+                            Err(e) => {
+                                let msg = format!("update failed: {e}");
+                                self.update_status_text = msg.clone();
+                                self.log(ToastKind::Warning, msg);
+                                Task::none()
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        let msg = if e.starts_with("update failed:") {
+                            e
+                        } else {
+                            format!("update failed: {e}")
+                        };
+                        self.update_status_text = msg.clone();
+                        self.log(ToastKind::Warning, msg);
+                        Task::none()
+                    }
+                }
+            }
             Message::OpenReleasePage => {
                 let Some(info) = self.update_info.clone() else {
                     return Task::none();
@@ -4817,15 +4957,29 @@ impl AppState {
                 .label("Send claimed runs automatically after saving a scrubbed draft")
                 .on_toggle(|v| Message::ToggleSetting(SettingToggle::AutoSend, v)),
         );
-        col = col.push(
-            row![
-                toggler(self.settings.check_github_updates)
-                    .label("Check GitHub for updates")
-                    .on_toggle(|v| Message::ToggleSetting(SettingToggle::GithubUpdates, v)),
-                button(text("Check now")).on_press(Message::CheckUpdates),
-            ]
-            .spacing(8),
-        );
+        let mut update_row = row![
+            toggler(self.settings.check_github_updates)
+                .label("Check GitHub for updates")
+                .on_toggle(|v| Message::ToggleSetting(SettingToggle::GithubUpdates, v)),
+            button(text("Check now")).on_press(Message::CheckUpdates),
+        ]
+        .spacing(8);
+        if let Some(info) = &self.update_info {
+            if info.can_update_in_place() {
+                let updating = self.active_ops.contains("install-update");
+                let label = if updating {
+                    "Updating…"
+                } else {
+                    "Update in place"
+                };
+                update_row = update_row.push(
+                    button(text(label))
+                        .on_press_maybe((!updating && !self.runner_busy()).then_some(Message::InstallUpdate)),
+                );
+            }
+            update_row = update_row.push(button(text("View release")).on_press(Message::OpenReleasePage));
+        }
+        col = col.push(update_row);
         col = col.push(text(format!("update check: {}", self.update_status_text)).size(12));
         col = col.push(hrule());
         col = col.push(text("FairBench idle preflight").size(16));
@@ -4930,6 +5084,29 @@ impl AppState {
                 .width(Length::Fill),
             );
         }
+        col = col.push(hrule());
+        col = col.push(card(
+            column![
+                text("License & legal notices").size(16),
+                text(
+                    "actiVIty Workbench is free software licensed under the GNU General Public \
+                     License v3.0 or later (GPL-3.0-or-later). It is distributed WITHOUT ANY \
+                     WARRANTY. You may redistribute and modify it under the GPL-3.0-or-later \
+                     terms. Embedded fonts (Urbanist, Questrial, Numans) remain under SIL OFL \
+                     1.1; bundled Intel PresentMon is MIT."
+                )
+                .size(12),
+                row![
+                    button(text("View LICENSE"))
+                        .on_press(Message::OpenExternalLink("LICENSE".to_string())),
+                    button(text("View third-party notices"))
+                        .on_press(Message::OpenExternalLink("THIRD_PARTY_NOTICES.md".to_string())),
+                ]
+                .spacing(8),
+            ]
+            .spacing(6)
+            .width(Length::Fill),
+        ));
         col = col.push(text(format!("settings file: {}", self.settings_path.display())).size(12));
         col = col.push(text(format!("log file: {}", self.log_path.display())).size(12));
         scrollable(col.width(Length::Fill).padding([4, 14]))
@@ -5148,6 +5325,14 @@ mod tests {
             published_at: None,
             prerelease: false,
             draft: false,
+            windows_zip_url: Some(format!(
+                "https://github.com/DatUub/activity-workbench/releases/download/{tag}/activity-workbench-{tag}-windows-x64.zip"
+            )),
+            windows_zip_name: Some(format!("activity-workbench-{tag}-windows-x64.zip")),
+            windows_zip_sha256: Some("a".repeat(64)),
+            sha256sums_url: Some(format!(
+                "https://github.com/DatUub/activity-workbench/releases/download/{tag}/SHA256SUMS.txt"
+            )),
         }
     }
 
@@ -5214,6 +5399,10 @@ mod tests {
         state.update_info = Some(UpdateInfo {
             tag_name: "v9.9.9".to_string(),
             html_url: "https://example.invalid/v9.9.9".to_string(),
+            windows_zip_url: None,
+            windows_zip_name: None,
+            windows_zip_sha256: None,
+            sha256sums_url: None,
         });
         let current_tag = format!("v{APP_VERSION}");
         let _ = state.update(Message::UpdateChecked(Ok(release_info(&current_tag))));
@@ -5235,6 +5424,10 @@ mod tests {
         state.update_info = Some(UpdateInfo {
             tag_name: "v9.9.9".to_string(),
             html_url: "https://example.invalid/v9.9.9".to_string(),
+            windows_zip_url: None,
+            windows_zip_name: None,
+            windows_zip_sha256: None,
+            sha256sums_url: None,
         });
         let _ = state.update(Message::UpdateChecked(Err(
             "update check failed: GitHub rate limit (HTTP 403)".to_string(),
@@ -5267,14 +5460,78 @@ mod tests {
             "toast={toast}"
         );
 
-        // Toggle ON but Connect OFF: network_allowed toasts, no task.
+        // Toggle ON but Connect & downloads OFF: public_network_allowed toasts, no task.
         state.settings.check_github_updates = true;
+        state.settings.download_tools = false;
         let _ = state.update(Message::CheckUpdates);
         assert!(!state.active_ops.contains("update-check"));
         let (kind, toast) = state.toast.clone().expect("toast");
         assert_eq!(kind, ToastKind::Warning);
         assert!(toast.contains("update check skipped"), "toast={toast}");
-        assert!(toast.contains("Connect is OFF"), "toast={toast}");
+        assert!(
+            toast.contains("enable verified tool downloads"),
+            "toast={toast}"
+        );
+
+        // Standalone mode (verified tool downloads + transparency, Connect OFF) allows update check.
+        state.settings.download_tools = true;
+        state.settings.transparency_accepted = true;
+        let _ = state.update(Message::CheckUpdates);
+        assert!(state.active_ops.contains("update-check"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn install_update_gates_and_error_handling() {
+        let dir = temp_log_test_dir("install-update-gates");
+        let (mut state, _task) =
+            AppState::boot_with_log_path(dir.join("logs").join("workbench.log"));
+        state.update_info = Some(UpdateInfo::from(&release_info("v9.9.9")));
+
+        // Refused without downloads/Connect opt-in.
+        state.settings.connect_activity = false;
+        state.settings.download_tools = false;
+        state.settings.transparency_accepted = false;
+        let _ = state.update(Message::InstallUpdate);
+        assert!(!state.active_ops.contains("install-update"));
+        let (kind, toast) = state.toast.clone().expect("toast");
+        assert_eq!(kind, ToastKind::Warning);
+        assert!(
+            toast.contains("enable verified tool downloads"),
+            "toast={toast}"
+        );
+
+        // Refused while a benchmark run is active.
+        state.settings.download_tools = true;
+        state.settings.transparency_accepted = true;
+        state.active_run = Some(ActiveRunState {
+            code: "AV-1".into(),
+            expires_at: None,
+            auto_send: false,
+            screenshots: false,
+            exe: "build.exe".into(),
+            profile: "series-s".into(),
+            started_at: "0".into(),
+            pid: None,
+        });
+        let _ = state.update(Message::InstallUpdate);
+        assert!(!state.active_ops.contains("install-update"));
+        let (kind, toast) = state.toast.clone().expect("toast");
+        assert_eq!(kind, ToastKind::Warning);
+        assert!(
+            toast.contains("Wait for the active benchmark run to finish"),
+            "toast={toast}"
+        );
+
+        // Error clears active op and records warning toast/status.
+        state.active_run = None;
+        state.active_ops.insert("install-update".to_string());
+        let _ = state.update(Message::UpdateStaged(Err("checksum mismatch".to_string())));
+        assert!(!state.active_ops.contains("install-update"));
+        assert_eq!(state.update_status_text, "update failed: checksum mismatch");
+        let (kind, toast) = state.toast.clone().expect("toast");
+        assert_eq!(kind, ToastKind::Warning);
+        assert_eq!(toast, "update failed: checksum mismatch");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -6008,6 +6265,24 @@ mod tests {
             "target/release/mothercore.exe",
         );
         let _ = state.update(Message::CloneAndBuildClicked);
+        assert!(state.active_ops.contains("fetch-build"));
+        assert_eq!(state.build_status, "fetching latest release…");
+
+        // Pinned claims still reuse build_ready.json synchronously without spawning fetch-build.
+        state.active_ops.remove("fetch-build");
+        let spec = RunSpec {
+            claim_id: 100,
+            build_id: 1,
+            owner: "motherforge".into(),
+            repo: "mothercore".into(),
+            repo_url: "https://github.com/motherforge/mothercore".into(),
+            console: "S".into(),
+            run_code: "AV-100".into(),
+            snapshot_tag: "v0.3.6".into(),
+            snapshot_commit: "f0e9a92".into(),
+            expires_at: 0,
+        };
+        let _ = state.maybe_start_build_for_spec(&spec);
         assert!(!state.active_ops.contains("fetch-build"));
         assert_eq!(state.fairbench_exe, exe.display().to_string());
         assert!(state.build_status.starts_with("ready: "));

@@ -288,6 +288,16 @@ impl BuildTarget {
         })
     }
 
+    /// Like [`Self::from_site_build`], but unpinned (`version = None`, `commit = None`)
+    /// so Workbench fetches the repository's latest published release (or default branch)
+    /// instead of staying stuck on an older website snapshot.
+    pub fn from_site_build_latest(b: &SiteBuild) -> Option<Self> {
+        let mut target = Self::from_site_build(b)?;
+        target.version = None;
+        target.commit = None;
+        Some(target)
+    }
+
     /// Synthesize a target from a Discord claim alone (snapshot
     /// tag/commit pin the checkout).
     pub fn from_run_spec(spec: &RunSpec) -> Option<Self> {
@@ -519,6 +529,44 @@ pub fn parse_release_source(url: &str) -> Option<ReleaseSource> {
             }
         }
         _ => None,
+    }
+}
+
+/// Resolve the release endpoint for `target`. Explicit release/asset URLs always
+/// resolve. Unpinned GitHub/Forgejo repo roots resolve to `GitHubLatest` /
+/// `ForgeLatest` when `allow_repo_latest` is true; pinned targets (claims or
+/// explicit commit/tag pins) stay pinned to git checkout.
+pub fn resolve_release_source(
+    target: &BuildTarget,
+    allow_repo_latest: bool,
+) -> Option<ReleaseSource> {
+    if let Some(src) = parse_release_source(&target.repo_url) {
+        return Some(src);
+    }
+    if !allow_repo_latest || target.commit.is_some() || target.version.is_some() {
+        return None;
+    }
+    let canonical = canonical_clone_url(&target.repo_url);
+    let (origin, host, parts) = split_origin_and_path(&canonical)?;
+    if parts.len() != 2 {
+        return None;
+    }
+    let owner = parts[0].to_string();
+    let repo = parts[1].strip_suffix(".git").unwrap_or(parts[1]).to_string();
+    if owner.is_empty() || repo.is_empty() {
+        return None;
+    }
+    let host_lower = host.to_ascii_lowercase();
+    if host_lower == "github.com" {
+        Some(ReleaseSource::GitHubLatest { owner, repo })
+    } else if is_forgejo_host(&host_lower) {
+        Some(ReleaseSource::ForgeLatest {
+            origin: origin.to_string(),
+            owner,
+            repo,
+        })
+    } else {
+        None
     }
 }
 
@@ -1004,6 +1052,11 @@ pub struct CommandResult {
 /// is `Ok(CommandResult { success: false, .. })`.
 pub trait CommandRunner {
     fn which(&self, program: &str) -> bool;
+    /// Whether `prepare_build_cancellable` may query GitHub/Forgejo release
+    /// APIs for unpinned repository root URLs (disabled on fake test runners).
+    fn allow_release_api(&self) -> bool {
+        false
+    }
     fn run(
         &mut self,
         program: &str,
@@ -1252,6 +1305,10 @@ fn tool_candidate_names(program: &str) -> Vec<String> {
 }
 
 impl CommandRunner for SystemCommandRunner {
+    fn allow_release_api(&self) -> bool {
+        true
+    }
+
     fn which(&self, program: &str) -> bool {
         let names = tool_candidate_names(program);
         // Direct path (contains a separator): check it as-is.
@@ -2165,31 +2222,7 @@ fn release_http_agent() -> ureq::Agent {
         .build()
 }
 
-fn fetch_release_json(api_url: &str, github: bool) -> Result<ResolvedRelease, String> {
-    let agent = release_http_agent();
-    let mut req = agent.get(api_url).set("User-Agent", "activity-workbench");
-    if github {
-        req = req
-            .set("Accept", "application/vnd.github+json")
-            .set("X-GitHub-Api-Version", "2022-11-28");
-    } else {
-        req = req.set("Accept", "application/json");
-    }
-    let resp = req.call().map_err(|e| match e {
-        ureq::Error::Status(status, r) => {
-            let body = r.into_string().unwrap_or_default();
-            format!("HTTP {status}: {}", body.chars().take(160).collect::<String>())
-        }
-        ureq::Error::Transport(t) => t.to_string(),
-    })?;
-    let body = resp
-        .into_string()
-        .map_err(|e| format!("failed reading release metadata: {e}"))?;
-    let value: serde_json::Value =
-        serde_json::from_str(&body).map_err(|e| format!("invalid release JSON: {e}"))?;
-    let obj = value
-        .as_object()
-        .ok_or_else(|| "release JSON was not an object".to_string())?;
+fn parse_release_object(obj: &serde_json::Map<String, serde_json::Value>) -> ResolvedRelease {
     let tag = opt_str_field(obj, "tag_name");
     let assets_arr = obj
         .get("assets")
@@ -2216,7 +2249,88 @@ fn fetch_release_json(api_url: &str, github: bool) -> Result<ResolvedRelease, St
             sha256,
         });
     }
-    Ok(ResolvedRelease { tag, assets })
+    ResolvedRelease { tag, assets }
+}
+
+fn fetch_json_value(api_url: &str, github: bool) -> Result<serde_json::Value, String> {
+    let agent = release_http_agent();
+    let mut req = agent.get(api_url).set("User-Agent", "activity-workbench");
+    if github {
+        req = req
+            .set("Accept", "application/vnd.github+json")
+            .set("X-GitHub-Api-Version", "2022-11-28");
+    } else {
+        req = req.set("Accept", "application/json");
+    }
+    let resp = req.call().map_err(|e| match e {
+        ureq::Error::Status(status, r) => {
+            let body = r.into_string().unwrap_or_default();
+            format!("HTTP {status}: {}", body.chars().take(160).collect::<String>())
+        }
+        ureq::Error::Transport(t) => t.to_string(),
+    })?;
+    let body = resp
+        .into_string()
+        .map_err(|e| format!("failed reading release metadata: {e}"))?;
+    serde_json::from_str(&body).map_err(|e| format!("invalid release JSON: {e}"))
+}
+
+fn fetch_release_json(api_url: &str, github: bool) -> Result<ResolvedRelease, String> {
+    let value = fetch_json_value(api_url, github)?;
+    let obj = value
+        .as_object()
+        .ok_or_else(|| "release JSON was not an object".to_string())?;
+    Ok(parse_release_object(obj))
+}
+
+fn fetch_latest_release_with_prerelease_fallback(
+    latest_url: &str,
+    list_url: &str,
+    github: bool,
+) -> Result<ResolvedRelease, String> {
+    let latest_res = fetch_release_json(latest_url, github);
+    match &latest_res {
+        Ok(rel) if pick_best_release_asset(&rel.assets).is_some() => return Ok(rel.clone()),
+        Ok(_) => {}
+        Err(e) if e.contains("HTTP 404") => {}
+        Err(_) => return latest_res,
+    }
+    if let Ok(value) = fetch_json_value(list_url, github) {
+        if let Some(items) = value.as_array() {
+            for item in items {
+                let Some(obj) = item.as_object() else {
+                    continue;
+                };
+                if obj.get("draft").and_then(|v| v.as_bool()).unwrap_or(false) {
+                    continue;
+                }
+                let rel = parse_release_object(obj);
+                if pick_best_release_asset(&rel.assets).is_some() {
+                    return Ok(rel);
+                }
+            }
+        }
+    }
+    latest_res
+}
+
+fn clean_dir_except(dir: &Path, keep_file: &Path) {
+    let keep_name = keep_file.file_name();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if name == ".git" || Some(name.as_os_str()) == keep_name {
+            continue;
+        }
+        let path = entry.path();
+        if path.is_dir() {
+            let _ = std::fs::remove_dir_all(&path);
+        } else {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
 }
 
 fn is_safe_archive_rel(rel: &str) -> Option<PathBuf> {
@@ -2484,6 +2598,7 @@ fn try_prepare_release(
     src: &ReleaseSource,
     target: &BuildTarget,
     dir: &Path,
+    rebuild: bool,
     cancel: &AtomicBool,
     on_line: &mut dyn FnMut(String),
 ) -> ReleaseOutcome {
@@ -2514,9 +2629,10 @@ fn try_prepare_release(
             }
         }
         ReleaseSource::GitHubLatest { owner, repo } => {
-            let api = format!("https://api.github.com/repos/{owner}/{repo}/releases/latest");
+            let latest_api = format!("https://api.github.com/repos/{owner}/{repo}/releases/latest");
+            let list_api = format!("https://api.github.com/repos/{owner}/{repo}/releases?per_page=10");
             on_line(format!("release: checking latest release for {owner}/{repo}"));
-            match fetch_release_json(&api, true) {
+            match fetch_latest_release_with_prerelease_fallback(&latest_api, &list_api, true) {
                 Ok(rel) => match pick_best_release_asset(&rel.assets).cloned() {
                     Some(a) => (rel.tag, a),
                     None => {
@@ -2553,9 +2669,10 @@ fn try_prepare_release(
             owner,
             repo,
         } => {
-            let api = format!("{origin}/api/v1/repos/{owner}/{repo}/releases/latest");
+            let latest_api = format!("{origin}/api/v1/repos/{owner}/{repo}/releases/latest");
+            let list_api = format!("{origin}/api/v1/repos/{owner}/{repo}/releases?limit=10");
             on_line(format!("release: checking latest release for {owner}/{repo}"));
-            match fetch_release_json(&api, false) {
+            match fetch_latest_release_with_prerelease_fallback(&latest_api, &list_api, false) {
                 Ok(rel) => match pick_best_release_asset(&rel.assets).cloned() {
                     Some(a) => (rel.tag, a),
                     None => {
@@ -2568,6 +2685,22 @@ fn try_prepare_release(
             }
         }
     };
+
+    if !rebuild {
+        if let Some(tag) = resolved_tag.as_deref() {
+            if let Some(marker) = read_build_ready_marker(dir) {
+                if marker.tool == "release" && marker.tag.as_deref() == Some(tag) {
+                    if let Some(exe) = ready_exe_in_dir(dir, target) {
+                        on_line(format!(
+                            "release: already up to date ({tag}); reusing: {}",
+                            exe.display()
+                        ));
+                        return ReleaseOutcome::Ready(exe);
+                    }
+                }
+            }
+        }
+    }
 
     if let Err(e) = std::fs::create_dir_all(dir) {
         return ReleaseOutcome::Fatal(BuildFetchError::Io(e.to_string()));
@@ -2587,6 +2720,8 @@ fn try_prepare_release(
         }
         return ReleaseOutcome::Fallback(e.to_string());
     }
+
+    clean_dir_except(dir, &temp_path);
 
     let lower = asset.name.to_ascii_lowercase();
     on_line(format!("extract: {}", asset.name));
@@ -2666,8 +2801,8 @@ pub fn prepare_build_cancellable(
     on_line: &mut dyn FnMut(String),
 ) -> Result<PathBuf, BuildFetchError> {
     let repo_url = validate_repo_url(&target.repo_url)?;
-    let release_source = parse_release_source(&repo_url);
-    if release_source.is_none() && is_obvious_download_url(&repo_url) {
+    let explicit_release = parse_release_source(&repo_url);
+    if explicit_release.is_none() && is_obvious_download_url(&repo_url) {
         return Err(BuildFetchError::NotGitUrl(format!(
             "repo_url {} looks like a download link, not a git repository; \
              Clone & build needs a git repo URL (GitHub/Gitea/…). \
@@ -2675,9 +2810,16 @@ pub fn prepare_build_cancellable(
             redact_url(&repo_url)
         )));
     }
+    let release_source = resolve_release_source(target, runner.allow_release_api());
+    let is_pinned = target.commit.is_some() || target.version.is_some();
     let dir = build_dir_for(base_dir, target);
-    if !rebuild {
-        if let Some(exe) = ready_exe_in_dir(&dir, target) {
+    let cached_ready = if !rebuild {
+        ready_exe_in_dir(&dir, target)
+    } else {
+        None
+    };
+    if is_pinned || release_source.is_none() {
+        if let Some(exe) = cached_ready {
             on_line(format!(
                 "ready build already exists, reusing: {}",
                 exe.display()
@@ -2689,10 +2831,17 @@ pub fn prepare_build_cancellable(
         return Err(BuildFetchError::Cancelled);
     }
     if let Some(src) = &release_source {
-        match try_prepare_release(src, target, &dir, cancel, on_line) {
+        match try_prepare_release(src, target, &dir, rebuild, cancel, on_line) {
             ReleaseOutcome::Ready(exe) => return Ok(exe),
             ReleaseOutcome::Fatal(err) => return Err(err),
             ReleaseOutcome::Fallback(reason) => {
+                if let Some(exe) = cached_ready {
+                    on_line(format!(
+                        "release: {reason}; reusing cached build: {}",
+                        exe.display()
+                    ));
+                    return Ok(exe);
+                }
                 on_line(format!("release: {reason}; falling back to git clone & compile"));
             }
         }
@@ -3742,6 +3891,97 @@ mod tests {
         let bad_dest = tmp.path().join("bad_out");
         let err = extract_release_zip(&bad_zip, &bad_dest, &cancel).unwrap_err();
         assert!(err.to_string().contains("unsafe path"), "got {err}");
+    }
+
+    #[test]
+    fn resolve_release_source_uses_latest_for_unpinned_site_and_repo_urls_but_respects_pins() {
+        let gh_site = SiteBuild {
+            id: "vodka".into(),
+            name: "vodka".into(),
+            author: "skuza".into(),
+            repo_url: Some("https://github.com/skuza-oss/vodka".into()),
+            repo_host: Some("github.com".into()),
+            status: "Playable".into(),
+            verified: true,
+            version_raw: Some("v0.7.0 (abcdef1)".into()),
+            tag: Some("v0.7.0".into()),
+            commit: Some("abcdef1".into()),
+            removed: false,
+        };
+        let unpinned_gh = BuildTarget::from_site_build_latest(&gh_site).unwrap();
+        assert_eq!(unpinned_gh.version, None);
+        assert_eq!(unpinned_gh.commit, None);
+        assert_eq!(
+            resolve_release_source(&unpinned_gh, true),
+            Some(ReleaseSource::GitHubLatest {
+                owner: "skuza-oss".into(),
+                repo: "vodka".into(),
+            })
+        );
+        assert_eq!(resolve_release_source(&unpinned_gh, false), None);
+
+        let pinned_gh = BuildTarget::from_site_build(&gh_site).unwrap();
+        assert_eq!(resolve_release_source(&pinned_gh, true), None);
+
+        let forge_site = SiteBuild {
+            id: "port".into(),
+            name: "port".into(),
+            author: "dev".into(),
+            repo_url: Some("https://git.gtahub.st/dev/port.git".into()),
+            repo_host: Some("git.gtahub.st".into()),
+            status: "Playable".into(),
+            verified: false,
+            version_raw: None,
+            tag: None,
+            commit: None,
+            removed: false,
+        };
+        let unpinned_forge = BuildTarget::from_site_build_latest(&forge_site).unwrap();
+        assert_eq!(
+            resolve_release_source(&unpinned_forge, true),
+            Some(ReleaseSource::ForgeLatest {
+                origin: "https://git.gtahub.st".into(),
+                owner: "dev".into(),
+                repo: "port".into(),
+            })
+        );
+        assert_eq!(resolve_release_source(&unpinned_forge, false), None);
+
+        let user_plain = BuildTarget::from_user_url("https://github.com/skuza-oss/vodka");
+        assert_eq!(
+            resolve_release_source(&user_plain, true),
+            Some(ReleaseSource::GitHubLatest {
+                owner: "skuza-oss".into(),
+                repo: "vodka".into(),
+            })
+        );
+
+        let claim_spec = RunSpec {
+            claim_id: 1,
+            build_id: 1,
+            owner: "skuza-oss".into(),
+            repo: "vodka".into(),
+            repo_url: "https://github.com/skuza-oss/vodka".into(),
+            console: "S".into(),
+            run_code: "AV-1".into(),
+            snapshot_tag: "v0.7.0".into(),
+            snapshot_commit: "abcdef1".into(),
+            expires_at: 0,
+        };
+        let claim_target = BuildTarget::from_run_spec(&claim_spec).unwrap();
+        assert_eq!(resolve_release_source(&claim_target, true), None);
+
+        let explicit = BuildTarget::from_user_url(
+            "https://github.com/cixxwastaken/larp-rtx/releases/tag/v0.4.1",
+        );
+        assert_eq!(
+            resolve_release_source(&explicit, false),
+            Some(ReleaseSource::GitHubTag {
+                owner: "cixxwastaken".into(),
+                repo: "larp-rtx".into(),
+                tag: "v0.4.1".into(),
+            })
+        );
     }
 
     #[test]

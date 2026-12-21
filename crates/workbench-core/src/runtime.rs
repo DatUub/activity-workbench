@@ -117,6 +117,62 @@ fn find_build_ready_marker(dir: &Path) -> Option<(PathBuf, String)> {
     None
 }
 
+fn copy_dir_non_clobbering(src: &Path, dst: &Path) -> Result<(), String> {
+    fs::create_dir_all(dst).map_err(|e| e.to_string())?;
+    for entry in fs::read_dir(src).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let file_type = entry.file_type().map_err(|e| e.to_string())?;
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        if file_type.is_dir() {
+            copy_dir_non_clobbering(&from, &to)?;
+        } else if file_type.is_file() && !to.exists() {
+            fs::copy(&from, &to).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+/// Preserve sibling runtime DLLs and known GPU/upscaler subdirectories from
+/// `src_dir` into `stage_dir`, skipping injected mods/loaders and never
+/// overwriting already-staged verified runtime files (such as `D3D12Core.dll`).
+fn stage_sibling_runtime_files(src_dir: &Path, stage_dir: &Path) -> Result<(), String> {
+    const SKIP_FILES: &[&str] = &[
+        "sdl3.dll",
+        "virage.dll",
+        "vicerpf_mods.dll",
+        "or_loader.dll",
+        "benchflight.asi",
+    ];
+    const RUNTIME_DIRS: &[&str] = &["dlss", "fsr", "streamline", "dittosr", "d3d12"];
+    let entries = match fs::read_dir(src_dir) {
+        Ok(entries) => entries,
+        Err(_) => return Ok(()),
+    };
+    for entry in entries {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let file_type = entry.file_type().map_err(|e| e.to_string())?;
+        let path = entry.path();
+        let file_name = entry.file_name();
+        let name_lower = file_name.to_string_lossy().to_ascii_lowercase();
+        if file_type.is_file() {
+            if !name_lower.ends_with(".dll") {
+                continue;
+            }
+            if SKIP_FILES.contains(&name_lower.as_str()) || name_lower.starts_with("truekeys") {
+                continue;
+            }
+            let dest = stage_dir.join(&file_name);
+            if !dest.exists() {
+                fs::copy(&path, &dest).map_err(|e| e.to_string())?;
+            }
+        } else if file_type.is_dir() && RUNTIME_DIRS.contains(&name_lower.as_str()) {
+            copy_dir_non_clobbering(&path, &stage_dir.join(&file_name))?;
+        }
+    }
+    Ok(())
+}
+
 /// Bare port CLIs (Tequila, Mothercore, and other SDL3/D3D12 ports built from source)
 /// require Agility SDK 1.620.2 and SDL3 beside the executable.
 /// Keep each staged executable and its metadata in its own runtime directory.
@@ -268,6 +324,7 @@ pub fn prepare_build_runtime(
             std::io::copy(&mut member, &mut out).map_err(|e| e.to_string())?;
         }
     }
+    stage_sibling_runtime_files(dir, stage)?;
     if let Some(files) = &shaders {
         stage_shaders(&shaders_dir, &stage.join("shader-replace"), files)?;
         log(format!("Verified {} shader-replace files for {name}", files.len()));
@@ -408,5 +465,51 @@ mod preflight_tests {
             exe
         );
         assert_eq!(fs::read_dir(home.join("runtimes/jaxe")).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn sibling_runtime_files_preserve_dlls_and_subdirs_without_clobbering() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        let stage = tmp.path().join("stage");
+        fs::create_dir_all(src.join("fsr")).unwrap();
+        fs::create_dir_all(src.join("D3D12")).unwrap();
+        fs::create_dir_all(stage.join("D3D12")).unwrap();
+
+        fs::write(src.join("vcruntime140.dll"), b"vc").unwrap();
+        fs::write(src.join("SDL3.dll"), b"src-sdl").unwrap();
+        fs::write(src.join("virage.dll"), b"mod").unwrap();
+        fs::write(src.join("vicerpf_mods.dll"), b"mod").unwrap();
+        fs::write(src.join("or_loader.dll"), b"mod").unwrap();
+        fs::write(src.join("truekeys_loader.dll"), b"mod").unwrap();
+        fs::write(src.join("fsr/amd_fidelityfx_loader_dx12.dll"), b"fsr").unwrap();
+        fs::write(src.join("D3D12/D3D12Core.dll"), b"src-core").unwrap();
+        fs::write(src.join("D3D12/D3D12SDKLayers.dll"), b"layers").unwrap();
+        fs::write(stage.join("D3D12/D3D12Core.dll"), b"verified-core").unwrap();
+
+        stage_sibling_runtime_files(&src, &stage).unwrap();
+
+        assert_eq!(fs::read(stage.join("vcruntime140.dll")).unwrap(), b"vc");
+        assert_eq!(
+            fs::read(stage.join("fsr/amd_fidelityfx_loader_dx12.dll")).unwrap(),
+            b"fsr"
+        );
+        assert_eq!(
+            fs::read(stage.join("D3D12/D3D12Core.dll")).unwrap(),
+            b"verified-core"
+        );
+        assert_eq!(
+            fs::read(stage.join("D3D12/D3D12SDKLayers.dll")).unwrap(),
+            b"layers"
+        );
+        for skipped in [
+            "SDL3.dll",
+            "virage.dll",
+            "vicerpf_mods.dll",
+            "or_loader.dll",
+            "truekeys_loader.dll",
+        ] {
+            assert!(!stage.join(skipped).exists(), "should skip {skipped}");
+        }
     }
 }
