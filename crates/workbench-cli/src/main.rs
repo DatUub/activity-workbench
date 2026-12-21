@@ -76,6 +76,14 @@ enum Commands {
         exe: PathBuf,
         #[arg(long = "kit")]
         kit: Option<PathBuf>,
+        #[arg(long = "game-exe")]
+        game_exe: Option<PathBuf>,
+        #[arg(long = "family")]
+        family: Option<String>,
+        #[arg(long = "no-screenshots", conflicts_with = "include_screenshots")]
+        no_screenshots: bool,
+        #[arg(long = "include-screenshots", conflicts_with = "no_screenshots")]
+        include_screenshots: bool,
         #[arg(long = "console")]
         console: Option<String>,
         #[arg(long = "profile")]
@@ -94,6 +102,43 @@ enum Commands {
         /// Explicit mod.json declaration file (repeatable).
         #[arg(long = "mod-manifest")]
         mod_manifest: Vec<PathBuf>,
+    },
+    /// Run a standalone VIrage 0.7.3 six-zone freecam flight without a Discord bot.
+    Flight {
+        #[arg(long = "exe")]
+        exe: PathBuf,
+        #[arg(long = "game-exe")]
+        game_exe: PathBuf,
+        #[arg(long = "console")]
+        console: Option<String>,
+        #[arg(long = "profile")]
+        profile: Option<String>,
+        #[arg(long = "home")]
+        home: Option<PathBuf>,
+        /// Explicitly allow downloading verified pinned tools (VIrage / Agility SDK / SDL3).
+        #[arg(long = "download-tools")]
+        download_tools: bool,
+        #[arg(long = "dry-run")]
+        dry_run: bool,
+        #[arg(long = "max-background-cpu")]
+        max_background_cpu: Option<f64>,
+        #[arg(long = "max-background-gpu")]
+        max_background_gpu: Option<f64>,
+        #[arg(long = "idle-timeout")]
+        idle_timeout: Option<u32>,
+    },
+    /// Clone and compile a public git repository standalone without a Discord bot.
+    Build {
+        #[arg(long = "repo")]
+        repo: String,
+        #[arg(long = "commit")]
+        commit: Option<String>,
+        #[arg(long = "tag")]
+        tag: Option<String>,
+        #[arg(long = "home")]
+        home: Option<PathBuf>,
+        #[arg(long = "force")]
+        force: bool,
     },
 }
 
@@ -359,18 +404,10 @@ fn pack_7z_command(input_dir: &Path, output: &Path) -> Result<i32, Box<dyn std::
 /// manifest verdict is still printed in the plan. On a real launch a
 /// non-verified pin, a manifest mismatch, or an undeclared DLL refuses
 /// the spawn (plan printed first, then exit 1 via error).
-fn run_fairbench_command(
-    exe: &Path,
-    kit_arg: Option<&Path>,
+fn resolve_console_profile(
     console_arg: Option<&str>,
     profile_arg: Option<&str>,
-    dry_run: bool,
-    build_pin_arg: Option<&Path>,
-    expect_exe_sha256_arg: Option<&str>,
-    mods_dir_arg: Option<&Path>,
-    mod_manifest_args: &[PathBuf],
-) -> Result<i32, Box<dyn std::error::Error>> {
-    // Validate both selectors when given; an explicit --profile wins.
+) -> Result<(&'static str, String), Box<dyn std::error::Error>> {
     let console_from_arg: Option<String> = match console_arg {
         Some(c) => {
             let up = c.trim().to_ascii_uppercase();
@@ -381,17 +418,40 @@ fn run_fairbench_command(
         }
         None => None,
     };
-    let (profile, console): (&'static str, String) = match profile_arg {
+    Ok(match profile_arg {
         Some(p) => match p.trim().to_ascii_lowercase().as_str() {
             "series-s" => ("series-s", "S".to_string()),
             "series-x" => ("series-x", "X".to_string()),
-            other => return Err(format!("invalid --profile {other:?}: expected series-s or series-x").into()),
+            other => {
+                return Err(
+                    format!("invalid --profile {other:?}: expected series-s or series-x").into(),
+                )
+            }
         },
         None => match console_from_arg.as_deref() {
             Some("X") => ("series-x", "X".to_string()),
             _ => ("series-s", "S".to_string()),
         },
-    };
+    })
+}
+
+fn run_fairbench_command(
+    exe: &Path,
+    kit_arg: Option<&Path>,
+    game_exe_arg: Option<&Path>,
+    family_arg: Option<&str>,
+    no_screenshots: bool,
+    include_screenshots: bool,
+    console_arg: Option<&str>,
+    profile_arg: Option<&str>,
+    dry_run: bool,
+    build_pin_arg: Option<&Path>,
+    expect_exe_sha256_arg: Option<&str>,
+    mods_dir_arg: Option<&Path>,
+    mod_manifest_args: &[PathBuf],
+) -> Result<i32, Box<dyn std::error::Error>> {
+    // Validate both selectors when given; an explicit --profile wins.
+    let (profile, console) = resolve_console_profile(console_arg, profile_arg)?;
     // Resolve the optional build pin. A JSON-syntax-broken pin file or
     // a non-hex --expect-exe-sha256 is a CLI usage error (no plan);
     // a well-formed pin that fails verification is plan evidence.
@@ -478,7 +538,21 @@ fn run_fairbench_command(
     let exe_str = exe.display().to_string();
     let kit_str = kit.as_ref().map(|k| k.display().to_string());
     let script_str = script.as_ref().map(|s| s.display().to_string());
-    let command: Vec<String> = vec![
+    let mut extra_args: Vec<String> = Vec::new();
+    if let Some(game) = game_exe_arg {
+        extra_args.push("-GameExe".to_string());
+        extra_args.push(game.display().to_string());
+    }
+    if let Some(fam) = family_arg.map(str::trim).filter(|s| !s.is_empty()) {
+        extra_args.push("-Family".to_string());
+        extra_args.push(fam.to_string());
+    }
+    if include_screenshots {
+        extra_args.push("-IncludeScreenshotsInZip".to_string());
+    } else if no_screenshots {
+        extra_args.push("-NoScreenshots".to_string());
+    }
+    let mut command: Vec<String> = vec![
         "powershell".to_string(),
         "-ExecutionPolicy".to_string(),
         "Bypass".to_string(),
@@ -489,6 +563,7 @@ fn run_fairbench_command(
         "-Profile".to_string(),
         profile.to_string(),
     ];
+    command.extend(extra_args.iter().cloned());
     let mut plan = serde_json::json!({
         "exe": exe_str,
         "exe_path": exe_str,
@@ -559,9 +634,12 @@ fn run_fairbench_command(
             .into())
         }
     };
-    if let Some(game) = std::env::var_os("FAIRBENCH_GAME_EXE") {
+    let check_game = game_exe_arg
+        .map(Path::to_path_buf)
+        .or_else(|| std::env::var_os("FAIRBENCH_GAME_EXE").map(PathBuf::from));
+    if let Some(game) = check_game {
         let claimed = std::env::var("BENCH_RUN_CODE").is_ok_and(|v| !v.trim().is_empty());
-        workbench_core::runtime::check_run_folders(Path::new(&game), exe, claimed, &mut |line| eprintln!("{line}"))?;
+        workbench_core::runtime::check_run_folders(&game, exe, claimed, &mut |line| eprintln!("{line}"))?;
     }
     let status = std::process::Command::new("powershell")
         .env_remove("PSModulePath")
@@ -574,8 +652,169 @@ fn run_fairbench_command(
         .arg(exe)
         .arg("-Profile")
         .arg(profile)
+        .args(&extra_args)
         .status()?;
     Ok(status.code().unwrap_or(1))
+}
+
+fn flight_command(
+    exe: &Path,
+    game_exe: &Path,
+    console_arg: Option<&str>,
+    profile_arg: Option<&str>,
+    home_arg: Option<&Path>,
+    download_tools: bool,
+    dry_run: bool,
+    max_background_cpu: Option<f64>,
+    max_background_gpu: Option<f64>,
+    idle_timeout: Option<u32>,
+) -> Result<i32, Box<dyn std::error::Error>> {
+    let (profile, console) = resolve_console_profile(console_arg, profile_arg)?;
+    let exe = std::path::absolute(exe)?;
+    let game_exe = std::path::absolute(game_exe)?;
+    if !exe.is_file() || !game_exe.is_file() || exe == game_exe {
+        return Err("Choose separate existing game and build executables.".into());
+    }
+    let build = exe
+        .file_stem()
+        .and_then(|v| v.to_str())
+        .ok_or("Invalid build name")?
+        .to_ascii_lowercase();
+    if scene_runner::is_gui_launcher_exe(&exe) || build == "xeleration" {
+        return Err(format!(
+            "{build}.exe is a GUI launcher, not the port runtime executable. Select the port engine executable instead (e.g., vesper.exe, larp.exe, tequila.exe, jaxe.exe)."
+        )
+        .into());
+    }
+    let family = scene_runner::detect_family(&exe);
+    if matches!(
+        family,
+        scene_runner::PortFamily::Xel | scene_runner::PortFamily::Xcl
+    ) {
+        return Err("VIrage v0.7.3 passes --execute, which XEL/XCL does not support. Use Standard (FairBench) for XEL/XCL until VIrage releases XEL support.".into());
+    }
+    if dry_run {
+        let probe = scene_runner::probe_port_binary(&exe);
+        let env_prefixes =
+            workbench_core::flight::resolve_flight_prefixes(&exe, &build, family, &probe);
+        let use_mods_dir =
+            matches!(build.as_str(), "mothercore" | "tequila" | "vodka") || probe.supports_mods_dir;
+        println!(
+            "{}",
+            serde_json::json!({
+                "exe": exe.display().to_string(),
+                "game_exe": game_exe.display().to_string(),
+                "profile": profile,
+                "console": console,
+                "family": family.as_str(),
+                "supports_mods_dir": use_mods_dir,
+                "supports_load_dlls": probe.supports_load_dlls,
+                "env_prefixes": env_prefixes,
+                "download_tools": download_tools,
+                "dry_run": true,
+            })
+        );
+        return Ok(0);
+    }
+    let home = home_arg
+        .map(Path::to_path_buf)
+        .unwrap_or_else(Settings::app_data_dir);
+    let mut settings = Settings {
+        game_exe: game_exe.display().to_string(),
+        download_tools,
+        transparency_accepted: download_tools,
+        connect_activity: false,
+        token: None,
+        ..Settings::default()
+    };
+    if let Some(cpu) = max_background_cpu {
+        settings.max_background_cpu_pct = cpu.clamp(0.0, 100.0);
+    }
+    if let Some(gpu) = max_background_gpu {
+        settings.max_background_gpu_pct = gpu.clamp(0.0, 100.0);
+    }
+    if let Some(timeout) = idle_timeout {
+        settings.idle_timeout_sec = timeout.min(3600);
+    }
+    let mut flight = workbench_core::flight::Flight::prepare(
+        &home,
+        &exe,
+        &settings,
+        profile,
+        &mut |line| eprintln!("{line}"),
+    )?;
+    let status = flight.command.status()?;
+    if let Err(reason) = flight.cleanup_after_exit() {
+        eprintln!("{reason}");
+    }
+    let result = flight.finish(status.success())?;
+    let complete = result.complete();
+    println!(
+        "{}",
+        serde_json::json!({
+            "dir": result.dir.display().to_string(),
+            "build": result.build,
+            "console": result.console,
+            "status": result.envelope.status.as_str(),
+            "complete": complete,
+            "label": result.label(),
+            "passes": result.envelope.passes,
+            "frames_summary": result.envelope.frames_summary,
+        })
+    );
+    Ok(if complete { 0 } else { 1 })
+}
+
+fn build_command(
+    repo: &str,
+    commit: Option<&str>,
+    tag: Option<&str>,
+    home_arg: Option<&Path>,
+    force: bool,
+) -> Result<i32, Box<dyn std::error::Error>> {
+    let trimmed = repo.trim().to_string();
+    if trimmed.is_empty() {
+        return Err("--repo must be a non-empty git repository URL".into());
+    }
+    let no_slash = trimmed.trim_end_matches('/');
+    let tail = no_slash.rsplit('/').next().unwrap_or(no_slash);
+    let name = tail.strip_suffix(".git").unwrap_or(tail).trim();
+    let name = if name.is_empty() {
+        trimmed.clone()
+    } else {
+        name.to_string()
+    };
+    let target = workbench_core::build_fetch::BuildTarget {
+        site_id: None,
+        name,
+        repo_url: trimmed.clone(),
+        version: tag.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
+        commit: commit
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+    };
+    let home = home_arg
+        .map(Path::to_path_buf)
+        .unwrap_or_else(Settings::app_data_dir);
+    let mut runner = workbench_core::build_fetch::SystemCommandRunner::new();
+    let exe = workbench_core::build_fetch::prepare_build(
+        &target,
+        &home,
+        force,
+        &mut runner,
+        &mut |line| eprintln!("{line}"),
+    )?;
+    println!(
+        "{}",
+        serde_json::json!({
+            "exe": exe.display().to_string(),
+            "repo_url": trimmed,
+            "commit": target.commit,
+            "tag": target.version,
+        })
+    );
+    Ok(0)
 }
 
 /// `draft send-zip <zip> --code <AV-...> [--console <S|X>] [--crashed]`:
@@ -840,19 +1079,71 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
             Ok(0)
         }
         Commands::Pack7z { input_dir, output } => pack_7z_command(&input_dir, &output),
-        Commands::Run { exe, kit, console, profile, dry_run, build_pin, expect_exe_sha256, mods_dir, mod_manifest } => {
-            run_fairbench_command(
-                &exe,
-                kit.as_deref(),
-                console.as_deref(),
-                profile.as_deref(),
-                dry_run,
-                build_pin.as_deref(),
-                expect_exe_sha256.as_deref(),
-                mods_dir.as_deref(),
-                &mod_manifest,
-            )
-        }
+        Commands::Run {
+            exe,
+            kit,
+            game_exe,
+            family,
+            no_screenshots,
+            include_screenshots,
+            console,
+            profile,
+            dry_run,
+            build_pin,
+            expect_exe_sha256,
+            mods_dir,
+            mod_manifest,
+        } => run_fairbench_command(
+            &exe,
+            kit.as_deref(),
+            game_exe.as_deref(),
+            family.as_deref(),
+            no_screenshots,
+            include_screenshots,
+            console.as_deref(),
+            profile.as_deref(),
+            dry_run,
+            build_pin.as_deref(),
+            expect_exe_sha256.as_deref(),
+            mods_dir.as_deref(),
+            &mod_manifest,
+        ),
+        Commands::Flight {
+            exe,
+            game_exe,
+            console,
+            profile,
+            home,
+            download_tools,
+            dry_run,
+            max_background_cpu,
+            max_background_gpu,
+            idle_timeout,
+        } => flight_command(
+            &exe,
+            &game_exe,
+            console.as_deref(),
+            profile.as_deref(),
+            home.as_deref(),
+            download_tools,
+            dry_run,
+            max_background_cpu,
+            max_background_gpu,
+            idle_timeout,
+        ),
+        Commands::Build {
+            repo,
+            commit,
+            tag,
+            home,
+            force,
+        } => build_command(
+            &repo,
+            commit.as_deref(),
+            tag.as_deref(),
+            home.as_deref(),
+            force,
+        ),
     }
 }
 

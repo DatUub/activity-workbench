@@ -21,7 +21,7 @@ param(
     # official <build>-ss/-sx zip export in the finally delivery leg.
     # The runner never generates a code.
     [string]$RunCode = '',
-    [ValidateSet('auto', 'larp', 'victory')][string]$Family = 'auto',
+    [ValidateSet('auto', 'larp', 'victory', 'vodka', 'tequila', 'jaxe', 'vesper', 'mandy', 'sixmoon', 'xel', 'xcl', 'kelvaroq', 'cnf', 'shadder', 'vibox', 'legend', 'larp_neo')][string]$Family = 'auto',
     [string]$Prefix = '',
     [string[]]$Prefixes = @(),
     [string]$PlayScript = '',
@@ -598,20 +598,62 @@ function Get-DetectedPrefixes([string]$exeFull, [string]$fam, $buildInfoHint = $
     if ($buildInfoHint) {
         $envPrefix = Get-OptionalProperty $buildInfoHint @('envPrefix')
         if ("$envPrefix") {
-            $norm = ("$envPrefix" -replace '[^A-Za-z0-9_]', '_').ToUpperInvariant()
+            $norm = ("$envPrefix" -replace '[^A-Za-z0-9_]', '_').ToUpperInvariant().TrimEnd('_')
             if ($norm -and -not $out.Contains($norm)) { $out.Add($norm) }
         }
         $prefixes = Get-OptionalProperty $buildInfoHint @('prefixes')
         if ($null -ne $prefixes) {
             foreach ($p in @(Normalize-PrefixList $prefixes)) {
-                if ($p -and -not $out.Contains($p)) { $out.Add($p) }
+                $norm = "$p".TrimEnd('_')
+                if ($norm -and -not $out.Contains($norm)) { $out.Add($norm) }
             }
         }
     }
-    if ($out.Count -gt 0) { return ,@($out.ToArray()) }
+    if ($out.Count -gt 0) { return [string[]]$out.ToArray() }
+    $leaf = [IO.Path]::GetFileNameWithoutExtension($exeFull).ToUpperInvariant()
+    if ($leaf -match 'MOTHERCORE') { return [string[]]@('MOTHERCORE') }
+    if ($leaf -match 'TEQUILA') { return [string[]]@('LARP') }
+    if ($leaf -match 'VICTYX') { return [string[]]@('VICTYX') }
+    if ($leaf -match 'KELVAROQ') { return [string[]]@('KELVAROQ', 'VICTORY') }
+    if ($leaf -match 'OCEANDRIVE|OCEAN-DRIVE|VERTEX|DARNER|VIVIDIA|REVICTORY|REVIVE|HYPHEN|QFV|BOGDY|VICTORY') { return [string[]]@('VICTORY') }
+    if ($leaf -match '^XEL($|[-_])') { return [string[]]@('XEL', 'XCL') }
+    if ($leaf -match '^XCL($|[-_])') { return [string[]]@('XCL', 'XEL') }
+    if ($leaf -match 'JAXE') { return [string[]]@('JAXE', 'LARP') }
+    if ($leaf -match 'VESPER') { return [string[]]@('VESPER', 'LARP') }
+    if ($leaf -match 'LEONIDA|MANDY') { return [string[]]@('LEONIDA', 'MANDY', 'LARP') }
+    if ($leaf -match 'SIXMOON') { return [string[]]@('SIXMOON', 'LARP') }
+    if ($leaf -match 'VODKA') { return [string[]]@('VODKA', 'LARP') }
+    if ($leaf -match 'SHADDER') { return [string[]]@('SHADDER', 'LARP') }
+    if ($leaf -match 'DAGORHIR') { return [string[]]@('DAGORHIR', 'LARP') }
+    if ($leaf -match 'CNF') { return [string[]]@('CNF', 'LARP') }
+    if ($leaf -match 'VIBOX') { return [string[]]@('VIBOX', 'LARP') }
+    if ($leaf -match 'LEGEND') { return [string[]]@('LEGEND', 'LARP') }
+    if ($leaf -match 'KAIXA') { return [string[]]@('KAIXABANK', 'LARP') }
+    if ($leaf -match 'CLANCY') { return [string[]]@('CLANCY', 'LARP') }
+    if ($leaf -match 'FUNK') { return [string[]]@('FUNK_LARP', 'FUNK', 'LARP') }
     $single = Get-DetectedPrefix $exeFull $fam $buildInfoHint
-    if ($single) { return ,@($single) }
-    return ,@()
+    if ($single) { return [string[]]@($single) }
+    return [string[]]@()
+}
+
+function Test-IsGuiLauncherExe([string]$exeFull) {
+    $name = [IO.Path]::GetFileName($exeFull).ToLowerInvariant()
+    if ($name -in @('gimzzylarp.exe', 'mandy-launcher.exe', 'larpneo.exe', 'revive.exe', 'shadder.exe', 'vesperlauncher.exe', 'xeleration.exe', 'tequila-launcher.exe', 'mothercore-launcher.exe', 'jaxe-launcher.exe', 'vodka-launcher.exe', 'victory-launcher.exe')) {
+        return $true
+    }
+    $stem = [IO.Path]::GetFileNameWithoutExtension($name)
+    return ($name.EndsWith('.exe') -and ($stem -eq 'launcher' -or $stem.EndsWith('-launcher') -or $stem.EndsWith('_launcher') -or $stem.EndsWith('launcher')))
+}
+
+function Get-PortLaunchArgs([string]$fam, [string]$gameExe, [string]$profile, [string[]]$launchArgs = @(), [string[]]$titleArgs = @()) {
+    if ($fam -in @('xel', 'xcl')) {
+        $tokens = @('run', "`"$gameExe`"")
+    } else {
+        $tokens = @('run', "`"$gameExe`"", '--execute', '--console', $profile)
+    }
+    if ($launchArgs -and @($launchArgs).Count -gt 0) { $tokens += @($launchArgs) }
+    if ($titleArgs -and @($titleArgs).Count -gt 0) { $tokens += @('--') + @($titleArgs) }
+    return [string[]]$tokens
 }
 
 function ConvertTo-VirtualKey([string]$Name) {
@@ -1693,10 +1735,9 @@ function Invoke-PassAttempt {
     $psi.RedirectStandardOutput = $true
     $psi.RedirectStandardError = $true
 
-    $argTokens = @('run', "`"$GameExe`"", '--execute', '--console', $Profile)
-    if ($effectiveLaunchArgs.Count -gt 0) { $argTokens += @($effectiveLaunchArgs) }
-    if ($effectiveTitleArgs.Count -gt 0) { $argTokens += @('--') + @($effectiveTitleArgs) }
+    $argTokens = @(Get-PortLaunchArgs $detectedFamily $GameExe $Profile $effectiveLaunchArgs $effectiveTitleArgs)
     $psi.Arguments = ($argTokens -join ' ')
+    $xelStopFile = ''
 
     # Wipe all fork-specific env prefixes unless in published play.ps1 allowlist
     $keysToRemove = @()
@@ -1751,6 +1792,15 @@ function Invoke-PassAttempt {
             if (Test-Path -LiteralPath (Join-Path $RuntimeDir 'fsr')) { & $setEnv "${pfx}_FSR_PATH" (Join-Path $RuntimeDir 'fsr') }
             if (Test-Path -LiteralPath (Join-Path $RuntimeDir 'streamline')) { & $setEnv "${pfx}_STREAMLINE_DIR" (Join-Path $RuntimeDir 'streamline') }
             if (Test-Path -LiteralPath (Join-Path $RuntimeDir 'SDL3.dll')) { & $setEnv "${pfx}_SDL_PATH" $RuntimeDir }
+        }
+    }
+    if ($detectedFamily -in @('xel', 'xcl')) {
+        $xelStopFile = Join-Path $runDir "xel_stop_pass${passIdx}.flag"
+        Remove-Item -LiteralPath $xelStopFile -Force -ErrorAction SilentlyContinue
+        foreach ($xp in @('XEL', 'XCL')) {
+            & $setEnv "${xp}_DATA_ROOT" $stageDataDir
+            & $setEnv "${xp}_DXIL_CACHE" $workCacheDir
+            & $setEnv "${xp}_STOP_FILE" $xelStopFile
         }
     }
 
@@ -2266,6 +2316,15 @@ function Invoke-PassAttempt {
 
     # Clean per-pass stop of game, PresentMon, telemetry sampler, and log pump
     try { if ($activeStopFile) { New-Item -ItemType File -Force -Path $activeStopFile | Out-Null } } catch { }
+    if ($xelStopFile) {
+        try { [IO.File]::WriteAllText($xelStopFile, "stop`n") } catch { }
+        try {
+            $deadline = [DateTime]::UtcNow.AddMilliseconds(1500)
+            while ($script:ActiveLogPump -and -not $script:ActiveLogPump.HasExited -and [DateTime]::UtcNow -lt $deadline) {
+                Start-Sleep -Milliseconds 100
+            }
+        } catch { }
+    }
     if ($script:ActiveLogPump) {
         $script:ActiveLogPump.KillTree()
         $null = $script:ActiveLogPump.WaitForExit(5000)
@@ -2581,40 +2640,95 @@ function Get-SiblingBuildInfo([string]$exeFull, [string]$buildName) {
 }
 
 function Get-DetectedFamily([string]$exeFull, $buildInfoHint = $null) {
-    if ($buildInfoHint -and $buildInfoHint.family -in @('larp', 'victory')) { return [string]$buildInfoHint.family }
-    $leaf = (Split-Path -Leaf $exeFull).ToLowerInvariant()
-    if ($leaf -match 'victory|vertex|qfv') { return 'victory' }
-    if ($leaf -match 'larp|tequila|mothercore|kaixabank|bogdy|dagorhir|clancy|oreo|aura|xcl|darner|funk') { return 'larp' }
+    $knownFamilies = @('larp', 'victory', 'vodka', 'tequila', 'jaxe', 'vesper', 'mandy', 'sixmoon', 'xel', 'xcl', 'kelvaroq', 'cnf', 'shadder', 'vibox', 'legend', 'larp_neo')
+    if ($buildInfoHint -and $buildInfoHint.family -in $knownFamilies) { return [string]$buildInfoHint.family }
+    $leaf = [IO.Path]::GetFileNameWithoutExtension($exeFull).ToLowerInvariant()
+    if ($leaf -eq 'xel' -or $leaf.StartsWith('xel-') -or $leaf.StartsWith('xel_')) { return 'xel' }
+    if ($leaf -eq 'xcl' -or $leaf.StartsWith('xcl-') -or $leaf.StartsWith('xcl_')) { return 'xcl' }
+    if ($leaf -match 'vodka') { return 'vodka' }
+    if ($leaf -match 'tequila') { return 'tequila' }
+    if ($leaf -match 'kelvaroq') { return 'kelvaroq' }
+    if ($leaf -match 'victory|revictory|revive|oceandrive|ocean-drive|vertex|darner|vividia|hyphen|qfv|victyx|bogdy') { return 'victory' }
+    if ($leaf -match 'jaxe') { return 'jaxe' }
+    if ($leaf -match 'vesper') { return 'vesper' }
+    if ($leaf -match 'leonida|mandy') { return 'mandy' }
+    if ($leaf -match 'sixmoon') { return 'sixmoon' }
+    if ($leaf -match 'shadder') { return 'shadder' }
+    if ($leaf -match 'larpneo|larpcity-neo') { return 'larp_neo' }
+    if ($leaf -eq 'cnf' -or $leaf.StartsWith('cnf-') -or $leaf.StartsWith('cnf_') -or $leaf -match 'cnf-inevitable') { return 'cnf' }
+    if ($leaf -match 'vibox') { return 'vibox' }
+    if ($leaf -match 'legend') { return 'legend' }
+    if ($leaf -match 'larp|mothercore|kaixabank|dagorhir|clancy|oreo|aura|funk|minixs|luna|mythical|gimzzy|dilih|whiplash|bandaid|valkyrie|vicious|leila|miranda|echidna|foxhound') { return 'larp' }
     try {
-        $bytes = [IO.File]::ReadAllBytes($exeFull)
-        $len = [math]::Min($bytes.Length, 8MB)
-        $txt = [Text.Encoding]::ASCII.GetString($bytes, 0, $len)
-        $vHits = [regex]::Matches($txt, 'VICTORY_[A-Z]').Count
-        $lHits = [regex]::Matches($txt, '(LARP|MOTHERCORE|OREO|AURA|XCL|DAGORHIR)_[A-Z]').Count
-        if ($vHits -gt $lHits -and $vHits -gt 0) { return 'victory' }
+        if (Test-Path -LiteralPath $exeFull) {
+            $fs = [IO.File]::OpenRead($exeFull)
+            try {
+                $len = [int][math]::Min($fs.Length, 16MB)
+                $buf = New-Object byte[] $len
+                [void]$fs.Read($buf, 0, $len)
+                $txt = [Text.Encoding]::ASCII.GetString($buf)
+            } finally {
+                $fs.Dispose()
+            }
+            if ($txt -match 'XEL_(DATA_ROOT|DXIL_CACHE|STOP_FILE)') { return 'xel' }
+            if ($txt -match 'XCL_(DATA_ROOT|DXIL_CACHE|DATA_DIR)') { return 'xcl' }
+            if ($txt -match 'JAXE_(DATA_DIR|CACHE_DIR)') { return 'jaxe' }
+            if ($txt -match 'VESPER_(DATA_DIR|CACHE_DIR)') { return 'vesper' }
+            if ($txt -match '(LEONIDA|MANDY)_(DATA_DIR|CACHE_DIR)') { return 'mandy' }
+            if ($txt -match 'SIXMOON_(DATA_DIR|CACHE_DIR)') { return 'sixmoon' }
+            if ($txt -match 'KELVAROQ_(DATA_DIR|CACHE_DIR|LOAD_DLLS)') { return 'kelvaroq' }
+            if ($txt -match 'VODKA_(DATA_DIR|CACHE_DIR)') { return 'vodka' }
+            $vHits = [regex]::Matches($txt, 'VICTORY_[A-Z]').Count
+            $lHits = [regex]::Matches($txt, '(LARP|MOTHERCORE|OREO|AURA|DAGORHIR|CLANCY|KAIXABANK)_[A-Z]').Count
+            if ($vHits -gt $lHits -and $vHits -gt 0) { return 'victory' }
+        }
     } catch { }
     return 'larp'
 }
 
 function Get-DetectedPrefix([string]$exeFull, [string]$fam, $buildInfoHint = $null) {
     if ($buildInfoHint) {
-        if ("$($buildInfoHint.envPrefix)") { return (("$($buildInfoHint.envPrefix)") -replace '[^A-Za-z0-9_]', '_').ToUpperInvariant() }
+        if ("$($buildInfoHint.envPrefix)") { return (("$($buildInfoHint.envPrefix)") -replace '[^A-Za-z0-9_]', '_').ToUpperInvariant().TrimEnd('_') }
         foreach ($pfx in @($buildInfoHint.prefixes)) {
-            if ("$pfx") { return (("$pfx") -replace '[^A-Za-z0-9_]', '_').ToUpperInvariant() }
+            if ("$pfx") { return (("$pfx") -replace '[^A-Za-z0-9_]', '_').ToUpperInvariant().TrimEnd('_') }
         }
     }
     $leaf = [IO.Path]::GetFileNameWithoutExtension($exeFull).ToUpperInvariant()
     if ($leaf -match 'TEQUILA') { return 'LARP' }
     if ($leaf -match 'MOTHERCORE') { return 'MOTHERCORE' }
     if ($leaf -match 'VICTYX') { return 'VICTYX' }
-    if ($leaf -match 'VICTORY|QFV') { return 'VICTORY' }
+    if ($leaf -match 'KELVAROQ') { return 'KELVAROQ' }
+    if ($leaf -match 'VICTORY|OCEANDRIVE|OCEAN-DRIVE|VERTEX|DARNER|VIVIDIA|REVICTORY|REVIVE|HYPHEN|QFV|BOGDY') { return 'VICTORY' }
+    if ($leaf -match '^XEL($|[-_])') { return 'XEL' }
+    if ($leaf -match '^XCL($|[-_])') { return 'XCL' }
+    if ($leaf -match 'JAXE') { return 'JAXE' }
+    if ($leaf -match 'VESPER') { return 'VESPER' }
+    if ($leaf -match 'LEONIDA|MANDY') { return 'LEONIDA' }
+    if ($leaf -match 'SIXMOON') { return 'SIXMOON' }
+    if ($leaf -match 'VODKA') { return 'VODKA' }
+    if ($leaf -match 'SHADDER') { return 'SHADDER' }
+    if ($leaf -match 'DAGORHIR') { return 'DAGORHIR' }
+    if ($leaf -match 'CNF') { return 'CNF' }
+    if ($leaf -match 'VIBOX') { return 'VIBOX' }
+    if ($leaf -match 'LEGEND') { return 'LEGEND' }
     if ($leaf -match 'OREO') { return 'OREO' }
     if ($leaf -match 'AURA') { return 'AURA' }
-    if ($leaf -match 'XCL') { return 'XCL' }
     if ($leaf -match 'KAIXA') { return 'KAIXABANK' }
     if ($leaf -match 'CLANCY') { return 'CLANCY' }
     if ($leaf -match 'FUNK') { return 'FUNK_LARP' }
     if ($leaf -match 'LARP') { return 'LARP' }
+    if ($fam -eq 'xel') { return 'XEL' }
+    if ($fam -eq 'xcl') { return 'XCL' }
+    if ($fam -eq 'jaxe') { return 'JAXE' }
+    if ($fam -eq 'vesper') { return 'VESPER' }
+    if ($fam -eq 'mandy') { return 'LEONIDA' }
+    if ($fam -eq 'sixmoon') { return 'SIXMOON' }
+    if ($fam -eq 'vodka') { return 'VODKA' }
+    if ($fam -eq 'kelvaroq') { return 'KELVAROQ' }
+    if ($fam -eq 'shadder') { return 'SHADDER' }
+    if ($fam -eq 'cnf') { return 'CNF' }
+    if ($fam -eq 'vibox') { return 'VIBOX' }
+    if ($fam -eq 'legend') { return 'LEGEND' }
     if ($fam -eq 'victory') { return 'VICTORY' }
     return 'LARP'
 }
@@ -3345,6 +3459,9 @@ if ($buildInfoHint) {
         coldLoadBudgetSec     = Get-OptionalProperty $buildInfoHint @('coldLoadBudgetSec', 'cold_load_budget_sec')
         parityExpectOverrides = $parityOverrides
     }
+}
+if (Test-IsGuiLauncherExe $ExePath) {
+    throw "Refusing to benchmark GUI launcher '$(Split-Path -Leaf $ExePath)'. Select the port runtime executable instead (e.g., vesper.exe, larp.exe, tequila.exe, jaxe.exe)."
 }
 $detectedFamily = if ($Family -ne 'auto') { $Family } else { Get-DetectedFamily $ExePath $buildInfoHint }
 $detectedPrefixes = @()

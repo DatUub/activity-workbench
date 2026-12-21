@@ -209,7 +209,7 @@ $g1SkipWarnPatterns = @(
     'pipeline.*wait.*timeout',
     'wait budget.*exceeded',
     'automatically skipped.*pipeline',
-    'MOTHERCORE_LEAVE_OUT|LEAVE_OUT.*active',
+    '[A-Z0-9_]+_LEAVE_OUT|LEAVE_OUT.*active',
     'host pipeline refused'
 )
 $g1SkipWarnings = @()
@@ -627,7 +627,7 @@ $g4 = [ordered]@{
 # Item 5: FG Counters (fg_enabled=false default; sdk_presented_frames - 1 vs PresentMon +-1)
 # ==============================================================================
 $fgEnabledDetected = $false
-if ([regex]::IsMatch($combinedLog, '(?i)fg_enabled\s*[=:]\s*true|MOTHERCORE_FRAME_GENERATION=1|LARP_FRAME_GENERATION=1|VICTORY_FRAME_GENERATION=1|POST_REARM_GRACE')) {
+if ([regex]::IsMatch($combinedLog, '(?i)fg_enabled\s*[=:]\s*true|[A-Z0-9_]+_FRAME_GENERATION\s*=\s*(?:1|true|on)|[A-Z0-9_]+_FRAMEGEN\s*=\s*(?:1|true|on)|POST_REARM_GRACE')) {
     $fgEnabledDetected = $true
 }
 if ($fairJson -and $fairJson.frameGeneration -eq $true) { $fgEnabledDetected = $true }

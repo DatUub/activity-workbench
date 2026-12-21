@@ -9,7 +9,7 @@ gate receipts use schema v1 (`schemas/gate_receipt.schema.json`, fixtures in
 
 ## Windows build
 
-The v0.9.4 portable bundle includes `activity-workbench.exe` and the
+The v0.9.5 portable bundle includes `activity-workbench.exe` and the
 `fairbench-kit/` folder with its scripts, saves, PresentMon and scrubber.
 Keep them together in a writable folder. Published builds are listed on
 [GitHub Releases](https://github.com/DatUub/activity-workbench/releases).
@@ -53,36 +53,36 @@ updates the matching deadline and restores an expired pending draft if it was
 eligible to send before expiry. Check the saved draft before starting a new run.
 Quarantined and mismatched results still require correction.
 
+## Standalone / No-Discord-Bot Usage
+
+Workbench works end-to-end without running or pairing a Discord bot:
+
+- **GUI (`Single run`):** Leave **Run code** blank, choose your game executable and port build executable (or clone any public repo via the **Git URL** row or **Site build** picker), and click **Start freecam** or **Start standard**. Local Standard and Freecam runs open straight in **Results** while keeping the scrubbed ZIP loaded under **Import result**.
+- **Optional downloads without Discord:** Checking **Download missing verified tools from GitHub and NuGet** prompts for the privacy notice and enables verified VIrage / Agility SDK / SDL3 downloads, the public `activity.wtf` build list, and **Clone URL** without turning on **Connect to actiVIty** (which remains reserved for Discord-bot API calls and GitHub update checks).
+- **CLI (`activity-workbench-cli`):**
+  - `activity-workbench-cli flight --exe <port.exe> --game-exe <game.exe> --profile series-s|series-x [--home <dir>] [--download-tools] [--dry-run]`
+  - `activity-workbench-cli run --exe <port.exe> --game-exe <game.exe> [--family <name>] [--no-screenshots | --include-screenshots] [--kit <dir>] [--profile series-s|series-x] [--dry-run]`
+  - `activity-workbench-cli build --repo <git-url> [--tag <tag>] [--commit <sha>] [--home <dir>] [--force]`
+  - `activity-workbench-cli scrub` / `scan` / `pack-7z` / `hw-probe` / `status`
+
 ## Choose a benchmark
 
-**Start freecam** runs VIrage 0.7.2's six-zone reference track. The camera
-uses the port's plug-in interface and flies without loading a save. It
-requires no virtual controller or TrueKeys. It needs the Windows CPU and
-GPU performance counters. If they are disabled or missing, Workbench
-reports the failure and leaves the standard run under your control.
-First launch may spend several minutes compiling shaders. The elapsed
-timer includes startup. Live checkpoints show warmup and flight progress.
-Each zone counts once when VIrage reports its finish. Check Results for
-the final verdict.
+Both benchmark modes are complementary:
 
-**Start standard** launches the official FairBench schedule. It begins in
-the prison yard and sends keyboard input for two warmups and three
-measured passes. Mouse panning belongs to the legacy city test. Neither
-protocol uses a virtual gamepad. A loader already installed in the game
-can still load its own mods when the process starts. Crash recovery may repeat a save. Only this route produces
-a ranked-claim draft. **Results** shows the gate verdict separately from
-completion and console parity. Missing evidence can leave a completed run
-on hold.
+- **Start freecam** runs VIrage `v0.7.3`'s production-ready six-zone reference track (`abismo-key-road`, `vice-city-downtown-1`, `atlantic-coast`, `port-gellhorn-road`, `jason-house`, `fast-drive`). VIrage hooks GTA VI `1.0.2.1` in memory to skip startup screens, saves, and HUD and fly a deterministic day/night camera route across the map (verified with 2-of-2 consecutive clean 6-of-6 flights on Tequila `b24b3df` with 0.01 FPS variance: 29.57 / 29.58 FPS across ~13,285 frames). Receipts stay unranked (`ranking_eligible: false`) and separate from FairBench leaderboard drafts. It requires no virtual controller or TrueKeys, and needs Windows CPU and GPU performance counters. First launch may spend several minutes compiling shaders. Live checkpoints show warmup and flight progress; check **Results** for the final verdict.
+- **Start standard** launches the official FairBench schedule (2 warmups + 3 measured passes, PresentMon ETW capture, console parity, `G1–G4` / `Item 5` gate receipts, and ranked-claim drafts). It begins in the prison yard and leaves game memory/DXGI untouched, using `fairbench_director.dll` (a named-pipe companion for optional port C exports `fairbench_director_camera` / `fairbench_director_set_camera`) when a port exports them and falling back to keyboard/mouse input otherwise. Only this route produces a ranked-claim draft. **Results** shows the gate verdict separately from completion and console parity.
+
+- **Universal port family coverage:** Workbench recognizes all 16+ GTA 6 port families / 39 `activity.wtf` builds (`tequila`, `mothercore`, `vodka`, `jaxe`, `vesper`, `mandy`/`leonida`, `sixmoon`, `xel`, `xcl`, `clancy`, `dagorhir`, `funk`, `shadder`, `kaixabank`, `cnf`, `vibox`, `legend`, `minixs`, `kelvaroq`, `victory`/forks), probes binaries for exact env prefixes and `MODS_DIR`/`LOAD_DLLS`/D3D12/SDL3 requirements (only requiring the DLLs each binary actually uses), and rejects GUI launchers (`VesperLauncher.exe`, `xeleration.exe`, `mandy-launcher.exe`, `shadder.exe`, etc.) with actionable guidance. XEL/XCL runs under Standard (FairBench); Freecam explains explicitly that pinned VIrage `v0.7.3` passes `--execute`, which XEL/XCL does not support.
 
 - In **Run setup**, choose **Fly freecam before each queued run** to run
   both routes. A failed flight pauses that assignment. Uncheck the option
   and resume to proceed with the standard test alone.
-- To fetch missing packages, enable **Connect**, review the notice and
-  select **Download missing verified tools from GitHub and NuGet**.
+- To fetch missing packages, check **Download missing verified tools from GitHub and NuGet**
+  and accept the privacy notice (no Discord **Connect** required).
   Workbench checks the release and file hashes. For offline use, extract
-  the verified VIrage release to `tools/virage-v0.7.2-win-x64/` beside
+  the verified VIrage release to `tools/virage-v0.7.3-win-x64/` beside
   Workbench and supply the port's normal runtime files beside its executable.
-  For Tequila and Mothercore, missing D3D12Core and SDL3 files can also
+  For Tequila and Mothercore (and any PE importing D3D12/SDL3), missing `D3D12Core.dll` and `SDL3.dll` files can also
   come from `tools/runtime-packages/microsoft.direct3d.d3d12.1.620.2.nupkg`
   and `tools/runtime-packages/SDL3-3.4.22-win32-x64.zip`. Workbench verifies
   the cached archives before extraction. Each engine gets its own folder
@@ -117,9 +117,9 @@ with pink. The color changes immediately and stays in the portable
 
 The Workbench can clone and compile a build for you — no manual exe
 hunting. You need the build toolchain on the tester PC: **Git** (required)
-plus **Cargo** (Rust builds — a repo `rust-toolchain.toml` pins/fetches its
-own toolchain on first build) or **CMake** / **MSBuild** (Visual Studio
-Build Tools), depending on the repo.
+plus the matching toolchain (**Cargo** for Rust, **CMake** / **MSBuild** for
+`.sln`/`.vcxproj`/`.csproj`, **Meson**, **Zig**, **Go**, or **Make**),
+depending on the repo (including 1-level subdirectory roots).
 
 - **From a claim**
   Start the queue, or choose **Single** beside one assignment. Workbench
@@ -127,22 +127,24 @@ Build Tools), depending on the repo.
   commit or tag takes priority over a newer website version. Checkout
   failure pauses the run. Workbench rebuilds older cached builds once
   when their markers cannot confirm the requested checkout.
-- **Manually:** in the FairBench runner card, **Refresh site builds** loads
-  the verified builds from activity.wtf; pick one and hit **Clone & build**.
+- **Manually (standalone or paired):** in the runner card, **Refresh** loads
+  the verified builds from activity.wtf; pick one and hit **Clone & build** —
+  or paste any public git URL into **Git URL** and click **Clone URL** (or run
+  `activity-workbench-cli build --repo <url>`).
   Line-by-line clone/build output streams into the Activity Log, and the
   status label shows `idle / cloning… / building… / ready: <exe> / error`.
 - **Reuse:** a finished build leaves `build_ready.json` in its folder;
   later runs reuse that exe instead of rebuilding. Delete the
   `builds/<slug>/` folder to force a fresh clone.
 - **Hosts:** any `http(s)` git repo works (GitHub, Gitea such as
-  `git.gtahub.st`, …). Builds published only as download links
-  (gofile/fluxer ZIPs) cannot be cloned — download those manually and use
-  **Browse…** instead.
+  `git.gtahub.st`, `oceanport.site`, `git.leonida.now`, `gitgud.io`, …).
+  Builds published only as download links (gofile/fluxer ZIPs) cannot be
+  cloned — download those manually and use **Browse…** instead.
 - **Manual exe path still works:** the Executable field + Browse… are
   unchanged when no claim/site build is loaded.
 
-Nothing is fetched until Connect + the Transparency Screen are accepted
-(same gate as assignments); site-build list failures are non-fatal.
+Nothing is fetched until either verified tool downloads or Connect plus the
+Transparency Screen are accepted; site-build list failures are non-fatal.
 
 ## Features
 
@@ -227,8 +229,8 @@ both files. **Log folder** opens the logs in the file manager. The
 
 Opt-in, never opt-out. All network and sharing switches in `settings.json` default OFF:
 
-- `connect_activity` — master switch; OFF means no socket is ever opened.
-- `download_tools` requires Connect and accepted transparency. It fetches pinned VIrage, Microsoft Agility SDK and SDL packages on demand.
+- `connect_activity` — master switch for Discord-bot API calls and GitHub update checks; OFF means no bot socket is ever opened.
+- `download_tools` — requires accepted transparency (does NOT require `connect_activity`, so standalone users need no Discord bot). It permits fetching pinned VIrage, Microsoft Agility SDK, SDL3 packages, public `activity.wtf` build listings, and public git clones on demand.
 - `send_screenshots` — OFF strips screenshots from drafts.
 - `auto_send_runs` — OFF means manual send only, one attempt per click.
 - `check_github_updates` — ON makes one background GitHub
@@ -276,7 +278,7 @@ standalone injected-DLL build (`rustc --crate-type cdylib` via
 | `crates/scene-runner` | (library) | Cross-family scene/camera runner wrapping the external GPL-3.0 VIrage across the process boundary; PresentMon ETW sidecar, pre-flight mod scan, build-pin and mod-manifest verification. |
 | `crates/parity-auditor` | (library) | Module 2: 1:1 Series S/X console-parity enforcer, 7 named gate-counter parsers (G2 HOLD), dirty-parity solid `.7z` abort packer. |
 | `crates/workbench-core` | (library) | Desktop client layer over `activity-core`: PII scrubber, opt-in `ureq` client, claims helpers, draft queue, settings, telemetry types. |
-| `crates/workbench-cli` | `activity-workbench-cli` | `scrub`, `scan`, `draft build/list/send/batch-send/send-zip`, `status`, `hw-probe`, `pack-7z`, `run`. |
+| `crates/workbench-cli` | `activity-workbench-cli` | `scrub`, `scan`, `draft build/list/send/batch-send/send-zip`, `status`, `hw-probe`, `pack-7z`, `run`, `flight`, `build`. |
 | `crates/workbench-ui` | `activity-workbench` | Dark-mode `iced` 0.14 GUI with the five tabs above. |
 
 ## FairBench kit
@@ -326,7 +328,7 @@ third-party inventory (Rust crates and the MIT-licensed Intel
   API) and <https://github.com/tlafinas/activity-bot> (Python bot); both
   are private repositories, source available on request.
 - **VIrage** — <https://github.com/VIrage-bench/VIrage>: GPL-3.0 external
-  scene/camera runner, pinned at v0.7.2 and invoked across a process
+  scene/camera runner, pinned at v0.7.3 and invoked across a process
   boundary; no VIrage code or binary is redistributed in this repo. Its
   public `PortSettings` format documentation is the reference for
   `activity-core`'s clean-room `port_manifest` parser.

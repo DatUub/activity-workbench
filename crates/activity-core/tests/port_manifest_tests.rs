@@ -122,11 +122,57 @@ fn virage_known_port_stems_reject_xeleration() {
     assert_eq!(virage_known_port_stem(r"D:\bin\xel-uma.exe"), Some("xel"));
     assert_eq!(virage_known_port_stem("xel_test.exe"), Some("xel"));
     assert_eq!(virage_known_port_stem("xeleration.exe"), None);
+    assert_eq!(virage_known_port_stem("xcl.exe"), Some("xcl"));
     assert_eq!(virage_known_port_stem("larp.exe"), Some("larp"));
     assert_eq!(virage_known_port_stem("MiniXS.exe"), Some("minixs"));
     assert_eq!(virage_known_port_stem("vodka.exe"), Some("vodka"));
     assert_eq!(virage_known_port_stem("victory-amd.exe"), Some("victory"));
-    assert_eq!(virage_known_port_stem("mothercore.exe"), None);
+    assert_eq!(virage_known_port_stem("oceandrive.exe"), Some("victory"));
+    assert_eq!(virage_known_port_stem("vertex.exe"), Some("victory"));
+    assert_eq!(virage_known_port_stem("darner.exe"), Some("victory"));
+    assert_eq!(virage_known_port_stem("vividia.exe"), Some("victory"));
+    assert_eq!(virage_known_port_stem("revive.exe"), Some("victory"));
+    assert_eq!(virage_known_port_stem("kelvaroq-engine.exe"), Some("kelvaroq"));
+    assert_eq!(virage_known_port_stem("tequila.exe"), Some("tequila"));
+    assert_eq!(virage_known_port_stem("mothercore.exe"), Some("mothercore"));
+    assert_eq!(virage_known_port_stem("jaxe.exe"), Some("jaxe"));
+    assert_eq!(virage_known_port_stem("vesper.exe"), Some("vesper"));
+    assert_eq!(virage_known_port_stem("leonida.exe"), Some("mandy"));
+    assert_eq!(virage_known_port_stem("mandy.exe"), Some("mandy"));
+    assert_eq!(virage_known_port_stem("sixmoon-amd.exe"), Some("sixmoon"));
+    assert_eq!(virage_known_port_stem("clancy-larp.exe"), Some("clancy"));
+    assert_eq!(virage_known_port_stem("dagorhir.exe"), Some("dagorhir"));
+    assert_eq!(virage_known_port_stem("funk-larp.exe"), Some("funk"));
+    assert_eq!(virage_known_port_stem("shadder.exe"), Some("shadder"));
+    assert_eq!(virage_known_port_stem("kaixabank.exe"), Some("kaixabank"));
+    assert_eq!(virage_known_port_stem("cnf.exe"), Some("cnf"));
+    assert_eq!(virage_known_port_stem("vibox.exe"), Some("vibox"));
+    assert_eq!(virage_known_port_stem("legend.exe"), Some("legend"));
+    assert_eq!(virage_known_port_stem("larpception.exe"), Some("larp"));
+    assert_eq!(virage_known_port_stem("foxhound.exe"), Some("larp"));
+    assert_eq!(virage_known_port_stem("unknown-port.exe"), None);
+}
+
+#[test]
+fn env_prefixes_cover_all_port_families() {
+    use activity_core::port_manifest::env_prefixes_for_port;
+    assert_eq!(env_prefixes_for_port("victory"), &["VICTORY_"]);
+    assert_eq!(env_prefixes_for_port("kelvaroq"), &["KELVAROQ_"]);
+    assert_eq!(env_prefixes_for_port("tequila"), &["LARP_", "TEQUILA_"]);
+    assert_eq!(env_prefixes_for_port("mothercore"), &["MOTHERCORE_", "LARP_"]);
+    assert_eq!(env_prefixes_for_port("jaxe"), &["JAXE_", "LARP_"]);
+    assert_eq!(env_prefixes_for_port("vesper"), &["VESPER_", "LARP_"]);
+    assert_eq!(env_prefixes_for_port("mandy"), &["LEONIDA_", "MANDY_", "LARP_"]);
+    assert_eq!(env_prefixes_for_port("sixmoon"), &["SIXMOON_", "LARP_"]);
+    assert_eq!(env_prefixes_for_port("xcl"), &["XCL_", "XEL_"]);
+    assert_eq!(env_prefixes_for_port("clancy"), &["CLANCY_", "LARP_"]);
+    assert_eq!(env_prefixes_for_port("dagorhir"), &["DAGORHIR_", "LARP_"]);
+    assert_eq!(env_prefixes_for_port("funk"), &["FUNK_LARP_", "FUNK_", "LARP_"]);
+    assert_eq!(env_prefixes_for_port("shadder"), &["SHADDER_", "LARP_"]);
+    assert_eq!(env_prefixes_for_port("kaixabank"), &["KAIXABANK_", "LARP_"]);
+    assert_eq!(env_prefixes_for_port("cnf"), &["CNF_", "LARP_"]);
+    assert_eq!(env_prefixes_for_port("vibox"), &["VIBOX_", "LARP_"]);
+    assert_eq!(env_prefixes_for_port("legend"), &["LEGEND_", "LARP_"]);
 }
 
 #[test]

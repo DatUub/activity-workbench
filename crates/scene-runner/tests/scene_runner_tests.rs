@@ -46,19 +46,57 @@ fn gui_launchers_rejected_and_family_detection_covers_all_lineages() {
         "revive.exe",
         "Shadder.exe",
         "VesperLauncher.exe",
+        "tequila-launcher.exe",
+        "custom-launcher.exe",
     ] {
         assert!(is_gui_launcher_exe(&PathBuf::from(launcher)), "{launcher}");
     }
     assert!(!is_gui_launcher_exe(&PathBuf::from("leonida.exe")));
     assert_eq!(detect_family(&PathBuf::from("xel.exe")), PortFamily::Xel);
+    assert_eq!(detect_family(&PathBuf::from("xcl.exe")), PortFamily::Xcl);
     assert_eq!(detect_family(&PathBuf::from("xeleration.exe")), PortFamily::Unknown);
     assert_eq!(detect_family(&PathBuf::from("vodka.exe")), PortFamily::Vodka);
+    assert_eq!(detect_family(&PathBuf::from("tequila.exe")), PortFamily::Tequila);
     assert_eq!(detect_family(&PathBuf::from("revive-runtime.exe")), PortFamily::Victory);
+    assert_eq!(detect_family(&PathBuf::from("oceandrive.exe")), PortFamily::Victory);
+    assert_eq!(detect_family(&PathBuf::from("vertex.exe")), PortFamily::Victory);
+    assert_eq!(detect_family(&PathBuf::from("darner.exe")), PortFamily::Victory);
+    assert_eq!(detect_family(&PathBuf::from("vividia.exe")), PortFamily::Victory);
+    assert_eq!(detect_family(&PathBuf::from("kelvaroq-engine.exe")), PortFamily::Victory);
     assert_eq!(detect_family(&PathBuf::from("mothercore.exe")), PortFamily::Larp);
+    assert_eq!(detect_family(&PathBuf::from("funk-larp.exe")), PortFamily::Larp);
+    assert_eq!(detect_family(&PathBuf::from("kaixabank.exe")), PortFamily::Larp);
+    assert_eq!(detect_family(&PathBuf::from("cnf.exe")), PortFamily::Cnf);
     assert_eq!(detect_family(&PathBuf::from("leonida.exe")), PortFamily::Mandy);
     assert_eq!(detect_family(&PathBuf::from("sixmoon-amd.exe")), PortFamily::Sixmoon);
     assert_eq!(detect_family(&PathBuf::from("vesper.exe")), PortFamily::Vesper);
     assert_eq!(detect_family(&PathBuf::from("jaxe.exe")), PortFamily::Jaxe);
+
+    // Concatenated Rust string literals without NUL separators still resolve cleanly.
+    let probe = scene_runner::probe_port_binary_bytes(
+        b"MZ\x00\x00LOCALAPPDATAJAXE_CACHE_DIR\x00FER_AHEAD_LEAD_MSLARP_DATA_DIR\x00SDL3.dll\x00D3D12Core.dll",
+    );
+    assert!(probe.is_pe);
+    assert!(probe.env_prefixes.contains(&"JAXE_".to_string()));
+    assert!(probe.env_prefixes.contains(&"LARP_".to_string()));
+    assert!(
+        !probe.env_prefixes.iter().any(|p| p.contains("LOCALAPPDATA")),
+        "unexpected concatenated prefix in {:?}",
+        probe.env_prefixes
+    );
+    assert!(probe.imports_sdl3);
+    assert!(probe.imports_d3d12);
+    assert!(!probe.supports_mods_dir);
+    assert!(!probe.supports_load_dlls);
+
+    // Delimited custom fork prefix + LOAD_DLLS / MODS_DIR detection.
+    let custom = scene_runner::probe_port_binary_bytes(
+        b"MZ\x00MYFORK_DATA_DIR\x00MYFORK_LOAD_DLLS\x00apps\\larp\\src\\mods.rs\x00LOCALAPPDATA_DATA_DIR",
+    );
+    assert!(custom.env_prefixes.contains(&"MYFORK_".to_string()));
+    assert!(!custom.env_prefixes.contains(&"LOCALAPPDATA_".to_string()));
+    assert!(custom.supports_load_dlls);
+    assert!(custom.supports_mods_dir);
 
     let dir = tempfile::tempdir().unwrap();
     let ctx = sample_ctx(dir.path().join("mandy-launcher.exe"), dir.path().into(), RunPhase::MeasuredFlight);

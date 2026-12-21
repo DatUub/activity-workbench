@@ -12,10 +12,11 @@ pub mod virage072;
 pub mod virage_proc;
 
 pub use adapter::{
-    clean_inherited_env, detect_family, is_gui_launcher_exe, AttachStrategy,
-    BenchFlightSliceSummary, BootVerdict, ConsoleProfile, FamilyAdapter, FocusSample,
-    IssueSeverity, LaunchPlan, ModScanReport, PortFamily, PreFlightIssue, RunContext, RunOutcome,
-    RunPhase, RunnerError, ShutdownReport,
+    clean_inherited_env, detect_family, is_gui_launcher_exe, probe_port_binary,
+    probe_port_binary_bytes, AttachStrategy, BenchFlightSliceSummary, BootVerdict,
+    ConsoleProfile, FamilyAdapter, FocusSample, IssueSeverity, LaunchPlan, ModScanReport,
+    PortBinaryProbe, PortFamily, PreFlightIssue, RunContext, RunOutcome, RunPhase, RunnerError,
+    ShutdownReport,
 };
 pub use families::adapter_for_family;
 pub use launch_verify::{
@@ -31,14 +32,19 @@ pub use process_tree::{
     sample_foreground, write_xel_stop_file,
 };
 pub use virage072::{
-    build_virage072_command, convert_virage072_run, parse_virage072_frames_csv, parse_virage072_run_dir,
-    parse_virage072_run_json, virage_0_7_2_pin, ScoredEnvelope, Virage072BuildError, Virage072Command,
+    build_virage072_command, build_virage_command, convert_virage072_run, convert_virage_run,
+    parse_virage072_frames_csv, parse_virage072_run_dir, parse_virage072_run_json,
+    virage_0_7_2_pin, virage_0_7_3_pin, ScoredEnvelope, Virage072BuildError, Virage072Command,
     Virage072CommandSpec, Virage072ConvertError, Virage072Failure, Virage072FramesSummary,
     Virage072ParseError, Virage072Pass, Virage072Run, Virage072Status, VIRAGE072_ENGINE,
-    VIRAGE072_PINNED_VERSION, VIRAGE072_SOURCE, VIRAGE_0_7_2_DLL_REL_PATH, VIRAGE_0_7_2_DLL_SHA256,
-    VIRAGE_0_7_2_PIN, VIRAGE_0_7_2_RELEASE_COMMIT, VIRAGE_0_7_2_RUNNER_EXE_NAME,
-    VIRAGE_0_7_2_RUNNER_SHA256, VIRAGE_0_7_2_TRACK_FILE_SHA256, VIRAGE_0_7_2_TRACK_SHA256,
-    VIRAGE_0_7_2_ZIP_NAME, VIRAGE_0_7_2_ZIP_SHA256,
+    VIRAGE072_PINNED_VERSION, VIRAGE072_SOURCE, VIRAGE073_PINNED_VERSION, VIRAGE073_SOURCE,
+    VIRAGE_0_7_2_DLL_REL_PATH, VIRAGE_0_7_2_DLL_SHA256, VIRAGE_0_7_2_PIN,
+    VIRAGE_0_7_2_RELEASE_COMMIT, VIRAGE_0_7_2_RUNNER_EXE_NAME, VIRAGE_0_7_2_RUNNER_SHA256,
+    VIRAGE_0_7_2_TRACK_FILE_SHA256, VIRAGE_0_7_2_TRACK_SHA256, VIRAGE_0_7_2_ZIP_NAME,
+    VIRAGE_0_7_2_ZIP_SHA256, VIRAGE_0_7_3_DLL_REL_PATH, VIRAGE_0_7_3_DLL_SHA256,
+    VIRAGE_0_7_3_MANIFEST_SHA256, VIRAGE_0_7_3_PIN, VIRAGE_0_7_3_RELEASE_COMMIT,
+    VIRAGE_0_7_3_RUNNER_EXE_NAME, VIRAGE_0_7_3_RUNNER_SHA256, VIRAGE_0_7_3_TRACK_FILE_SHA256,
+    VIRAGE_0_7_3_TRACK_SHA256, VIRAGE_0_7_3_ZIP_NAME, VIRAGE_0_7_3_ZIP_SHA256,
 };
 pub use virage_proc::{
     build_virage_env, clear_stale_marker, invoke_verify, log_byte_offset,

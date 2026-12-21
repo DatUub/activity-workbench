@@ -827,3 +827,60 @@ fn refresh_saves_an_extension_and_does_not_repeat_a_saved_run() {
         assert!(!dir.path().join("order.txt").exists());
     });
 }
+
+#[test]
+fn standalone_mode_without_discord_bot_enables_downloads_clones_and_shows_local_results() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = state(dir.path());
+    assert!(!app.settings.connect_activity);
+    assert!(app.settings.token.is_none());
+    assert!(!app.linked());
+    assert!(!app.settings.tool_downloads_enabled());
+
+    // Without downloads opt-in or Connect, cloning a custom URL is refused pre-socket.
+    let _ = app.update(Message::CustomRepoUrlChanged(
+        "https://github.com/test/port".into(),
+    ));
+    let _ = app.update(Message::CloneCustomRepoClicked);
+    assert!(!app.active_ops.contains("fetch-build"));
+
+    // Enabling verified tool downloads opens the transparency modal without forcing Settings or Discord Connect.
+    app.active_tab = Tab::Single;
+    let _ = app.update(Message::Camera(camera::Action::Downloads(true)));
+    assert_eq!(app.active_tab, Tab::Single);
+    assert!(app.transparency_modal.open);
+    assert!(app.transparency_modal.download_tools_after_accept);
+    assert!(!app.settings.connect_activity);
+
+    let _ = app.update(Message::TransparencyCheckChanged(true));
+    let _ = app.update(Message::AcceptTransparency(true));
+    assert!(!app.transparency_modal.open);
+    assert!(app.settings.transparency_accepted);
+    assert!(app.settings.download_tools);
+    assert!(app.settings.tool_downloads_enabled());
+    assert!(!app.settings.connect_activity);
+    assert!(!app.linked());
+
+    // Now standalone Clone URL starts a build fetch without Discord Connect.
+    let _ = app.update(Message::CloneCustomRepoClicked);
+    assert!(app.active_ops.contains("fetch-build"));
+    assert_eq!(app.build_status, "cloning custom repo…");
+    app.active_ops.remove("fetch-build");
+
+    // Local standard FairBench completion switches straight to Results while keeping input_path.
+    let build = dir.path().join("build.exe");
+    fs::write(&build, b"fixture").unwrap();
+    app.fairbench_exe = build.display().to_string();
+    let zip = dir.path().join("fixture.zip").display().to_string();
+    let _ = app.update(Message::LaunchFairBench);
+    assert!(app.active_run.as_ref().unwrap().code.is_empty());
+    let _ = app.update(Message::FairBenchFinished(
+        true,
+        "done".into(),
+        Some(zip.clone()),
+        Default::default(),
+    ));
+    assert_eq!(app.active_tab, Tab::Gates);
+    assert_eq!(app.input_path, zip);
+    assert!(app.queue.list().is_empty());
+}

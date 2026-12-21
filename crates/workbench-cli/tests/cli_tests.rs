@@ -582,3 +582,101 @@ fn cli_status_defaults_off_without_network() {
     assert!(v["health"].is_null(), "no health call when opt-in off: {v}");
     let _ = Path::new("unused");
 }
+
+#[test]
+fn cli_run_dry_run_accepts_game_exe_and_family_standalone() {
+    let tmp = tempfile::tempdir().unwrap();
+    dummy_kit(tmp.path());
+    let exe = tmp.path().join("xel.exe");
+    let game = tmp.path().join("game_scarlett_master.exe");
+    std::fs::write(&exe, b"xel").unwrap();
+    std::fs::write(&game, b"game").unwrap();
+    let stdout = run_ok(
+        cli()
+            .arg("run")
+            .arg("--exe")
+            .arg(&exe)
+            .arg("--game-exe")
+            .arg(&game)
+            .arg("--family")
+            .arg("xel")
+            .arg("--no-screenshots")
+            .arg("--kit")
+            .arg(tmp.path().join("kit"))
+            .arg("--console")
+            .arg("S")
+            .arg("--dry-run"),
+    );
+    let v: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let cmd: Vec<String> = v["command"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c.as_str().unwrap().to_string())
+        .collect();
+    assert!(cmd.windows(2).any(|w| w[0] == "-GameExe" && w[1].ends_with("game_scarlett_master.exe")), "cmd={cmd:?}");
+    assert!(cmd.windows(2).any(|w| w == ["-Family", "xel"]), "cmd={cmd:?}");
+    assert!(cmd.iter().any(|c| c == "-NoScreenshots"), "cmd={cmd:?}");
+}
+
+#[test]
+fn cli_flight_dry_run_supports_families_and_rejects_launchers_and_xel() {
+    let tmp = tempfile::tempdir().unwrap();
+    let game = tmp.path().join("game.exe");
+    std::fs::write(&game, b"game").unwrap();
+
+    for (name, expected_family, expect_mods_dir) in [
+        ("tequila.exe", "tequila", true),
+        ("jaxe.exe", "jaxe", false),
+    ] {
+        let exe = tmp.path().join(name);
+        std::fs::write(&exe, b"port").unwrap();
+        let stdout = run_ok(
+            cli()
+                .arg("flight")
+                .arg("--exe")
+                .arg(&exe)
+                .arg("--game-exe")
+                .arg(&game)
+                .arg("--profile")
+                .arg("series-s")
+                .arg("--dry-run"),
+        );
+        let v: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(v["dry_run"], true);
+        assert_eq!(v["profile"], "series-s");
+        assert_eq!(v["console"], "S");
+        assert_eq!(v["family"], expected_family, "{name}: {v}");
+        assert_eq!(v["supports_mods_dir"], expect_mods_dir, "{name}: {v}");
+        assert!(v["env_prefixes"].as_array().is_some_and(|a| !a.is_empty()), "{name}: {v}");
+    }
+
+    let launcher = tmp.path().join("VesperLauncher.exe");
+    std::fs::write(&launcher, b"gui").unwrap();
+    let out = cli()
+        .arg("flight")
+        .arg("--exe")
+        .arg(&launcher)
+        .arg("--game-exe")
+        .arg(&game)
+        .arg("--dry-run")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("GUI launcher"));
+
+    let xel = tmp.path().join("xel.exe");
+    std::fs::write(&xel, b"xel").unwrap();
+    let out = cli()
+        .arg("flight")
+        .arg("--exe")
+        .arg(&xel)
+        .arg("--game-exe")
+        .arg(&game)
+        .arg("--dry-run")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("XEL/XCL") && stderr.contains("FairBench"), "{stderr}");
+}

@@ -93,6 +93,7 @@ struct TransparencyModalState {
     open: bool,
     check: bool,
     link_after_accept: bool,
+    download_tools_after_accept: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -161,6 +162,8 @@ enum Message {
     RefreshSiteBuilds,
     SiteBuildSelected(String),
     CloneAndBuildClicked,
+    CustomRepoUrlChanged(String),
+    CloneCustomRepoClicked,
     RefreshDrafts,
     RefreshDirtyRuns,
     RefreshGateRuns,
@@ -1467,6 +1470,8 @@ struct AppState {
     /// derived in `view`) so the `pick_list` can borrow it from
     /// `&self`, like `fairbench_console`.
     selected_site_build_label: Option<String>,
+    /// Optional direct git repo URL for standalone clone & build.
+    custom_repo_url: String,
     /// Clone/build status label: `idle`, `cloning…`,
     /// `building from claim AV-…`, `ready: <exe>`, or `error: …`.
     build_status: String,
@@ -1558,6 +1563,7 @@ impl AppState {
             assignments_discord: String::new(),
             site_builds: Vec::new(),
             selected_site_build_label: None,
+            custom_repo_url: String::new(),
             build_status: "idle".to_string(),
             build_last_line: None,
             builds_base_dir: Settings::app_data_dir(),
@@ -1795,6 +1801,29 @@ impl AppState {
         }
     }
 
+    /// Gate for public, unauthenticated downloads (verified tools, public
+    /// `activity.wtf` build list, and public git clones) so standalone users
+    /// can work without enabling Discord-bot Connect.
+    fn public_network_allowed(&mut self, what: &str) -> bool {
+        if !self.settings.connect_activity && !self.settings.download_tools {
+            self.log(
+                ToastKind::Warning,
+                format!(
+                    "{what} skipped: enable verified tool downloads (or Connect in Settings); no network call made"
+                ),
+            );
+            false
+        } else if !self.settings.transparency_accepted {
+            self.log(
+                ToastKind::Warning,
+                format!("{what} skipped: transparency screen not accepted; no network call made"),
+            );
+            false
+        } else {
+            true
+        }
+    }
+
     /// Runner-console source for the claim matching the current run
     /// code (see the free `claim_runner_console` helper).
     fn current_claim_runner_console(&self) -> ClaimRunnerConsole {
@@ -1881,6 +1910,7 @@ impl AppState {
             open: true,
             check: false,
             link_after_accept: false,
+            download_tools_after_accept: false,
         };
     }
 
@@ -2027,18 +2057,18 @@ impl AppState {
         )
     }
 
-    /// Fetch the public activity.wtf build list. Gated exactly like
-    /// assignments (Connect + transparency, via `network_allowed`
-    /// when `announce` is set); boot/pair call it silently so opted-
-    /// out testers see no socket and no warning. Failures land in
-    /// `SiteBuildsLoaded` and are logged, never fatal.
+    /// Fetch the public activity.wtf build list. Allowed when either
+    /// Connect or verified tool downloads is opted in alongside the
+    /// transparency notice, so standalone users need no Discord bot.
     fn site_builds_task(&mut self, announce: bool) -> Task<Message> {
         if self.active_ops.contains("site-builds") {
             return Task::none();
         }
-        if !self.settings.connect_activity || !self.settings.transparency_accepted {
+        if !(self.settings.connect_activity || self.settings.download_tools)
+            || !self.settings.transparency_accepted
+        {
             if announce {
-                let _ = self.network_allowed("site builds fetch");
+                let _ = self.public_network_allowed("site builds fetch");
             }
             return Task::none();
         }
@@ -2119,8 +2149,10 @@ impl AppState {
             );
             return Task::none();
         }
-        if !self.network_allowed("Clone and build") {
-            self.build_status = "Enable Connect and accept the privacy notice in Settings.".into();
+        if !self.public_network_allowed("Clone and build") {
+            self.build_status =
+                "Enable verified tool downloads (or Connect in Settings) and accept the privacy notice."
+                    .into();
             return Task::none();
         }
         if let Ok(mut buf) = self.build_log_buffer.lock() {
@@ -2209,6 +2241,31 @@ impl AppState {
             return Task::none();
         }
         self.start_build_fetch(target, "cloning…".to_string())
+    }
+
+    /// Standalone "Clone URL" for a user-supplied public git repository.
+    fn clone_custom_repo_task(&mut self) -> Task<Message> {
+        let trimmed = self.custom_repo_url.trim().to_string();
+        if trimmed.is_empty() {
+            self.log(ToastKind::Warning, "enter a git repository URL first");
+            return Task::none();
+        }
+        let no_slash = trimmed.trim_end_matches('/');
+        let tail = no_slash.rsplit('/').next().unwrap_or(no_slash);
+        let name = tail.strip_suffix(".git").unwrap_or(tail).trim();
+        let name = if name.is_empty() {
+            trimmed.clone()
+        } else {
+            name.to_string()
+        };
+        let target = BuildTarget {
+            site_id: None,
+            name,
+            repo_url: trimmed,
+            version: None,
+            commit: None,
+        };
+        self.start_build_fetch(target, "cloning custom repo…".to_string())
     }
 
     fn can_unlink(&self) -> bool {
@@ -2797,6 +2854,8 @@ impl AppState {
                     | Message::FairbenchExeChanged(_)
                     | Message::BrowseFairbenchExe
                     | Message::CloneAndBuildClicked
+                    | Message::CustomRepoUrlChanged(_)
+                    | Message::CloneCustomRepoClicked
                     | Message::FairbenchConsoleChanged(_)
                     | Message::ConsoleChoiceChanged(_)
                     | Message::ClearBuildExpiry
@@ -3249,12 +3308,12 @@ impl AppState {
                 self.build_expires_at = run.expires_at;
                 self.crashed = false;
                 if run.code.is_empty() {
-                    self.active_tab = Tab::Import;
+                    self.active_tab = Tab::Gates;
                     self.log(
                         ToastKind::Success,
-                        "Local run complete. ZIP loaded for manual review.",
+                        format!("Local run complete. Results loaded; scrubbed ZIP: {zip}"),
                     );
-                    return Task::none();
+                    return self.refresh_gate_runs_task();
                 }
                 if queued {
                     self.runner.phase = Phase::Saving;
@@ -3337,6 +3396,11 @@ impl AppState {
                 Task::none()
             }
             Message::CloneAndBuildClicked => self.clone_and_build_selected_task(),
+            Message::CustomRepoUrlChanged(v) => {
+                self.custom_repo_url = v;
+                Task::none()
+            }
+            Message::CloneCustomRepoClicked => self.clone_custom_repo_task(),
             Message::RefreshDrafts => self.refresh_drafts_task(),
             Message::RefreshDirtyRuns => self.refresh_dirty_task(),
             Message::RefreshGateRuns => self.refresh_gate_runs_task(),
@@ -3381,14 +3445,20 @@ impl AppState {
                 if !self.transparency_modal.open {
                     return Task::none();
                 }
+                let link = self.transparency_modal.link_after_accept;
+                let enable_downloads = self.transparency_modal.download_tools_after_accept;
                 if accepted && self.transparency_modal.check {
-                    let link = self.transparency_modal.link_after_accept;
                     if link {
                         self.settings.connect_activity = true;
+                    }
+                    if enable_downloads {
+                        self.settings.download_tools = true;
                     }
                     self.settings.transparency_accepted = true;
                     self.save_settings();
                     self.transparency_modal.open = false;
+                    self.transparency_modal.link_after_accept = false;
+                    self.transparency_modal.download_tools_after_accept = false;
                     self.log(ToastKind::Success, "transparency accepted");
                     if link {
                         return self.pair_task();
@@ -3399,8 +3469,13 @@ impl AppState {
                             self.assignments_task(),
                         ]);
                     }
+                    if enable_downloads && self.site_builds.is_empty() && !self.runner_busy() {
+                        return self.site_builds_task(false);
+                    }
                 } else {
                     self.transparency_modal.open = false;
+                    self.transparency_modal.link_after_accept = false;
+                    self.transparency_modal.download_tools_after_accept = false;
                 }
                 Task::none()
             }
@@ -3888,6 +3963,21 @@ impl AppState {
                 } else {
                     None
                 }),
+            ]
+            .align_y(iced::Alignment::Center)
+            .spacing(8),
+            row![
+                text("Git URL"),
+                text_input(
+                    "https://github.com/owner/repo (optional standalone clone)",
+                    &self.custom_repo_url,
+                )
+                .on_input(Message::CustomRepoUrlChanged)
+                .width(Length::Fill),
+                button("Clone URL").on_press_maybe(
+                    (!self.custom_repo_url.trim().is_empty() && !self.runner_busy() && !build_running)
+                        .then_some(Message::CloneCustomRepoClicked)
+                ),
             ]
             .align_y(iced::Alignment::Center)
             .spacing(8),
@@ -4877,6 +4967,8 @@ impl AppState {
             row![
                 button(if self.transparency_modal.link_after_accept {
                     "Accept and link"
+                } else if self.transparency_modal.download_tools_after_accept {
+                    "Accept and enable downloads"
                 } else {
                     "Accept"
                 })

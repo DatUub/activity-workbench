@@ -20,8 +20,12 @@ use std::sync::LazyLock;
 pub const VIRAGE072_ENGINE: &str = "virage";
 /// Envelope source label for the pinned v0.7.2 DXGI frame source.
 pub const VIRAGE072_SOURCE: &str = "virage-v0.7.2-dxgi";
-/// The only VIrage version this module builds commands for.
+/// The v0.7.2 VIrage version string.
 pub const VIRAGE072_PINNED_VERSION: &str = "0.7.2";
+/// Envelope source label for the pinned v0.7.3 DXGI frame source.
+pub const VIRAGE073_SOURCE: &str = "virage-v0.7.3-dxgi";
+/// The v0.7.3 VIrage version string.
+pub const VIRAGE073_PINNED_VERSION: &str = "0.7.3";
 
 // ---------------------------------------------------------------------
 // Verified VIrage v0.7.2 release pin
@@ -98,6 +102,56 @@ pub fn virage_0_7_2_pin() -> ViragePin {
 /// `virage_0_7_2_pin()`) to own a pin for a command spec.
 pub static VIRAGE_0_7_2_PIN: LazyLock<ViragePin> = LazyLock::new(virage_0_7_2_pin);
 
+// ---------------------------------------------------------------------
+// Verified VIrage v0.7.3 release pin
+// ---------------------------------------------------------------------
+//
+// Provenance: the official GitHub release assets for v0.7.3
+// (`SHA256SUMS` and `manifest.json` inside `virage-v0.7.3-win-x64.zip`).
+// Results stay comparable with v0.7.2 (identical composite `virage-reference`
+// track hash).
+
+/// Release zip file name for the v0.7.3 win-x64 archive.
+pub const VIRAGE_0_7_3_ZIP_NAME: &str = "virage-v0.7.3-win-x64.zip";
+/// SHA-256 of `virage-v0.7.3-win-x64.zip`; matches release `SHA256SUMS`.
+pub const VIRAGE_0_7_3_ZIP_SHA256: &str =
+    "157326c0b9a89ea5d6f0e2a7c1322a75779559e3c521ba218e2f1e714ef6be3d";
+/// SHA-256 of `manifest.json` inside `virage-v0.7.3-win-x64.zip`.
+pub const VIRAGE_0_7_3_MANIFEST_SHA256: &str =
+    "999286def66ef6b66705b27b3359d61d54b992fcabdd15bb646d172a597bb5c3";
+/// Upstream commit recorded in the v0.7.3 zip's `manifest.json`.
+pub const VIRAGE_0_7_3_RELEASE_COMMIT: &str = "051e97eaab99fe924df185c4359494193c92dad2";
+/// Runner executable file name in the v0.7.3 zip (archive root).
+pub const VIRAGE_0_7_3_RUNNER_EXE_NAME: &str = "virage.exe";
+/// SHA-256 of `virage.exe`, the v0.7.3 runner executable.
+pub const VIRAGE_0_7_3_RUNNER_SHA256: &str =
+    "333c0016fd0c1bb5bddbf230bc75de6ba0f35e13dd11e4d7b1e5c06bf117081c";
+/// DLL path inside the v0.7.3 zip.
+pub const VIRAGE_0_7_3_DLL_REL_PATH: &str = "tools/virage.dll";
+/// SHA-256 of `tools/virage.dll` in v0.7.3.
+pub const VIRAGE_0_7_3_DLL_SHA256: &str =
+    "17c17de93b19e736ef7fdb3d0563879ed5033e275593cb5288d12f30638b4593";
+/// SHA-256 of the `tracks/virage-reference.toml` file bytes in v0.7.3.
+pub const VIRAGE_0_7_3_TRACK_FILE_SHA256: &str =
+    "761a4558d5ede26d2350a495c1cbba614b4ce0d22380d17fbfced51f51547a4e";
+/// Upstream composite `track_sha256` for `virage-reference` in v0.7.3.
+pub const VIRAGE_0_7_3_TRACK_SHA256: &str =
+    "2bac4a4037b3751c0e63d00b4e2539532c882459bea67dd40f024c6a37cb428c";
+
+/// Build the verified `ViragePin` for VIrage v0.7.3 from the release hashes above.
+pub fn virage_0_7_3_pin() -> ViragePin {
+    ViragePin {
+        version: VIRAGE073_PINNED_VERSION.to_string(),
+        zip_sha256: VIRAGE_0_7_3_ZIP_SHA256.to_string(),
+        dll_sha256: VIRAGE_0_7_3_DLL_SHA256.to_string(),
+        runner_sha256: VIRAGE_0_7_3_RUNNER_SHA256.to_string(),
+        track_sha256: VIRAGE_0_7_3_TRACK_SHA256.to_string(),
+    }
+}
+
+/// Shared verified pin for VIrage v0.7.3, dereferencing to `ViragePin`.
+pub static VIRAGE_0_7_3_PIN: LazyLock<ViragePin> = LazyLock::new(virage_0_7_3_pin);
+
 fn normalized_version(version: &str) -> String {
     let trimmed = version.trim();
     let bare = trimmed
@@ -112,6 +166,14 @@ fn require_pinned_version(version: &str) -> Result<(), String> {
         Ok(())
     } else {
         Err(version.trim().to_string())
+    }
+}
+
+fn source_for_supported_version(version: &str) -> Result<&'static str, String> {
+    match normalized_version(version).as_str() {
+        VIRAGE072_PINNED_VERSION => Ok(VIRAGE072_SOURCE),
+        VIRAGE073_PINNED_VERSION => Ok(VIRAGE073_SOURCE),
+        _ => Err(version.trim().to_string()),
     }
 }
 
@@ -247,6 +309,26 @@ pub fn build_virage072_command(
             actual,
         }
     })?;
+    build_virage_command_inner(spec)
+}
+
+/// Build the VIrage runner argv for any supported pinned version (v0.7.2 or v0.7.3).
+pub fn build_virage_command(
+    spec: &Virage072CommandSpec,
+) -> Result<Virage072Command, Virage072BuildError> {
+    spec.pin.validate()?;
+    source_for_supported_version(&spec.pin.version).map_err(|actual| {
+        Virage072BuildError::UnsupportedVersion {
+            expected: "0.7.2 or 0.7.3".to_string(),
+            actual,
+        }
+    })?;
+    build_virage_command_inner(spec)
+}
+
+fn build_virage_command_inner(
+    spec: &Virage072CommandSpec,
+) -> Result<Virage072Command, Virage072BuildError> {
 
     let program = PathBuf::from(path_str("virage_exe", &spec.virage_exe)?);
     if spec.track.trim().is_empty() {
@@ -788,7 +870,35 @@ pub fn convert_virage072_run(
             actual,
         }
     })?;
+    convert_virage_run_inner(run, pin, VIRAGE072_SOURCE)
+}
 
+/// Convert a parsed VIrage run into the non-ranking telemetry envelope for
+/// any supported pinned version (v0.7.2 or v0.7.3).
+pub fn convert_virage_run(
+    run: &Virage072Run,
+    pin: &ViragePin,
+    expected_pin: Option<&ViragePin>,
+) -> Result<ScoredEnvelope, Virage072ConvertError> {
+    pin.validate()?;
+    if let Some(expected) = expected_pin {
+        pin.check_compatible_with(expected)
+            .map_err(Virage072ConvertError::IncompatiblePin)?;
+    }
+    let source = source_for_supported_version(&pin.version).map_err(|actual| {
+        Virage072ConvertError::UnsupportedVersion {
+            expected: "0.7.2 or 0.7.3".to_string(),
+            actual,
+        }
+    })?;
+    convert_virage_run_inner(run, pin, source)
+}
+
+fn convert_virage_run_inner(
+    run: &Virage072Run,
+    pin: &ViragePin,
+    source: &'static str,
+) -> Result<ScoredEnvelope, Virage072ConvertError> {
     let pin_track =
         normalize_sha256_hex(&pin.track_sha256).unwrap_or_else(|| pin.track_sha256.clone());
     let run_track = run
@@ -814,7 +924,7 @@ pub fn convert_virage072_run(
 
     Ok(ScoredEnvelope {
         engine: VIRAGE072_ENGINE.to_string(),
-        source: VIRAGE072_SOURCE.to_string(),
+        source: source.to_string(),
         virage_version: pin.version.trim().to_string(),
         track_sha256,
         status: run.status.clone(),

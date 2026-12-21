@@ -79,8 +79,47 @@ fn stage_shaders(source: &Path, target: &Path, shaders: &ShaderFiles) -> Result<
     Ok(())
 }
 
-/// The bare Tequila and Mothercore CLIs require Agility SDK 1.620.2 and SDL3.
-/// Keep each executable and its metadata in its own runtime directory.
+fn default_env_prefix(name: &str, family: scene_runner::PortFamily, probe: &scene_runner::PortBinaryProbe) -> String {
+    match name {
+        "mothercore" => "MOTHERCORE".to_string(),
+        "tequila" => "LARP".to_string(),
+        "kelvaroq" => "KELVAROQ".to_string(),
+        _ => probe
+            .env_prefixes
+            .first()
+            .map(|p| p.trim_end_matches('_').to_string())
+            .or_else(|| {
+                if family != scene_runner::PortFamily::Unknown {
+                    scene_runner::adapter_for_family(family)
+                        .default_env_prefixes()
+                        .first()
+                        .map(|p| p.trim_end_matches('_').to_string())
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_else(|| "LARP".to_string()),
+    }
+}
+
+fn find_build_ready_marker(dir: &Path) -> Option<(PathBuf, String)> {
+    for ancestor in dir.ancestors().take(4) {
+        if let Ok(data) = fs::read(ancestor.join("build_ready.json")) {
+            if let Ok(marker) = serde_json::from_slice::<serde_json::Value>(&data) {
+                if let Some(commit) = marker["commit"].as_str().filter(|c| {
+                    (7..=40).contains(&c.len()) && c.bytes().all(|c| c.is_ascii_hexdigit())
+                }) {
+                    return Some((ancestor.to_path_buf(), commit.to_string()));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Bare port CLIs (Tequila, Mothercore, and other SDL3/D3D12 ports built from source)
+/// require Agility SDK 1.620.2 and SDL3 beside the executable.
+/// Keep each staged executable and its metadata in its own runtime directory.
 pub fn prepare_build_runtime(
     home: &Path,
     exe: &Path,
@@ -88,21 +127,69 @@ pub fn prepare_build_runtime(
     log: &mut impl FnMut(String),
 ) -> Result<PathBuf, String> {
     let stem = exe.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
-    let (name, prefix) = match stem.to_ascii_lowercase().as_str() {
-        "mothercore" => ("mothercore", "MOTHERCORE"),
-        "tequila" => ("tequila", "LARP"),
-        _ => return Ok(exe.to_owned()),
-    };
-    let executable = format!("{name}.exe");
+    let name = stem.to_ascii_lowercase();
+    let family = scene_runner::detect_family(exe);
     let dir = exe.parent().ok_or("Build has no parent folder")?;
-    let shaders_dir = dir.join("shader-replace");
+    let ready_marker = find_build_ready_marker(dir);
+    let is_known_bare_cli = matches!(name.as_str(), "mothercore" | "tequila");
+    let probe = if is_known_bare_cli {
+        scene_runner::PortBinaryProbe::default()
+    } else {
+        scene_runner::probe_port_binary(exe)
+    };
+    let is_xel_xcl = matches!(
+        family,
+        scene_runner::PortFamily::Xel | scene_runner::PortFamily::Xcl
+    );
+    let needs_d3d12 = is_known_bare_cli || (probe.is_pe && probe.imports_d3d12 && !is_xel_xcl);
+    let needs_sdl3 = is_known_bare_cli || (probe.is_pe && probe.imports_sdl3 && !is_xel_xcl);
+    if !needs_d3d12 && !needs_sdl3 {
+        return Ok(exe.to_owned());
+    }
+    let prefix = default_env_prefix(&name, family, &probe);
+    let executable = exe
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| format!("{name}.exe"));
+    let shaders_dir = if dir.join("shader-replace").is_dir() {
+        dir.join("shader-replace")
+    } else if let Some((repo_root, _)) = &ready_marker {
+        if repo_root.join("shader-replace").is_dir() {
+            repo_root.join("shader-replace")
+        } else {
+            dir.join("shader-replace")
+        }
+    } else {
+        dir.join("shader-replace")
+    };
     let shaders = if name == "tequila" {
         Some(tequila_shaders(&shaders_dir)?)
+    } else if shaders_dir.is_dir() {
+        tequila_shaders(&shaders_dir).ok()
     } else {
         None
     };
-    let needs = ["D3D12/D3D12Core.dll", "SDL3.dll"];
-    if needs.iter().all(|f| dir.join(f).is_file()) {
+    let mut required: Vec<(&str, &str, &str, &str, &str)> = Vec::new();
+    if needs_d3d12 {
+        required.push((
+            "D3D12/D3D12Core.dll",
+            "70a6d47d335b4a15180544c01a35b84474522a369dc582d85fe057313a3aeaa0",
+            D3D,
+            "70489669c2bbeaf318b62d72b0ac3e753d521387bfc848c9763791c4e920bfcc",
+            "build/native/bin/x64/D3D12Core.dll",
+        ));
+    }
+    if needs_sdl3 {
+        required.push((
+            "SDL3.dll",
+            "6cffcf8abea2d0368ac7685e1e9bdf02a4f8d02bc33f623801f5898de70c9aa1",
+            SDL,
+            "274a51d063f1e66dc4a529af80e52e5f9de382be3f045b84f0560d76b277f417",
+            "SDL3.dll",
+        ));
+    }
+    if required.iter().all(|(rel, ..)| dir.join(rel).is_file()) {
         return Ok(exe.to_owned());
     }
     let hash = sha256_file(exe).map_err(|e| e.to_string())?;
@@ -118,19 +205,15 @@ pub fn prepare_build_runtime(
     } else {
         hash.clone()
     };
-    let dest = home.join("runtimes").join(name).join(cache_key);
+    let dest = home.join("runtimes").join(&name).join(cache_key);
     let target = dest.join(&executable);
     if dest.exists() {
-        let expected = [
-            "70a6d47d335b4a15180544c01a35b84474522a369dc582d85fe057313a3aeaa0",
-            "6cffcf8abea2d0368ac7685e1e9bdf02a4f8d02bc33f623801f5898de70c9aa1",
-        ];
-        for (file, pin) in needs.iter().zip(expected) {
+        for (file, pin, _, _, _) in &required {
             let original = dir.join(file);
             let expected = if original.is_file() {
                 sha256_file(&original).map_err(|e| e.to_string())?
             } else {
-                pin.to_string()
+                (*pin).to_string()
             };
             if sha256_file(&dest.join(file)).ok().as_ref() != Some(&expected) {
                 return Err(format!(
@@ -145,7 +228,7 @@ pub fn prepare_build_runtime(
         }
         if let Some(files) = &shaders {
             if tequila_shaders(&dest.join("shader-replace"))? != *files {
-                return Err("Staged Tequila shaders do not match the selected build.".into());
+                return Err("Staged shader-replace files do not match the selected build.".into());
             }
         }
         return Ok(target);
@@ -155,20 +238,7 @@ pub fn prepare_build_runtime(
     let scratch = tempfile::tempdir_in(parent).map_err(|e| e.to_string())?;
     let stage = scratch.path();
     fs::copy(exe, stage.join(&executable)).map_err(|e| e.to_string())?;
-    for (url, checksum, member, relative) in [
-        (
-            D3D,
-            "70489669c2bbeaf318b62d72b0ac3e753d521387bfc848c9763791c4e920bfcc",
-            "build/native/bin/x64/D3D12Core.dll",
-            needs[0],
-        ),
-        (
-            SDL,
-            "274a51d063f1e66dc4a529af80e52e5f9de382be3f045b84f0560d76b277f417",
-            "SDL3.dll",
-            needs[1],
-        ),
-    ] {
+    for (relative, _, url, checksum, member) in &required {
         let path = stage.join(relative);
         fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
         if dir.join(relative).is_file() {
@@ -188,7 +258,7 @@ pub fn prepare_build_runtime(
                 zip::ZipArchive::new(Cursor::new(bytes)).map_err(|e| e.to_string())?
             } else {
                 if !allow_download {
-                    return Err(format!("Missing {relative}. Enable Connect and verified tool downloads, or provide it beside the build."));
+                    return Err(format!("Missing {relative}. Enable verified tool downloads (accepting the privacy notice), or provide it beside the build."));
                 }
                 log(format!("Fetching and verifying {relative} for {name}"));
                 archive(url, checksum)?
@@ -200,22 +270,18 @@ pub fn prepare_build_runtime(
     }
     if let Some(files) = &shaders {
         stage_shaders(&shaders_dir, &stage.join("shader-replace"), files)?;
-        log(format!("Verified {} Tequila shader files", files.len()));
+        log(format!("Verified {} shader-replace files for {name}", files.len()));
     }
-    for ancestor in dir.ancestors().take(4) {
-        if let Ok(data) = fs::read(ancestor.join("build_ready.json")) {
-            if let Ok(marker) = serde_json::from_slice::<serde_json::Value>(&data) {
-                if let Some(commit) = marker["commit"].as_str().filter(|c| {
-                    (7..=40).contains(&c.len()) && c.bytes().all(|c| c.is_ascii_hexdigit())
-                }) {
-                    fs::create_dir(stage.join("build-info")).map_err(|e| e.to_string())?;
-                    let info = serde_json::json!({"name":name,"commit":commit,"family":"larp","envPrefix":prefix,"runExe":executable});
-                    fs::write(stage.join("build-info").join(format!("{name}.json")), info.to_string())
-                        .map_err(|e| e.to_string())?;
-                    break;
-                }
-            }
-        }
+    if let Some((_, commit)) = ready_marker {
+        fs::create_dir(stage.join("build-info")).map_err(|e| e.to_string())?;
+        let family_str = if family == scene_runner::PortFamily::Unknown {
+            "larp"
+        } else {
+            family.as_str()
+        };
+        let info = serde_json::json!({"name":name,"commit":commit,"family":family_str,"envPrefix":prefix,"runExe":executable});
+        fs::write(stage.join("build-info").join(format!("{name}.json")), info.to_string())
+            .map_err(|e| e.to_string())?;
     }
     fs::rename(stage, &dest)
         .map_err(|e| format!("Could not stage {name} in {}: {e}", dest.display()))?;
@@ -321,5 +387,26 @@ mod preflight_tests {
         check_run_folders(&game, &exe, false, &mut log).unwrap();
         assert!(messages[0].contains("Local diagnostic"));
         assert_eq!(fs::read(ini).unwrap(), b"local");
+    }
+
+    #[test]
+    fn d3d12_only_pe_does_not_require_sdl3_when_d3d12_is_present() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let exe = home.join("jaxe.exe");
+        fs::write(&exe, b"MZ\x00D3D12SDKVersion\x00JAXE_CACHE_DIR\x00").unwrap();
+        let mut no_net = |_: String| panic!("unexpected download");
+
+        let err = prepare_build_runtime(home, &exe, false, &mut no_net).unwrap_err();
+        assert!(err.contains("D3D12/D3D12Core.dll"), "{err}");
+        assert!(!err.contains("SDL3.dll"), "{err}");
+
+        fs::create_dir_all(home.join("D3D12")).unwrap();
+        fs::write(home.join("D3D12/D3D12Core.dll"), b"d3d12").unwrap();
+        assert_eq!(
+            prepare_build_runtime(home, &exe, false, &mut no_net).unwrap(),
+            exe
+        );
+        assert_eq!(fs::read_dir(home.join("runtimes/jaxe")).unwrap().count(), 0);
     }
 }

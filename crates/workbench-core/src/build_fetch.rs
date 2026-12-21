@@ -80,7 +80,7 @@ impl std::fmt::Display for BuildFetchError {
             }
             BuildFetchError::UnsupportedBuildSystem(dir) => write!(
                 f,
-                "unsupported build system (no Cargo.toml/CMakeLists.txt/.sln found) in {}",
+                "unsupported build system (no Cargo.toml/CMakeLists.txt/.sln/.vcxproj/.csproj/meson.build/build.zig/go.mod/Makefile found) in {}",
                 dir.display()
             ),
             BuildFetchError::ExeNotFound(dir) => {
@@ -303,7 +303,7 @@ impl BuildTarget {
 /// Normalize a repo URL for equality matching (case, trailing `/`,
 /// trailing `.git`).
 pub fn normalize_repo_url(url: &str) -> String {
-    let mut s = url.trim().to_ascii_lowercase();
+    let mut s = canonical_clone_url(url).to_ascii_lowercase();
     while s.ends_with('/') {
         s.pop();
     }
@@ -311,6 +311,47 @@ pub fn normalize_repo_url(url: &str) -> String {
         s = stripped.to_string();
     }
     s
+}
+
+/// Strip web-view suffixes (`/releases`, `/tags`, `/tree/...`, `/blob/...`,
+/// `/src/branch/...`, `/src/commit/...`, `/commits/...`) so `git clone`
+/// targets the repository root instead of a web listing page.
+pub fn canonical_clone_url(url: &str) -> String {
+    let trimmed = url.trim().trim_end_matches('/');
+    let Some(scheme_end) = trimmed.find("://") else {
+        return trimmed.to_string();
+    };
+    let after_scheme = &trimmed[scheme_end + 3..];
+    let Some(slash_idx) = after_scheme.find('/') else {
+        return trimmed.to_string();
+    };
+    let origin = &trimmed[..scheme_end + 3 + slash_idx];
+    let path = &after_scheme[slash_idx + 1..];
+    let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
+    if parts.len() <= 2 {
+        return trimmed.to_string();
+    }
+    let head = parts[2].to_ascii_lowercase();
+    // Preserve /releases/download/... untouched so download rejection still catches it.
+    if head == "releases"
+        && parts
+            .get(3)
+            .is_some_and(|p| p.eq_ignore_ascii_case("download"))
+    {
+        return trimmed.to_string();
+    }
+    let strip = matches!(
+        head.as_str(),
+        "releases" | "release" | "tags" | "tag" | "tree" | "blob" | "commits" | "commit"
+    ) || (head == "src"
+        && parts
+            .get(3)
+            .is_some_and(|p| matches!(p.to_ascii_lowercase().as_str(), "branch" | "commit" | "tag")));
+    if strip {
+        format!("{origin}/{}/{}", parts[0], parts[1])
+    } else {
+        trimmed.to_string()
+    }
 }
 
 /// Find the site build whose repo matches `url` (normalized).
@@ -369,11 +410,12 @@ pub fn sanitize_slug(s: &str) -> String {
 }
 
 fn owner_repo_from_url(url: &str) -> Option<String> {
+    let canonical = canonical_clone_url(url);
     // Drop scheme + host, then take the last two path segments.
-    let path_part = url
+    let path_part = canonical
         .split("://")
         .nth(1)
-        .unwrap_or(url)
+        .unwrap_or(&canonical)
         .split('/')
         .skip(1)
         .filter(|s| !s.trim().is_empty())
@@ -580,6 +622,11 @@ pub enum BuildSystem {
     Cargo,
     CMake,
     Solution(PathBuf),
+    MsBuildProject(PathBuf),
+    Meson,
+    Zig,
+    Go,
+    Make,
 }
 
 impl BuildSystem {
@@ -588,36 +635,106 @@ impl BuildSystem {
             BuildSystem::Cargo => "cargo",
             BuildSystem::CMake => "cmake",
             BuildSystem::Solution(_) => "msbuild",
+            BuildSystem::MsBuildProject(p) => {
+                if p.extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("csproj"))
+                {
+                    "dotnet"
+                } else {
+                    "msbuild"
+                }
+            }
+            BuildSystem::Meson => "meson",
+            BuildSystem::Zig => "zig",
+            BuildSystem::Go => "go",
+            BuildSystem::Make => "make",
         }
     }
 }
 
-/// Detect the build system at a repo root: `Cargo.toml` first, then
-/// `CMakeLists.txt`, then a top-level `*.sln`.
-pub fn detect_build_system(dir: &Path) -> Result<BuildSystem, BuildFetchError> {
+fn detect_build_system_at(dir: &Path) -> Option<BuildSystem> {
     if dir.join("Cargo.toml").is_file() {
-        return Ok(BuildSystem::Cargo);
+        return Some(BuildSystem::Cargo);
     }
     if dir.join("CMakeLists.txt").is_file() {
-        return Ok(BuildSystem::CMake);
+        return Some(BuildSystem::CMake);
     }
     if let Ok(entries) = std::fs::read_dir(dir) {
-        let mut slns: Vec<PathBuf> = entries
+        let mut files: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_file())
+            .collect();
+        files.sort();
+        if let Some(first_sln) = files.iter().find(|p| {
+            p.extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("sln"))
+        }) {
+            return Some(BuildSystem::Solution(first_sln.clone()));
+        }
+        if dir.join("meson.build").is_file() {
+            return Some(BuildSystem::Meson);
+        }
+        if dir.join("build.zig").is_file() {
+            return Some(BuildSystem::Zig);
+        }
+        if dir.join("go.mod").is_file() {
+            return Some(BuildSystem::Go);
+        }
+        if let Some(first_proj) = files.iter().find(|p| {
+            p.extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("vcxproj") || e.eq_ignore_ascii_case("csproj"))
+        }) {
+            return Some(BuildSystem::MsBuildProject(first_proj.clone()));
+        }
+    } else {
+        if dir.join("meson.build").is_file() {
+            return Some(BuildSystem::Meson);
+        }
+        if dir.join("build.zig").is_file() {
+            return Some(BuildSystem::Zig);
+        }
+        if dir.join("go.mod").is_file() {
+            return Some(BuildSystem::Go);
+        }
+    }
+    if dir.join("Makefile").is_file() || dir.join("makefile").is_file() {
+        return Some(BuildSystem::Make);
+    }
+    None
+}
+
+/// Detect the build system at a repo root, falling back to immediate
+/// non-hidden subdirectories sorted deterministically.
+pub fn detect_build_system_with_root(dir: &Path) -> Result<(BuildSystem, PathBuf), BuildFetchError> {
+    if let Some(sys) = detect_build_system_at(dir) {
+        return Ok((sys, dir.to_path_buf()));
+    }
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        let mut subdirs: Vec<PathBuf> = entries
             .flatten()
             .map(|e| e.path())
             .filter(|p| {
-                p.is_file()
-                    && p.extension()
-                        .map(|e| e.eq_ignore_ascii_case("sln"))
-                        .unwrap_or(false)
+                p.is_dir()
+                    && !p
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with('.'))
             })
             .collect();
-        slns.sort();
-        if let Some(first) = slns.into_iter().next() {
-            return Ok(BuildSystem::Solution(first));
+        subdirs.sort();
+        for sub in subdirs {
+            if let Some(sys) = detect_build_system_at(&sub) {
+                return Ok((sys, sub));
+            }
         }
     }
     Err(BuildFetchError::UnsupportedBuildSystem(dir.to_path_buf()))
+}
+
+/// Detect the build system at a repo root (or 1-level subdirectory).
+pub fn detect_build_system(dir: &Path) -> Result<BuildSystem, BuildFetchError> {
+    detect_build_system_with_root(dir).map(|(sys, _)| sys)
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -799,6 +916,17 @@ fn tool_missing_message(program: &str) -> String {
         "msbuild" => "msbuild not found on PATH — install the Visual Studio Build Tools \
              (\"Desktop development with C++\" includes MSBuild) and reopen the Workbench"
             .to_string(),
+        "dotnet" => "dotnet not found on PATH — install the .NET SDK (https://dotnet.microsoft.com) \
+             and reopen the Workbench so PATH refreshes"
+            .to_string(),
+        "meson" => "meson not found on PATH — install Meson + Ninja and reopen the Workbench"
+            .to_string(),
+        "zig" => "zig not found on PATH — install Zig (https://ziglang.org/download/) and reopen the Workbench"
+            .to_string(),
+        "go" => "go not found on PATH — install Go (https://go.dev/dl/) and reopen the Workbench"
+            .to_string(),
+        "make" => "make not found on PATH — install GNU Make and reopen the Workbench"
+            .to_string(),
         other => format!("{other} not found on PATH"),
     }
 }
@@ -834,7 +962,10 @@ fn run_step(
     match runner.run(program, &arg_refs, cwd, &mut wrapped) {
         Ok(result) => Ok(result),
         Err(spawn_err) => {
-            if matches!(program, "git" | "cargo" | "cmake" | "msbuild") {
+            if matches!(
+                program,
+                "git" | "cargo" | "cmake" | "msbuild" | "dotnet" | "meson" | "zig" | "go" | "make"
+            ) {
                 Err(BuildFetchError::ToolMissing(tool_missing_message(program)))
             } else {
                 Err(BuildFetchError::Io(spawn_err))
@@ -1005,7 +1136,7 @@ fn collect_exe_candidates(dir: &Path, system: &BuildSystem) -> Vec<PathBuf> {
                 Err(_) => Vec::new(),
             }
         }
-        BuildSystem::CMake => {
+        BuildSystem::CMake | BuildSystem::Meson => {
             let mut v: Vec<PathBuf> = walk_files(&dir.join("build"), 4)
                 .into_iter()
                 .filter(|p| is_exe_candidate(p))
@@ -1021,7 +1152,23 @@ fn collect_exe_candidates(dir: &Path, system: &BuildSystem) -> Vec<PathBuf> {
             v.sort();
             v
         }
-        BuildSystem::Solution(_) => walk_files(dir, 5)
+        BuildSystem::Zig => {
+            let mut v: Vec<PathBuf> = walk_files(&dir.join("zig-out").join("bin"), 3)
+                .into_iter()
+                .filter(|p| is_exe_candidate(p))
+                .collect();
+            v.sort();
+            v
+        }
+        BuildSystem::Go | BuildSystem::Make => {
+            let mut v: Vec<PathBuf> = walk_files(dir, 3)
+                .into_iter()
+                .filter(|p| is_exe_candidate(p))
+                .collect();
+            v.sort();
+            v
+        }
+        BuildSystem::Solution(_) | BuildSystem::MsBuildProject(_) => walk_files(dir, 5)
             .into_iter()
             .filter(|p| {
                 if !is_exe_candidate(p) {
@@ -1037,7 +1184,7 @@ fn collect_exe_candidates(dir: &Path, system: &BuildSystem) -> Vec<PathBuf> {
 
 fn is_excluded_exe_stem(stem: &str) -> bool {
     let s = stem.to_ascii_lowercase();
-    const SUBSTRINGS: [&str; 8] = [
+    const SUBSTRINGS: [&str; 16] = [
         "launcher",
         "setup",
         "updater",
@@ -1046,6 +1193,14 @@ fn is_excluded_exe_stem(stem: &str) -> bool {
         "build-script",
         "build_script",
         "uninstall",
+        "installer",
+        "modman",
+        "mod-manager",
+        "mod_manager",
+        "xeleration",
+        "gimzzylarp",
+        "vesperlauncher",
+        "larpneo",
     ];
     if SUBSTRINGS.iter().any(|t| s.contains(t)) {
         return true;
@@ -1057,31 +1212,34 @@ fn is_excluded_exe_stem(stem: &str) -> bool {
     tokens.iter().any(|t| {
         matches!(
             *t,
-            "cli" | "tool" | "tools" | "test" | "tests" | "example" | "examples" | "dep" | "deps"
+            "cli"
+                | "tool"
+                | "tools"
+                | "test"
+                | "tests"
+                | "example"
+                | "examples"
+                | "dep"
+                | "deps"
+                | "mods"
+                | "gui"
+                | "overlay"
+                | "bench"
+                | "benchmark"
         )
     })
 }
 
 fn exe_name_score(stem: &str, target: &BuildTarget) -> i32 {
     let s = stem.to_ascii_lowercase();
-    let repo_segment = target
-        .repo_url
+    let canonical = canonical_clone_url(&target.repo_url);
+    let last_seg = canonical
         .trim()
         .trim_end_matches('/')
         .rsplit('/')
         .next()
-        .unwrap_or("")
-        .strip_suffix(".git")
-        .unwrap_or(
-            target
-                .repo_url
-                .trim()
-                .trim_end_matches('/')
-                .rsplit('/')
-                .next()
-                .unwrap_or(""),
-        )
-        .to_string();
+        .unwrap_or("");
+    let repo_segment = last_seg.strip_suffix(".git").unwrap_or(last_seg).to_string();
     let needles = [
         target.site_id.clone().unwrap_or_default(),
         target.name.clone(),
@@ -1281,6 +1439,121 @@ fn build_with_msbuild(
         .ok_or_else(|| BuildFetchError::ExeNotFound(dir.to_path_buf()))
 }
 
+fn build_with_msbuild_project(
+    runner: &mut dyn CommandRunner,
+    dir: &Path,
+    project: &Path,
+    target: &BuildTarget,
+    on_line: &mut dyn FnMut(String),
+) -> Result<PathBuf, BuildFetchError> {
+    let is_csproj = project
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("csproj"));
+    let name = project
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| project.to_string_lossy().into_owned());
+    if is_csproj {
+        if !runner.which("dotnet") {
+            return Err(BuildFetchError::ToolMissing(tool_missing_message("dotnet")));
+        }
+        on_line(format!("build: dotnet build {name} -c Release --nologo"));
+        let args: Vec<String> = ["build", name.as_str(), "-c", "Release", "--nologo"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        run_ok(runner, "dotnet", &args, Some(dir), target, on_line)?;
+    } else {
+        if !runner.which("msbuild") {
+            return Err(BuildFetchError::ToolMissing(tool_missing_message("msbuild")));
+        }
+        on_line(format!("build: msbuild {name} /p:Configuration=Release /m"));
+        let args: Vec<String> = [name.as_str(), "/p:Configuration=Release", "/m"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        run_ok(runner, "msbuild", &args, Some(dir), target, on_line)?;
+    }
+    find_built_exe(dir, &BuildSystem::MsBuildProject(project.to_path_buf()), target)
+        .ok_or_else(|| BuildFetchError::ExeNotFound(dir.to_path_buf()))
+}
+
+fn build_with_meson(
+    runner: &mut dyn CommandRunner,
+    dir: &Path,
+    target: &BuildTarget,
+    on_line: &mut dyn FnMut(String),
+) -> Result<PathBuf, BuildFetchError> {
+    if !runner.which("meson") {
+        return Err(BuildFetchError::ToolMissing(tool_missing_message("meson")));
+    }
+    on_line("build: meson setup build --buildtype=release".to_string());
+    let setup: Vec<String> = ["setup", "build", "--buildtype=release"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    run_ok(runner, "meson", &setup, Some(dir), target, on_line)?;
+    on_line("build: meson compile -C build".to_string());
+    let compile: Vec<String> = ["compile", "-C", "build"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    run_ok(runner, "meson", &compile, Some(dir), target, on_line)?;
+    find_built_exe(dir, &BuildSystem::Meson, target)
+        .ok_or_else(|| BuildFetchError::ExeNotFound(dir.join("build")))
+}
+
+fn build_with_zig(
+    runner: &mut dyn CommandRunner,
+    dir: &Path,
+    target: &BuildTarget,
+    on_line: &mut dyn FnMut(String),
+) -> Result<PathBuf, BuildFetchError> {
+    if !runner.which("zig") {
+        return Err(BuildFetchError::ToolMissing(tool_missing_message("zig")));
+    }
+    on_line("build: zig build -Doptimize=ReleaseFast".to_string());
+    let args: Vec<String> = ["build", "-Doptimize=ReleaseFast"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    run_ok(runner, "zig", &args, Some(dir), target, on_line)?;
+    find_built_exe(dir, &BuildSystem::Zig, target)
+        .ok_or_else(|| BuildFetchError::ExeNotFound(dir.join("zig-out").join("bin")))
+}
+
+fn build_with_go(
+    runner: &mut dyn CommandRunner,
+    dir: &Path,
+    target: &BuildTarget,
+    on_line: &mut dyn FnMut(String),
+) -> Result<PathBuf, BuildFetchError> {
+    if !runner.which("go") {
+        return Err(BuildFetchError::ToolMissing(tool_missing_message("go")));
+    }
+    on_line("build: go build ./...".to_string());
+    let args: Vec<String> = ["build", "./..."].iter().map(|s| s.to_string()).collect();
+    run_ok(runner, "go", &args, Some(dir), target, on_line)?;
+    find_built_exe(dir, &BuildSystem::Go, target)
+        .ok_or_else(|| BuildFetchError::ExeNotFound(dir.to_path_buf()))
+}
+
+fn build_with_make(
+    runner: &mut dyn CommandRunner,
+    dir: &Path,
+    target: &BuildTarget,
+    on_line: &mut dyn FnMut(String),
+) -> Result<PathBuf, BuildFetchError> {
+    if !runner.which("make") {
+        return Err(BuildFetchError::ToolMissing(tool_missing_message("make")));
+    }
+    on_line("build: make".to_string());
+    let args: Vec<String> = Vec::new();
+    run_ok(runner, "make", &args, Some(dir), target, on_line)?;
+    find_built_exe(dir, &BuildSystem::Make, target)
+        .ok_or_else(|| BuildFetchError::ExeNotFound(dir.to_path_buf()))
+}
+
 fn write_ready_marker(
     dir: &Path,
     target: &BuildTarget,
@@ -1377,9 +1650,10 @@ pub fn prepare_build(
             )),
         }
     } else {
+        let clone_url = canonical_clone_url(&repo_url);
         on_line(format!(
             "clone: git clone {} -> {}",
-            redact_url(&repo_url),
+            redact_url(&clone_url),
             dir.display()
         ));
         // Shallow first; the checkout step deepens the clone when
@@ -1388,7 +1662,7 @@ pub fn prepare_build(
             "clone".to_string(),
             "--depth".to_string(),
             "1".to_string(),
-            repo_url.clone(),
+            clone_url,
             dir.to_string_lossy().into_owned(),
         ];
         run_ok(runner, "git", &args, None, target, on_line)?;
@@ -1403,16 +1677,23 @@ pub fn prepare_build(
         checkout_ref(runner, &dir, &ref_name, target, on_line)?;
     }
 
-    let system = detect_build_system(&dir)?;
+    let (system, build_root) = detect_build_system_with_root(&dir)?;
     on_line(format!(
         "build: detected {} in {}",
         system.tool_name(),
-        dir.display()
+        build_root.display()
     ));
     let exe = match &system {
-        BuildSystem::Cargo => build_with_cargo(runner, &dir, target, on_line)?,
-        BuildSystem::CMake => build_with_cmake(runner, &dir, target, on_line)?,
-        BuildSystem::Solution(sln) => build_with_msbuild(runner, &dir, sln, target, on_line)?,
+        BuildSystem::Cargo => build_with_cargo(runner, &build_root, target, on_line)?,
+        BuildSystem::CMake => build_with_cmake(runner, &build_root, target, on_line)?,
+        BuildSystem::Solution(sln) => build_with_msbuild(runner, &build_root, sln, target, on_line)?,
+        BuildSystem::MsBuildProject(proj) => {
+            build_with_msbuild_project(runner, &build_root, proj, target, on_line)?
+        }
+        BuildSystem::Meson => build_with_meson(runner, &build_root, target, on_line)?,
+        BuildSystem::Zig => build_with_zig(runner, &build_root, target, on_line)?,
+        BuildSystem::Go => build_with_go(runner, &build_root, target, on_line)?,
+        BuildSystem::Make => build_with_make(runner, &build_root, target, on_line)?,
     };
     on_line(format!("build: exe ready: {}", exe.display()));
     write_ready_marker(&dir, target, &exe, system.tool_name(), on_line);
@@ -2021,7 +2302,7 @@ mod tests {
         let err = prepare_build(&target, tmp.path(), false, &mut runner, &mut |_| {}).unwrap_err();
         assert!(
             err.to_string()
-                .contains("unsupported build system (no Cargo.toml/CMakeLists.txt/.sln found)"),
+                .contains("unsupported build system (no Cargo.toml/CMakeLists.txt/.sln"),
             "err={err}"
         );
 
@@ -2096,6 +2377,70 @@ mod tests {
             .calls
             .iter()
             .any(|(p, a, _)| p == "cmake" && a.iter().any(|x| x == "-DCMAKE_BUILD_TYPE=Release")));
+    }
+
+    #[test]
+    fn canonical_clone_url_and_extended_build_systems_and_exclusions() {
+        assert_eq!(
+            canonical_clone_url("https://git.leonida.now/leonida/mandy/releases"),
+            "https://git.leonida.now/leonida/mandy"
+        );
+        assert_eq!(
+            canonical_clone_url("https://github.com/org/port/tree/main"),
+            "https://github.com/org/port"
+        );
+        assert_eq!(
+            canonical_clone_url("https://git.gtahub.st/user/port/src/branch/dev"),
+            "https://git.gtahub.st/user/port"
+        );
+        assert_eq!(
+            canonical_clone_url("https://github.com/org/port/releases/download/v1/port.zip"),
+            "https://github.com/org/port/releases/download/v1/port.zip"
+        );
+        assert!(is_obvious_download_url(
+            "https://github.com/org/port/releases/download/v1/port.zip"
+        ));
+
+        for (marker, expected) in [
+            ("meson.build", "meson"),
+            ("build.zig", "zig"),
+            ("go.mod", "go"),
+            ("Makefile", "make"),
+            ("engine.vcxproj", "msbuild"),
+            ("app.csproj", "dotnet"),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            write_file(&tmp.path().join(marker), "stub");
+            let sys = detect_build_system(tmp.path()).unwrap();
+            assert_eq!(sys.tool_name(), expected, "{marker}");
+        }
+
+        // 1-level subdirectory fallback (e.g. engine/Cargo.toml).
+        let sub_tmp = tempfile::tempdir().unwrap();
+        write_file(&sub_tmp.path().join("README.md"), "root");
+        write_file(&sub_tmp.path().join("engine/Cargo.toml"), "[package]\nname='p'");
+        let (sys, root) = detect_build_system_with_root(sub_tmp.path()).unwrap();
+        assert_eq!(sys, BuildSystem::Cargo);
+        assert_eq!(root, sub_tmp.path().join("engine"));
+
+        // Expanded GUI launcher / mod tool exclusions.
+        for bad in [
+            "vesperlauncher",
+            "xeleration",
+            "gimzzylarp",
+            "larpneo",
+            "tequila-modman",
+            "port-installer",
+            "port-mods",
+            "port-gui",
+            "port-overlay",
+            "port-bench",
+        ] {
+            assert!(is_excluded_exe_stem(bad), "{bad}");
+        }
+        for good in ["tequila", "vodka", "jaxe", "vesper", "leonida", "xel", "oceandrive"] {
+            assert!(!is_excluded_exe_stem(good), "{good}");
+        }
     }
 
     #[test]

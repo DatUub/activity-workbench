@@ -102,7 +102,7 @@ fn local_preparation_never_downloads_without_opt_in() {
             .unwrap()
             .contains("verified tool downloads")
     );
-    let tools = root.path().join("tools/virage-v0.7.2-win-x64");
+    let tools = root.path().join("tools/virage-v0.7.3-win-x64");
     fs::create_dir_all(&tools).unwrap();
     fs::write(tools.join("manifest.json"), b"{}").unwrap();
     assert!(
@@ -148,9 +148,30 @@ fn tequila_is_recognized_offline_and_does_not_reuse_a_different_ports_runtime() 
     fs::write(home.join("SDL3.dll"), b"fixture").unwrap();
     let err = Flight::prepare(home, &exe, &settings, "series-x", &mut no_network)
         .err().unwrap();
-    assert!(err.contains("VIrage 0.7.2"), "{err}");
+    assert!(err.contains("VIrage 0.7.3"), "{err}");
     assert!(!home.join("mods").exists());
     assert!(!home.join("flights").exists());
+}
+
+#[test]
+fn vodka_is_recognized_as_a_supported_larp_port() {
+    use std::fs;
+    use workbench_core::{flight::Flight, Settings};
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let exe = home.join("vodka.exe");
+    let game = home.join("game.exe");
+    fs::write(&exe, b"vodka fixture").unwrap();
+    fs::write(&game, b"game fixture").unwrap();
+    let settings = Settings {
+        game_exe: game.display().to_string(),
+        ..Settings::default()
+    };
+    let err = Flight::prepare(home, &exe, &settings, "series-s", &mut |_| {})
+        .err()
+        .unwrap();
+    assert!(err.contains("VIrage 0.7.3"), "{err}");
+    assert!(!err.contains("No VIrage adapter"), "{err}");
 }
 
 #[test]
@@ -186,4 +207,68 @@ fn freecam_checks_the_actual_loader_before_downloading_or_launching() {
     fs::write(home.join("truekeys-run2.log"), b"old").unwrap();
     assert!(prepare(true).contains("TrueKeys files or logs"));
     assert!(prepare(false).contains("shader-replace"));
+}
+
+#[test]
+fn freecam_supports_all_port_families_and_rejects_launchers_and_xel() {
+    use std::fs;
+    use workbench_core::{flight::Flight, Settings};
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let game = home.join("game.exe");
+    fs::write(&game, b"game").unwrap();
+    let settings = Settings {
+        game_exe: game.display().to_string(),
+        ..Settings::default()
+    };
+
+    // GUI launchers are rejected cleanly with guidance.
+    for launcher in ["VesperLauncher.exe", "xeleration.exe", "mandy-launcher.exe", "shadder.exe"] {
+        let exe = home.join(launcher);
+        fs::write(&exe, b"gui").unwrap();
+        let err = Flight::prepare(home, &exe, &settings, "series-s", &mut |_| {})
+            .err()
+            .unwrap();
+        assert!(err.contains("GUI launcher"), "{launcher}: {err}");
+    }
+
+    // XEL/XCL explicitly explains VIrage v0.7.3 --execute incompatibility.
+    for xel_name in ["xel.exe", "xcl.exe"] {
+        let exe = home.join(xel_name);
+        fs::write(&exe, b"xel").unwrap();
+        let err = Flight::prepare(home, &exe, &settings, "series-s", &mut |_| {})
+            .err()
+            .unwrap();
+        assert!(err.contains("XEL/XCL") && err.contains("FairBench"), "{xel_name}: {err}");
+    }
+
+    // Every other GTA 6 port family + unknown custom fork resolves cleanly past adapter selection.
+    for name in [
+        "jaxe.exe",
+        "vesper.exe",
+        "mandy.exe",
+        "leonida.exe",
+        "sixmoon-amd.exe",
+        "oceandrive.exe",
+        "vertex.exe",
+        "darner.exe",
+        "clancy-larp.exe",
+        "dagorhir.exe",
+        "funk-larp.exe",
+        "shadder-runtime.exe",
+        "kaixabank.exe",
+        "cnf.exe",
+        "customport.exe",
+    ] {
+        let exe = home.join(name);
+        fs::write(&exe, b"fixture").unwrap();
+        let err = Flight::prepare(home, &exe, &settings, "series-s", &mut |_| {})
+            .err()
+            .unwrap();
+        assert!(
+            err.contains("VIrage 0.7.3"),
+            "{name} should reach VIrage check, got: {err}"
+        );
+        assert!(!err.contains("No VIrage adapter"), "{name}: {err}");
+    }
 }

@@ -314,7 +314,8 @@ pub fn is_gui_launcher_exe(path: &Path) -> bool {
         .file_name()
         .map(|n| n.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default();
-    matches!(
+    let stem = name.strip_suffix(".exe").unwrap_or(&name);
+    if matches!(
         name.as_str(),
         "gimzzylarp.exe"
             | "mandy-launcher.exe"
@@ -322,7 +323,19 @@ pub fn is_gui_launcher_exe(path: &Path) -> bool {
             | "revive.exe"
             | "shadder.exe"
             | "vesperlauncher.exe"
-    )
+            | "tequila-launcher.exe"
+            | "mothercore-launcher.exe"
+            | "jaxe-launcher.exe"
+            | "vodka-launcher.exe"
+            | "victory-launcher.exe"
+    ) {
+        return true;
+    }
+    name.ends_with(".exe")
+        && (stem == "launcher"
+            || stem.ends_with("-launcher")
+            || stem.ends_with("_launcher")
+            || stem.ends_with("launcher"))
 }
 
 /// Strip inherited `BENCHMARK_*` and `BENCHFLIGHT_*` variables to prevent stale contamination.
@@ -354,7 +367,24 @@ pub fn detect_family(exe_path: &Path) -> PortFamily {
     if stem.contains("vodka") {
         return PortFamily::Vodka;
     }
-    if stem.contains("revive") || stem.starts_with("victory") || stem.contains("bogdy") {
+    if stem.contains("revive")
+        || stem.contains("revictory")
+        || stem.starts_with("victory")
+        || stem.contains("bogdy")
+        || stem.contains("oceandrive")
+        || stem.contains("ocean-drive")
+        || stem.contains("vertex")
+        || stem.contains("darner")
+        || stem.contains("vividia")
+        || stem == "hyphen"
+        || stem.starts_with("hyphen-")
+        || stem.starts_with("hyphen_")
+        || stem == "qfv"
+        || stem.starts_with("qfv-")
+        || stem.starts_with("qfv_")
+        || stem.contains("kelvaroq")
+        || stem.contains("victyx")
+    {
         return PortFamily::Victory;
     }
     if stem.contains("leonida") || stem.contains("mandy") {
@@ -384,18 +414,275 @@ pub fn detect_family(exe_path: &Path) -> PortFamily {
     if lower_full.contains("larpneo") || lower_full.contains("larpcity-neo") {
         return PortFamily::LarpNeo;
     }
-    if lower_full.contains("cnf-inevitable") || lower_full.contains("cnf_") {
+    if stem == "cnf"
+        || stem.starts_with("cnf-")
+        || stem.starts_with("cnf_")
+        || lower_full.contains("cnf-inevitable")
+        || lower_full.contains("cnf_")
+    {
         return PortFamily::Cnf;
     }
     if stem == "larp"
         || stem.starts_with("larp-")
         || stem.starts_with("larp_")
+        || stem.contains("larpcity")
+        || stem.contains("larpception")
         || stem.contains("minixs")
         || stem.contains("mothercore")
         || stem.contains("clancy")
         || stem.contains("dagorhir")
+        || stem.contains("funk")
+        || stem.contains("kaixabank")
+        || stem.contains("luna")
+        || stem.contains("mythical")
+        || stem.contains("gimzzy")
+        || stem.contains("dilih")
+        || stem.contains("whiplash")
+        || stem.contains("bandaid")
+        || stem.contains("valkyrie")
+        || stem.contains("vicious")
+        || stem.contains("leila")
+        || stem.contains("miranda")
+        || stem.contains("echidna")
+        || stem.contains("foxhound")
+        || stem == "oreo"
+        || stem.starts_with("oreo-")
+        || stem.starts_with("oreo_")
+        || stem == "aura"
+        || stem.starts_with("aura-")
+        || stem.starts_with("aura_")
     {
         return PortFamily::Larp;
     }
     PortFamily::Unknown
+}
+
+const KNOWN_BINARY_PREFIXES: &[&str] = &[
+    "FUNK_LARP_",
+    "MOTHERCORE_",
+    "KAIXABANK_",
+    "VICTORYX_",
+    "KELVAROQ_",
+    "DAGORHIR_",
+    "VICTORY_",
+    "TEQUILA_",
+    "LEONIDA_",
+    "SIXMOON_",
+    "SHADDER_",
+    "VICTYX_",
+    "VESPER_",
+    "CLANCY_",
+    "LEGEND_",
+    "MANDY_",
+    "VIBOX_",
+    "BOGDY_",
+    "VODKA_",
+    "LARP_",
+    "JAXE_",
+    "FUNK_",
+    "OREO_",
+    "AURA_",
+    "CNF_",
+    "XEL_",
+    "XCL_",
+];
+
+const BINARY_ENV_SUFFIXES: &[&str] = &[
+    "DATA_DIR",
+    "CACHE_DIR",
+    "DATA_ROOT",
+    "LOAD_DLLS",
+    "MODS_DIR",
+];
+
+const NOISE_PREFIXES: &[&str] = &[
+    "LOCALAPPDATA_",
+    "APPDATA_",
+    "USERPROFILE_",
+    "PROGRAMFILES_",
+    "SYSTEMROOT_",
+    "WINDOWS_",
+    "TEMP_",
+    "TMP_",
+    "SHADER_",
+    "D3D_",
+    "D3D12_",
+    "DXVK_",
+    "VKD3D_",
+    "NVIDIA_",
+    "AMD_",
+    "INTEL_",
+    "BENCHMARK_",
+    "BENCHFLIGHT_",
+    "VIRAGE_",
+    "RUST_",
+    "CARGO_",
+    "WIN_",
+    "TEST_",
+    "PER_TEST_TITLES_",
+    "XDG_",
+];
+
+/// Bounded read-only inspection results for a port executable.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PortBinaryProbe {
+    pub is_pe: bool,
+    pub env_prefixes: Vec<String>,
+    pub supports_mods_dir: bool,
+    pub supports_load_dlls: bool,
+    pub imports_sdl3: bool,
+    pub imports_d3d12: bool,
+}
+
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return false;
+    }
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+fn contains_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    if needle_lower.is_empty() || haystack.len() < needle_lower.len() {
+        return false;
+    }
+    haystack
+        .windows(needle_lower.len())
+        .any(|w| w.iter().zip(needle_lower).all(|(a, b)| a.to_ascii_lowercase() == *b))
+}
+
+/// Pure, bounded (16 MiB max) probe of a port binary for family env prefixes,
+/// DLL/mods hooks, and SDL3/D3D12 runtime dependencies. Handles concatenated
+/// Rust string tables without NUL separators.
+pub fn probe_port_binary(exe_path: &Path) -> PortBinaryProbe {
+    use std::io::Read;
+    const MAX_SCAN_BYTES: usize = 16 * 1024 * 1024;
+    let Ok(file) = std::fs::File::open(exe_path) else {
+        return PortBinaryProbe::default();
+    };
+    let mut bytes = Vec::new();
+    if file.take(MAX_SCAN_BYTES as u64).read_to_end(&mut bytes).is_err() {
+        return PortBinaryProbe::default();
+    }
+    probe_port_binary_bytes(&bytes)
+}
+
+/// Byte-slice variant of [`probe_port_binary`] for deterministic unit testing.
+pub fn probe_port_binary_bytes(bytes: &[u8]) -> PortBinaryProbe {
+    let is_pe = bytes.starts_with(b"MZ");
+    let mut env_prefixes: Vec<String> = Vec::new();
+    let mut push_unique = |pfx: &str| {
+        if !env_prefixes.iter().any(|existing| existing == pfx) {
+            env_prefixes.push(pfx.to_string());
+        }
+    };
+
+    // Pass 1: exact known family prefixes before known env suffixes anywhere in bytes.
+    // This reliably catches concatenated Rust literals (e.g. `LOCALAPPDATAJAXE_CACHE_DIR`).
+    let mut supports_mods_dir = false;
+    let mut supports_load_dlls = false;
+    for prefix in KNOWN_BINARY_PREFIXES {
+        for suffix in BINARY_ENV_SUFFIXES {
+            let mut needle = String::with_capacity(prefix.len() + suffix.len());
+            needle.push_str(prefix);
+            needle.push_str(suffix);
+            if contains_bytes(bytes, needle.as_bytes()) {
+                // Skip FUNK_ if FUNK_LARP_ was already matched? Keep both if actually present.
+                push_unique(prefix);
+                if *suffix == "MODS_DIR" {
+                    supports_mods_dir = true;
+                }
+                if *suffix == "LOAD_DLLS" {
+                    supports_load_dlls = true;
+                }
+            }
+        }
+    }
+    if contains_bytes(bytes, br"apps\larp\src\mods.rs")
+        || contains_bytes(bytes, b"apps/larp/src/mods.rs")
+    {
+        supports_mods_dir = true;
+    }
+
+    // Pass 2: delimited `<PREFIX>_(DATA_DIR|CACHE_DIR)` tokens for brand-new custom forks.
+    for suffix in ["_DATA_DIR", "_CACHE_DIR", "_LOAD_DLLS", "_MODS_DIR"] {
+        let sb = suffix.as_bytes();
+        let mut start = 0;
+        while start + sb.len() <= bytes.len() {
+            let Some(rel) = bytes[start..].windows(sb.len()).position(|w| w == sb) else {
+                break;
+            };
+            let pos = start + rel;
+            start = pos + sb.len();
+            // Walk backward over [A-Z0-9_] up to 20 bytes to find token start.
+            let mut tok_start = pos;
+            let mut steps = 0;
+            while tok_start > 0 && steps < 20 {
+                let b = bytes[tok_start - 1];
+                if b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_' {
+                    tok_start -= 1;
+                    steps += 1;
+                } else {
+                    break;
+                }
+            }
+            if tok_start == pos {
+                continue;
+            }
+            // Only accept delimited tokens (prev byte non-uppercase/digit/underscore) in Pass 2
+            // so concatenated literals never produce garbage prefixes.
+            if tok_start > 0 {
+                let prev = bytes[tok_start - 1];
+                if prev.is_ascii_uppercase() || prev.is_ascii_digit() || prev == b'_' {
+                    continue;
+                }
+            }
+            let raw_prefix = &bytes[tok_start..pos];
+            if !(2..=18).contains(&raw_prefix.len()) || !raw_prefix[0].is_ascii_uppercase() {
+                continue;
+            }
+            if raw_prefix.contains(&b'_') && !raw_prefix.ends_with(b"_LARP") {
+                // Avoid capturing compound non-prefix identifiers like FOO_BAR_DATA_DIR.
+                continue;
+            }
+            let Ok(pfx_str) = std::str::from_utf8(raw_prefix) else {
+                continue;
+            };
+            let candidate = format!("{pfx_str}_");
+            const OS_CONCAT_NOISE: &[&str] = &[
+                "LOCALAPPDATA",
+                "APPDATA",
+                "USERPROFILE",
+                "PROGRAMFILES",
+                "SYSTEMROOT",
+                "WINDIR",
+                "HOMEDRIVE",
+                "HOMEPATH",
+            ];
+            if NOISE_PREFIXES.contains(&candidate.as_str())
+                || OS_CONCAT_NOISE.iter().any(|n| pfx_str.starts_with(n))
+            {
+                continue;
+            }
+            if suffix == "_LOAD_DLLS" {
+                supports_load_dlls = true;
+            } else if suffix == "_MODS_DIR" {
+                supports_mods_dir = true;
+            }
+            push_unique(&candidate);
+        }
+    }
+
+    let imports_sdl3 = is_pe && contains_ascii_ci(bytes, b"sdl3.dll");
+    let imports_d3d12 = is_pe
+        && (contains_ascii_ci(bytes, b"d3d12core.dll")
+            || contains_bytes(bytes, b"D3D12SDKVersion"));
+
+    PortBinaryProbe {
+        is_pe,
+        env_prefixes,
+        supports_mods_dir,
+        supports_load_dlls,
+        imports_sdl3,
+        imports_d3d12,
+    }
 }

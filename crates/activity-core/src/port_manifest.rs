@@ -271,23 +271,103 @@ pub fn virage_known_port_stem(exe_name_or_path: &str) -> Option<&'static str> {
         .or_else(|| base.strip_suffix(".EXE"))
         .unwrap_or(base)
         .to_ascii_lowercase();
-    if stem == "victory" || stem.starts_with("victory-") || stem.starts_with("victory_") {
+    let matches_stem = |name: &str| {
+        stem == name
+            || stem.starts_with(&format!("{name}-"))
+            || stem.starts_with(&format!("{name}_"))
+    };
+    if matches_stem("xel") {
+        return Some("xel");
+    }
+    if matches_stem("xcl") {
+        return Some("xcl");
+    }
+    if matches_stem("victory")
+        || matches_stem("oceandrive")
+        || matches_stem("ocean-drive")
+        || matches_stem("vertex")
+        || matches_stem("darner")
+        || matches_stem("vividia")
+        || matches_stem("revictory")
+        || matches_stem("revive")
+        || matches_stem("hyphen")
+        || matches_stem("qfv")
+        || matches_stem("victyx")
+        || matches_stem("bogdy")
+    {
         return Some("victory");
     }
-    if stem == "kelvaroq" || stem.starts_with("kelvaroq-") || stem.starts_with("kelvaroq_") {
+    if matches_stem("kelvaroq") {
         return Some("kelvaroq");
     }
-    if stem == "vodka" || stem.starts_with("vodka-") || stem.starts_with("vodka_") {
+    if matches_stem("tequila") {
+        return Some("tequila");
+    }
+    if matches_stem("mothercore") {
+        return Some("mothercore");
+    }
+    if matches_stem("vodka") {
         return Some("vodka");
     }
-    if stem == "larp" || stem.starts_with("larp-") || stem.starts_with("larp_") {
-        return Some("larp");
+    if matches_stem("jaxe") {
+        return Some("jaxe");
     }
-    if stem == "minixs" || stem.starts_with("minixs-") || stem.starts_with("minixs_") {
+    if matches_stem("vesper") {
+        return Some("vesper");
+    }
+    if matches_stem("mandy") || matches_stem("leonida") {
+        return Some("mandy");
+    }
+    if matches_stem("sixmoon") {
+        return Some("sixmoon");
+    }
+    if matches_stem("clancy") {
+        return Some("clancy");
+    }
+    if matches_stem("dagorhir") {
+        return Some("dagorhir");
+    }
+    if matches_stem("funk") {
+        return Some("funk");
+    }
+    if matches_stem("shadder") {
+        return Some("shadder");
+    }
+    if matches_stem("kaixabank") {
+        return Some("kaixabank");
+    }
+    if matches_stem("cnf") {
+        return Some("cnf");
+    }
+    if matches_stem("vibox") {
+        return Some("vibox");
+    }
+    if matches_stem("legend") {
+        return Some("legend");
+    }
+    if matches_stem("minixs") {
         return Some("minixs");
     }
-    if stem == "xel" || stem.starts_with("xel-") || stem.starts_with("xel_") {
-        return Some("xel");
+    if matches_stem("larp")
+        || matches_stem("larpcity")
+        || matches_stem("larpception")
+        || matches_stem("larpneo")
+        || matches_stem("oreo")
+        || matches_stem("aura")
+        || matches_stem("luna")
+        || matches_stem("mythical")
+        || matches_stem("gimzzy")
+        || matches_stem("dilih")
+        || matches_stem("whiplash")
+        || matches_stem("bandaid")
+        || matches_stem("valkyrie")
+        || matches_stem("vicious")
+        || matches_stem("leila")
+        || matches_stem("miranda")
+        || matches_stem("echidna")
+        || matches_stem("foxhound")
+    {
+        return Some("larp");
     }
     None
 }
@@ -298,6 +378,21 @@ pub fn env_prefixes_for_port(port: &str) -> &'static [&'static str] {
         "victory" => &["VICTORY_"],
         "kelvaroq" => &["KELVAROQ_"],
         "vodka" => &["VODKA_", "LARP_"],
+        "tequila" => &["LARP_", "TEQUILA_"],
+        "mothercore" => &["MOTHERCORE_", "LARP_"],
+        "jaxe" => &["JAXE_", "LARP_"],
+        "vesper" => &["VESPER_", "LARP_"],
+        "mandy" | "leonida" => &["LEONIDA_", "MANDY_", "LARP_"],
+        "sixmoon" => &["SIXMOON_", "LARP_"],
+        "xcl" => &["XCL_", "XEL_"],
+        "clancy" => &["CLANCY_", "LARP_"],
+        "dagorhir" => &["DAGORHIR_", "LARP_"],
+        "funk" => &["FUNK_LARP_", "FUNK_", "LARP_"],
+        "shadder" => &["SHADDER_", "LARP_"],
+        "kaixabank" => &["KAIXABANK_", "LARP_"],
+        "cnf" => &["CNF_", "LARP_"],
+        "vibox" => &["VIBOX_", "LARP_"],
+        "legend" => &["LEGEND_", "LARP_"],
         "larp" | "minixs" => &["LARP_"],
         "xel" => &["XEL_"],
         _ => &[],

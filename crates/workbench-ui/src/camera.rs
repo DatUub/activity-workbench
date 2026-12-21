@@ -110,17 +110,16 @@ impl AppState {
                 self.save_settings();
             }
             Downloads(value) if !self.runner_busy() => {
-                if value && !self.settings.connect_activity {
-                    self.active_tab = Tab::Settings;
-                    self.log(ToastKind::Info,"Enable Connect in Settings to allow downloads. A Discord link is optional for a local flight.");
-                    return Task::none();
-                }
                 if value && !self.settings.transparency_accepted {
                     self.open_transparency();
+                    self.transparency_modal.download_tools_after_accept = true;
                     return Task::none();
                 }
                 self.settings.download_tools = value;
                 self.save_settings();
+                if value && self.site_builds.is_empty() && !self.runner_busy() {
+                    return self.site_builds_task(false);
+                }
             }
             History(list) => self.camera.history = list,
             Open(i) => {
@@ -381,6 +380,8 @@ impl AppState {
                         .then_some(msg(Action::Share(i))),
                     ),
                 )
+            } else if r.complete() && r.claim.is_none() {
+                actions = actions.push(text("Local flight").size(13).color(appearance::MUTED))
             }
             let name = r.dir.file_name().unwrap_or_default().to_string_lossy();
             let when = chrono::NaiveDateTime::parse_from_str(&name, "%Y%m%dT%H%M%S%.fZ")

@@ -123,7 +123,7 @@ impl Default for Settings {
 
 impl Settings {
     pub fn tool_downloads_enabled(&self) -> bool {
-        self.download_tools && self.connect_activity && self.transparency_accepted
+        self.download_tools && self.transparency_accepted
     }
 
     /// Resolve the portable base directory (pure, for tests): a
@@ -338,5 +338,19 @@ mod tests {
         assert_eq!(base.join("dirty"), tmp.path().join("dirty"));
         assert_eq!(base.join("failed_runs"), tmp.path().join("failed_runs"));
         assert_eq!(base.join("drafts"), tmp.path().join("drafts"));
+    }
+
+    #[test]
+    fn tool_downloads_enabled_works_without_discord_connect() {
+        let mut s = Settings::default();
+        assert!(!s.tool_downloads_enabled());
+
+        s.download_tools = true;
+        assert!(!s.tool_downloads_enabled());
+
+        s.transparency_accepted = true;
+        assert!(!s.connect_activity);
+        assert!(s.token.is_none());
+        assert!(s.tool_downloads_enabled());
     }
 }
