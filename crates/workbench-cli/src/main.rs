@@ -776,24 +776,13 @@ fn build_command(
     if trimmed.is_empty() {
         return Err("--repo must be a non-empty git repository URL".into());
     }
-    let no_slash = trimmed.trim_end_matches('/');
-    let tail = no_slash.rsplit('/').next().unwrap_or(no_slash);
-    let name = tail.strip_suffix(".git").unwrap_or(tail).trim();
-    let name = if name.is_empty() {
-        trimmed.clone()
-    } else {
-        name.to_string()
-    };
-    let target = workbench_core::build_fetch::BuildTarget {
-        site_id: None,
-        name,
-        repo_url: trimmed.clone(),
-        version: tag.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
-        commit: commit
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string),
-    };
+    let mut target = workbench_core::build_fetch::BuildTarget::from_user_url(&trimmed);
+    if let Some(t) = tag.map(str::trim).filter(|s| !s.is_empty()) {
+        target.version = Some(t.to_string());
+    }
+    if let Some(c) = commit.map(str::trim).filter(|s| !s.is_empty()) {
+        target.commit = Some(c.to_string());
+    }
     let home = home_arg
         .map(Path::to_path_buf)
         .unwrap_or_else(Settings::app_data_dir);

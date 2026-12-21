@@ -9,7 +9,7 @@ gate receipts use schema v1 (`schemas/gate_receipt.schema.json`, fixtures in
 
 ## Windows build
 
-The v0.9.5 portable bundle includes `activity-workbench.exe` and the
+The v0.9.6 portable bundle includes `activity-workbench.exe` and the
 `fairbench-kit/` folder with its scripts, saves, PresentMon and scrubber.
 Keep them together in a writable folder. Published builds are listed on
 [GitHub Releases](https://github.com/DatUub/activity-workbench/releases).
@@ -57,7 +57,7 @@ Quarantined and mismatched results still require correction.
 
 Workbench works end-to-end without running or pairing a Discord bot:
 
-- **GUI (`Single run`):** Leave **Run code** blank, choose your game executable and port build executable (or clone any public repo via the **Git URL** row or **Site build** picker), and click **Start freecam** or **Start standard**. Local Standard and Freecam runs open straight in **Results** while keeping the scrubbed ZIP loaded under **Import result**.
+- **GUI (`Single run`):** Leave **Run code** blank, choose your game executable and port build executable (or pick any cloneable build from `activity.wtf` in **Site build**, or paste a public Git repo or GitHub/Gitea/Forgejo release URL like `.../releases/tag/v0.4.1` into **Git URL** to download & verify prebuilt Windows binaries directly with live progress and a **Cancel** button, falling back to git clone & compile when no binary asset is available), and click **Start freecam** or **Start standard**. Local Standard and Freecam runs open straight in **Results** while keeping the scrubbed ZIP loaded under **Import result**.
 - **Optional downloads without Discord:** Checking **Download missing verified tools from GitHub and NuGet** prompts for the privacy notice and enables verified VIrage / Agility SDK / SDL3 downloads, the public `activity.wtf` build list, and **Clone URL** without turning on **Connect to actiVIty** (which remains reserved for Discord-bot API calls and GitHub update checks).
 - **CLI (`activity-workbench-cli`):**
   - `activity-workbench-cli flight --exe <port.exe> --game-exe <game.exe> --profile series-s|series-x [--home <dir>] [--download-tools] [--dry-run]`

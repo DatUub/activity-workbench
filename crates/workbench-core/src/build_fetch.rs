@@ -22,10 +22,13 @@
 use crate::claims::RunSpec;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
-use std::io::{BufRead, BufReader, Read};
-use std::path::{Path, PathBuf};
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Mutex};
+use std::time::{Duration, Instant};
+use sha2::{Digest, Sha256};
 
 /// Public site build list endpoint (`{builds: [...]}`).
 pub const SITE_BUILDS_URL: &str = "https://activity.wtf/api/builds";
@@ -67,6 +70,7 @@ pub enum BuildFetchError {
     Io(String),
     Network(String),
     Json(String),
+    Cancelled,
 }
 
 impl std::fmt::Display for BuildFetchError {
@@ -93,6 +97,7 @@ impl std::fmt::Display for BuildFetchError {
             BuildFetchError::Io(m) => write!(f, "io error: {m}"),
             BuildFetchError::Network(m) => write!(f, "network error: {m}"),
             BuildFetchError::Json(m) => write!(f, "json error: {m}"),
+            BuildFetchError::Cancelled => write!(f, "build cancelled"),
         }
     }
 }
@@ -231,17 +236,23 @@ pub fn fetch_site_builds_from(url: &str) -> Result<Vec<SiteBuild>, BuildFetchErr
     }
 }
 
-/// Short picker label for a site build, e.g. `#mothercore (v0.3.6)`.
+/// Short picker label for a site build, e.g. `#mothercore (v0.3.6)`
+/// or `#larp-rtx (v0.3.2-dev) [unverified]`.
 pub fn site_build_label(b: &SiteBuild) -> String {
     let id = if b.id.trim().is_empty() {
         b.name.trim()
     } else {
         b.id.trim()
     };
-    match (&b.tag, &b.commit) {
+    let base = match (&b.tag, &b.commit) {
         (Some(tag), _) => format!("#{id} ({tag})"),
         (None, Some(commit)) => format!("#{id} ({commit})"),
         _ => format!("#{id}"),
+    };
+    if b.verified {
+        base
+    } else {
+        format!("{base} [unverified]")
     }
 }
 
@@ -297,6 +308,217 @@ impl BuildTarget {
             version: Some(spec.snapshot_tag.trim().to_string()).filter(|s| !s.is_empty()),
             commit: Some(spec.snapshot_commit.trim().to_string()).filter(|s| !s.is_empty()),
         })
+    }
+
+    /// Build a target from a user-supplied repo or release URL, deriving a
+    /// clean `owner/repo` name and extracting any tag/branch/commit pin from
+    /// web suffixes (`/releases/tag/...`, `/releases/download/...`, `/tags/...`,
+    /// `/tree/...`, `/commit/...`, `/src/branch/...`, `/src/commit/...`, `/src/tag/...`).
+    pub fn from_user_url(raw_url: &str) -> Self {
+        let trimmed = raw_url.trim().to_string();
+        let (owner_repo, version, commit) = parse_user_url_parts(&trimmed);
+        let name = owner_repo.unwrap_or_else(|| {
+            let no_slash = trimmed.trim_end_matches('/');
+            let tail = no_slash.rsplit('/').next().unwrap_or(no_slash);
+            let stripped = tail.strip_suffix(".git").unwrap_or(tail).trim();
+            if stripped.is_empty() {
+                trimmed.clone()
+            } else {
+                stripped.to_string()
+            }
+        });
+        BuildTarget {
+            site_id: None,
+            name,
+            repo_url: trimmed,
+            version,
+            commit,
+        }
+    }
+}
+
+/// Parsed release endpoint corresponding to a user or site URL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReleaseSource {
+    GitHubTag {
+        owner: String,
+        repo: String,
+        tag: String,
+    },
+    GitHubLatest {
+        owner: String,
+        repo: String,
+    },
+    ForgeTag {
+        origin: String,
+        owner: String,
+        repo: String,
+        tag: String,
+    },
+    ForgeLatest {
+        origin: String,
+        owner: String,
+        repo: String,
+    },
+    DirectAsset {
+        url: String,
+        filename: String,
+        tag: Option<String>,
+    },
+}
+
+fn split_origin_and_path(url: &str) -> Option<(&str, &str, Vec<&str>)> {
+    let trimmed = url.trim().trim_end_matches('/');
+    let trimmed = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
+    let scheme_end = trimmed.find("://")?;
+    let after_scheme = &trimmed[scheme_end + 3..];
+    let slash_idx = after_scheme.find('/')?;
+    let origin = &trimmed[..scheme_end + 3 + slash_idx];
+    let host = after_scheme[..slash_idx]
+        .rsplit('@')
+        .next()
+        .unwrap_or("")
+        .split(':')
+        .next()
+        .unwrap_or("");
+    let path = &after_scheme[slash_idx + 1..];
+    let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
+    Some((origin, host, parts))
+}
+
+fn is_forgejo_host(host: &str) -> bool {
+    matches!(
+        host.to_ascii_lowercase().as_str(),
+        "git.gtahub.st" | "git.leonida.now" | "oceanport.site" | "codeberg.org"
+    )
+}
+
+fn is_hex_sha(s: &str) -> bool {
+    s.len() >= 7 && s.len() <= 40 && s.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+fn parse_user_url_parts(url: &str) -> (Option<String>, Option<String>, Option<String>) {
+    let Some((_origin, _host, parts)) = split_origin_and_path(url) else {
+        return (None, None, None);
+    };
+    if parts.len() < 2 {
+        return (None, None, None);
+    }
+    let owner = parts[0];
+    let repo = parts[1].strip_suffix(".git").unwrap_or(parts[1]);
+    let owner_repo = if !owner.is_empty() && !repo.is_empty() {
+        Some(format!("{owner}/{repo}"))
+    } else {
+        None
+    };
+    let mut version: Option<String> = None;
+    let mut commit: Option<String> = None;
+    if parts.len() >= 3 {
+        let head = parts[2].to_ascii_lowercase();
+        let sub = parts.get(3).map(|s| s.to_ascii_lowercase());
+        match (head.as_str(), sub.as_deref()) {
+            ("releases", Some("tag")) if parts.len() >= 5 => {
+                version = Some(parts[4..].join("/"));
+            }
+            ("releases", Some("download")) if parts.len() >= 6 => {
+                version = Some(parts[4].to_string());
+            }
+            ("tags" | "tag", Some(_)) => {
+                version = Some(parts[3..].join("/"));
+            }
+            ("src", Some("tag")) if parts.len() >= 5 => {
+                version = Some(parts[4..].join("/"));
+            }
+            ("tree", Some(_)) => {
+                let r = parts[3..].join("/");
+                if is_hex_sha(&r) {
+                    commit = Some(r);
+                } else {
+                    version = Some(r);
+                }
+            }
+            ("src", Some("branch")) if parts.len() >= 5 => {
+                let r = parts[4..].join("/");
+                if is_hex_sha(&r) {
+                    commit = Some(r);
+                } else {
+                    version = Some(r);
+                }
+            }
+            ("commit", Some(sha)) if is_hex_sha(sha) => {
+                commit = Some(sha.to_string());
+            }
+            ("src", Some("commit")) if parts.len() >= 5 && is_hex_sha(parts[4]) => {
+                commit = Some(parts[4].to_string());
+            }
+            _ => {}
+        }
+    }
+    (owner_repo, version, commit)
+}
+
+/// Detect whether `url` points at a GitHub/Gitea/Forgejo release page or a
+/// direct release binary asset (`/releases/download/<tag>/<file>`).
+pub fn parse_release_source(url: &str) -> Option<ReleaseSource> {
+    let trimmed = url.trim().trim_end_matches('/');
+    let (origin, host, parts) = split_origin_and_path(trimmed)?;
+    if parts.len() < 3 {
+        return None;
+    }
+    let owner = parts[0].to_string();
+    let repo = parts[1].strip_suffix(".git").unwrap_or(parts[1]).to_string();
+    if owner.is_empty() || repo.is_empty() {
+        return None;
+    }
+    if !parts[2].eq_ignore_ascii_case("releases") {
+        return None;
+    }
+    let host_lower = host.to_ascii_lowercase();
+    let sub = parts.get(3).map(|s| s.to_ascii_lowercase());
+    match sub.as_deref() {
+        Some("download") if parts.len() >= 6 => {
+            let tag = parts[4].to_string();
+            let filename = parts.last()?.to_string();
+            let fl = filename.to_ascii_lowercase();
+            if fl.ends_with(".zip") || fl.ends_with(".7z") || fl.ends_with(".exe") {
+                Some(ReleaseSource::DirectAsset {
+                    url: trimmed.to_string(),
+                    filename,
+                    tag: (!tag.is_empty()).then_some(tag),
+                })
+            } else {
+                None
+            }
+        }
+        Some("tag") if parts.len() >= 5 => {
+            let tag = parts[4..].join("/");
+            if host_lower == "github.com" {
+                Some(ReleaseSource::GitHubTag { owner, repo, tag })
+            } else if is_forgejo_host(&host_lower) {
+                Some(ReleaseSource::ForgeTag {
+                    origin: origin.to_string(),
+                    owner,
+                    repo,
+                    tag,
+                })
+            } else {
+                None
+            }
+        }
+        None | Some("latest") => {
+            if host_lower == "github.com" {
+                Some(ReleaseSource::GitHubLatest { owner, repo })
+            } else if is_forgejo_host(&host_lower) {
+                Some(ReleaseSource::ForgeLatest {
+                    origin: origin.to_string(),
+                    owner,
+                    repo,
+                })
+            } else {
+                None
+            }
+        }
+        _ => None,
     }
 }
 
@@ -410,6 +632,18 @@ pub fn sanitize_slug(s: &str) -> String {
 }
 
 fn owner_repo_from_url(url: &str) -> Option<String> {
+    if let Some((_origin, _host, parts)) = split_origin_and_path(url) {
+        if parts.len() >= 4
+            && parts[2].eq_ignore_ascii_case("releases")
+            && parts[3].eq_ignore_ascii_case("download")
+        {
+            let repo = parts[1].strip_suffix(".git").unwrap_or(parts[1]);
+            let joined = format!("{}-{repo}", parts[0]);
+            if !joined.trim().is_empty() {
+                return Some(joined);
+            }
+        }
+    }
     let canonical = canonical_clone_url(url);
     // Drop scheme + host, then take the last two path segments.
     let path_part = canonical
@@ -545,6 +779,22 @@ pub fn is_obvious_download_url(url: &str) -> bool {
         || path.ends_with(".tgz")
 }
 
+/// True for site URLs the Workbench can fetch directly (either a cloneable
+/// http(s) git repo or a supported release page/asset URL). Rejects file-host
+/// links (`gofile.io`, `fluxerusercontent.com`), raw non-release archive URLs,
+/// and Radicle web links (`iris.radicle.network`).
+pub fn is_cloneable_site_url(url: &str) -> bool {
+    let Ok(valid) = validate_repo_url(url) else {
+        return false;
+    };
+    if let Some((_origin, host, _parts)) = split_origin_and_path(&valid) {
+        if host.eq_ignore_ascii_case("iris.radicle.network") {
+            return false;
+        }
+    }
+    parse_release_source(&valid).is_some() || !is_obvious_download_url(&valid)
+}
+
 /// Record written after a successful compile (`build_ready.json`
 /// inside the build dir). `exe` is relative to the build dir.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -593,7 +843,10 @@ fn ready_exe_in_dir(dir: &Path, target: &BuildTarget) -> Option<PathBuf> {
         return None;
     }
     // Older clients could cache a helper instead of the engine.
-    if is_tequila(target) && Path::new(&marker.exe) != Path::new("target/release/tequila.exe") {
+    if marker.tool != "release"
+        && is_tequila(target)
+        && Path::new(&marker.exe) != Path::new("target/release/tequila.exe")
+    {
         return None;
     }
     if marker.exe.trim().is_empty() {
@@ -758,6 +1011,214 @@ pub trait CommandRunner {
         cwd: Option<&Path>,
         on_line: &mut dyn FnMut(String),
     ) -> Result<CommandResult, String>;
+    fn run_cancellable(
+        &mut self,
+        program: &str,
+        args: &[&str],
+        cwd: Option<&Path>,
+        _cancel: &AtomicBool,
+        _active_pid: Option<&Mutex<Option<u32>>>,
+        on_line: &mut dyn FnMut(String),
+    ) -> Result<CommandResult, String> {
+        self.run(program, args, cwd, on_line)
+    }
+}
+
+/// Best-effort termination of a spawned build subprocess tree.
+pub fn kill_process_tree(pid: u32) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let _ = Command::new("taskkill")
+            .creation_flags(0x0800_0000)
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+fn spawn_pipe_reader<R: Read + Send + 'static>(
+    mut reader: R,
+    tx: mpsc::Sender<String>,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let mut chunk = [0u8; 4096];
+        let mut line_buf: Vec<u8> = Vec::with_capacity(256);
+        let flush_line = |buf: &mut Vec<u8>, tx: &mpsc::Sender<String>| -> bool {
+            if buf.is_empty() {
+                return true;
+            }
+            let trimmed = String::from_utf8_lossy(buf).trim().to_string();
+            buf.clear();
+            if trimmed.is_empty() {
+                return true;
+            }
+            tx.send(trimmed).is_ok()
+        };
+        loop {
+            match reader.read(&mut chunk) {
+                Ok(0) => {
+                    let _ = flush_line(&mut line_buf, &tx);
+                    break;
+                }
+                Ok(n) => {
+                    for &b in &chunk[..n] {
+                        if b == b'\n' || b == b'\r' {
+                            if !flush_line(&mut line_buf, &tx) {
+                                return;
+                            }
+                        } else {
+                            line_buf.push(b);
+                            if line_buf.len() >= 16_384 && !flush_line(&mut line_buf, &tx) {
+                                return;
+                            }
+                        }
+                    }
+                }
+                Err(_) => {
+                    let _ = flush_line(&mut line_buf, &tx);
+                    break;
+                }
+            }
+        }
+    })
+}
+
+fn run_command_cancellable(
+    program: &str,
+    args: &[&str],
+    cwd: Option<&Path>,
+    cancel: &AtomicBool,
+    active_pid: Option<&Mutex<Option<u32>>>,
+    on_line: &mut dyn FnMut(String),
+) -> Result<CommandResult, String> {
+    if cancel.load(Ordering::SeqCst) {
+        return Err("build cancelled".to_string());
+    }
+    let mut collected: VecDeque<String> = VecDeque::new();
+    let mut forward = |line: String| {
+        collected.push_back(line.clone());
+        while collected.len() > 200 {
+            collected.pop_front();
+        }
+        on_line(line);
+    };
+
+    let mut cmd = Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if program.eq_ignore_ascii_case("git") {
+        cmd.env("GIT_TERMINAL_PROMPT", "0")
+            .env("GCM_INTERACTIVE", "never");
+    }
+    if let Some(cwd) = cwd {
+        cmd.current_dir(cwd);
+    }
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("failed to run {program}: {e}"))?;
+    let pid = child.id();
+    if let Some(slot) = active_pid {
+        if let Ok(mut guard) = slot.lock() {
+            *guard = Some(pid);
+        }
+    }
+
+    // Drain stdout and stderr concurrently on separate reader threads so
+    // stderr progress from git/cargo streams immediately even while stdout
+    // remains open with no output.
+    let (tx, rx) = mpsc::channel::<String>();
+    let stdout_thread = child
+        .stdout
+        .take()
+        .map(|stdout| spawn_pipe_reader(stdout, tx.clone()));
+    let stderr_thread = child
+        .stderr
+        .take()
+        .map(|stderr| spawn_pipe_reader(stderr, tx.clone()));
+    drop(tx);
+
+    let mut cancelled = false;
+    loop {
+        if cancel.load(Ordering::SeqCst) {
+            cancelled = true;
+            break;
+        }
+        match rx.recv_timeout(Duration::from_millis(150)) {
+            Ok(line) => {
+                forward(line);
+                if cancel.load(Ordering::SeqCst) {
+                    cancelled = true;
+                    break;
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+
+    if cancelled {
+        kill_process_tree(pid);
+        let _ = child.kill();
+        let _ = child.wait();
+        if let Some(thread) = stdout_thread {
+            let _ = thread.join();
+        }
+        if let Some(thread) = stderr_thread {
+            let _ = thread.join();
+        }
+        if let Some(slot) = active_pid {
+            if let Ok(mut guard) = slot.lock() {
+                *guard = None;
+            }
+        }
+        return Err("build cancelled".to_string());
+    }
+
+    if let Some(thread) = stdout_thread {
+        let _ = thread.join();
+    }
+    if let Some(thread) = stderr_thread {
+        let _ = thread.join();
+    }
+    let status = child
+        .wait()
+        .map_err(|e| format!("failed to wait for {program}: {e}"))?;
+    if let Some(slot) = active_pid {
+        if let Ok(mut guard) = slot.lock() {
+            *guard = None;
+        }
+    }
+    if cancel.load(Ordering::SeqCst) {
+        return Err("build cancelled".to_string());
+    }
+    let tail: Vec<String> = collected
+        .iter()
+        .skip(collected.len().saturating_sub(COMMAND_TAIL_LINES))
+        .cloned()
+        .collect();
+    Ok(CommandResult {
+        success: status.success(),
+        exit_code: status.code(),
+        tail,
+    })
 }
 
 /// Production [`CommandRunner`] over `std::process::Command`.
@@ -817,85 +1278,20 @@ impl CommandRunner for SystemCommandRunner {
         cwd: Option<&Path>,
         on_line: &mut dyn FnMut(String),
     ) -> Result<CommandResult, String> {
-        let mut collected: VecDeque<String> = VecDeque::new();
-        let forward =
-            |line: String, on_line: &mut dyn FnMut(String), collected: &mut VecDeque<String>| {
-                let line = line.trim_end_matches(['\r', '\n']).to_string();
-                collected.push_back(line.clone());
-                while collected.len() > 200 {
-                    collected.pop_front();
-                }
-                on_line(line);
-            };
+        let cancel = AtomicBool::new(false);
+        run_command_cancellable(program, args, cwd, &cancel, None, on_line)
+    }
 
-        let mut cmd = Command::new(program);
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x08000000);
-        }
-        cmd.args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        if let Some(cwd) = cwd {
-            cmd.current_dir(cwd);
-        }
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            cmd.creation_flags(CREATE_NO_WINDOW);
-        }
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| format!("failed to run {program}: {e}"))?;
-
-        // Drain stderr on a thread into a channel; stdout is read on
-        // this thread. Both forward to the callback in arrival order
-        // (approximately, per stream).
-        let (tx, rx) = std::sync::mpsc::channel::<String>();
-        let stderr_thread = child.stderr.take().map(|stderr| {
-            std::thread::spawn(move || {
-                for line in BufReader::new(stderr).lines() {
-                    match line {
-                        Ok(l) => {
-                            if tx.send(l).is_err() {
-                                break;
-                            }
-                        }
-                        Err(_) => break,
-                    }
-                }
-            })
-        });
-        if let Some(stdout) = child.stdout.take() {
-            for line in BufReader::new(stdout).lines() {
-                match line {
-                    Ok(l) => forward(l, on_line, &mut collected),
-                    Err(_) => break,
-                }
-            }
-        }
-        for line in rx {
-            forward(line, on_line, &mut collected);
-        }
-        if let Some(thread) = stderr_thread {
-            let _ = thread.join();
-        }
-        let status = child
-            .wait()
-            .map_err(|e| format!("failed to wait for {program}: {e}"))?;
-        let tail: Vec<String> = collected
-            .iter()
-            .skip(collected.len().saturating_sub(COMMAND_TAIL_LINES))
-            .cloned()
-            .collect();
-        Ok(CommandResult {
-            success: status.success(),
-            exit_code: status.code(),
-            tail,
-        })
+    fn run_cancellable(
+        &mut self,
+        program: &str,
+        args: &[&str],
+        cwd: Option<&Path>,
+        cancel: &AtomicBool,
+        active_pid: Option<&Mutex<Option<u32>>>,
+        on_line: &mut dyn FnMut(String),
+    ) -> Result<CommandResult, String> {
+        run_command_cancellable(program, args, cwd, cancel, active_pid, on_line)
     }
 }
 
@@ -948,6 +1344,24 @@ fn run_step(
     target: &BuildTarget,
     on_line: &mut dyn FnMut(String),
 ) -> Result<CommandResult, BuildFetchError> {
+    let cancel = AtomicBool::new(false);
+    run_step_cancellable(runner, program, args, cwd, target, &cancel, None, on_line)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_step_cancellable(
+    runner: &mut dyn CommandRunner,
+    program: &str,
+    args: &[String],
+    cwd: Option<&Path>,
+    target: &BuildTarget,
+    cancel: &AtomicBool,
+    active_pid: Option<&Mutex<Option<u32>>>,
+    on_line: &mut dyn FnMut(String),
+) -> Result<CommandResult, BuildFetchError> {
+    if cancel.load(Ordering::SeqCst) {
+        return Err(BuildFetchError::Cancelled);
+    }
     let raw_url = target.repo_url.trim().to_string();
     let redacted_url = redact_url(&raw_url);
     let arg_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
@@ -959,9 +1373,12 @@ fn run_step(
         };
         on_line(line);
     };
-    match runner.run(program, &arg_refs, cwd, &mut wrapped) {
+    match runner.run_cancellable(program, &arg_refs, cwd, cancel, active_pid, &mut wrapped) {
         Ok(result) => Ok(result),
         Err(spawn_err) => {
+            if cancel.load(Ordering::SeqCst) || spawn_err == "build cancelled" {
+                return Err(BuildFetchError::Cancelled);
+            }
             if matches!(
                 program,
                 "git" | "cargo" | "cmake" | "msbuild" | "dotnet" | "meson" | "zig" | "go" | "make"
@@ -1011,6 +1428,25 @@ fn run_ok(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn run_ok_cancellable(
+    runner: &mut dyn CommandRunner,
+    program: &str,
+    args: &[String],
+    cwd: Option<&Path>,
+    target: &BuildTarget,
+    cancel: &AtomicBool,
+    active_pid: Option<&Mutex<Option<u32>>>,
+    on_line: &mut dyn FnMut(String),
+) -> Result<CommandResult, BuildFetchError> {
+    let result = run_step_cancellable(runner, program, args, cwd, target, cancel, active_pid, on_line)?;
+    if result.success {
+        Ok(result)
+    } else {
+        Err(command_failed(program, args, target, &result))
+    }
+}
+
 /// Checkout `ref_name` in `dir`, deepening the clone and retrying as
 /// needed. A failed checkout stops the build before compilation.
 fn checkout_ref(
@@ -1018,6 +1454,8 @@ fn checkout_ref(
     dir: &Path,
     ref_name: &str,
     target: &BuildTarget,
+    cancel: &AtomicBool,
+    active_pid: Option<&Mutex<Option<u32>>>,
     on_line: &mut dyn FnMut(String),
 ) -> Result<(), BuildFetchError> {
     let dir_s = dir.to_string_lossy().into_owned();
@@ -1025,21 +1463,28 @@ fn checkout_ref(
         return Err(BuildFetchError::CommandFailed { command: "git checkout".into(), tail: "Invalid revision".into() });
     }
     for stage in 0..3 {
+        if cancel.load(Ordering::SeqCst) {
+            return Err(BuildFetchError::Cancelled);
+        }
         match stage {
             1 => {
-                on_line("fetch: git fetch --all --tags --prune".to_string());
-                let args: Vec<String> = ["-C", &dir_s, "fetch", "--all", "--tags", "--prune"]
+                on_line("fetch: git fetch --progress --all --tags --prune".to_string());
+                let args: Vec<String> = ["-C", &dir_s, "fetch", "--progress", "--all", "--tags", "--prune"]
                     .iter()
                     .map(|s| s.to_string())
                     .collect();
-                let _ = run_step(runner, "git", &args, None, target, on_line);
+                let res = run_step_cancellable(runner, "git", &args, None, target, cancel, active_pid, on_line);
+                if matches!(res, Err(BuildFetchError::Cancelled)) {
+                    return Err(BuildFetchError::Cancelled);
+                }
             }
             2 => {
-                on_line("fetch: git fetch --unshallow --all --tags --prune".to_string());
+                on_line("fetch: git fetch --progress --unshallow --all --tags --prune".to_string());
                 let args: Vec<String> = [
                     "-C",
                     &dir_s,
                     "fetch",
+                    "--progress",
                     "--unshallow",
                     "--all",
                     "--tags",
@@ -1048,7 +1493,10 @@ fn checkout_ref(
                 .iter()
                 .map(|s| s.to_string())
                 .collect();
-                let _ = run_step(runner, "git", &args, None, target, on_line);
+                let res = run_step_cancellable(runner, "git", &args, None, target, cancel, active_pid, on_line);
+                if matches!(res, Err(BuildFetchError::Cancelled)) {
+                    return Err(BuildFetchError::Cancelled);
+                }
             }
             _ => {}
         }
@@ -1057,7 +1505,7 @@ fn checkout_ref(
             .iter()
             .map(|s| s.to_string())
             .collect();
-        let result = run_step(runner, "git", &args, None, target, on_line)?;
+        let result = run_step_cancellable(runner, "git", &args, None, target, cancel, active_pid, on_line)?;
         if result.success {
             return Ok(());
         }
@@ -1587,14 +2035,614 @@ fn write_ready_marker(
     }
 }
 
+const MAX_RELEASE_ENTRIES: usize = 20_000;
+const MAX_RELEASE_UNCOMPRESSED_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+const DOWNLOAD_PROGRESS_BYTES: u64 = 2 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReleaseAsset {
+    pub name: String,
+    pub download_url: String,
+    pub size: u64,
+    pub sha256: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ResolvedRelease {
+    tag: Option<String>,
+    assets: Vec<ReleaseAsset>,
+}
+
+fn parse_sha256_digest(raw: Option<&str>) -> Option<String> {
+    let s = raw?.trim();
+    let hex = s
+        .strip_prefix("sha256:")
+        .or_else(|| s.strip_prefix("SHA256:"))
+        .unwrap_or(s)
+        .trim();
+    if hex.len() == 64 && hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        Some(hex.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+/// Select the best prebuilt Windows x64 release asset, preferring full `.zip`/`.7z`
+/// bundles over update patches or bare `.exe` files, and rejecting non-Windows,
+/// ARM, installer, source, and metadata assets.
+pub fn pick_best_release_asset(assets: &[ReleaseAsset]) -> Option<&ReleaseAsset> {
+    const REJECT_SUBSTRINGS: [&str; 21] = [
+        "linux",
+        "macos",
+        "darwin",
+        "osx",
+        "apple",
+        "android",
+        "ios",
+        "ps5",
+        "freebsd",
+        "arm64",
+        "aarch64",
+        "source",
+        "pdb",
+        "debug",
+        "symbols",
+        "installer",
+        "setup",
+        "unins",
+        ".appimage",
+        ".dmg",
+        ".deb",
+    ];
+    const REJECT_EXTS: [&str; 10] = [
+        ".rpm", ".pkg", ".tar.gz", ".tgz", ".tar.xz", ".sha256", ".sha512", ".txt", ".md", ".json",
+    ];
+    let mut best: Option<(i32, u64, &str, &ReleaseAsset)> = None;
+    for asset in assets {
+        let lower = asset.name.trim().to_ascii_lowercase();
+        if lower.is_empty() {
+            continue;
+        }
+        if REJECT_SUBSTRINGS.iter().any(|t| lower.contains(t))
+            || REJECT_EXTS.iter().any(|ext| lower.ends_with(ext))
+            || lower.ends_with(".sig")
+            || lower.ends_with(".asc")
+        {
+            continue;
+        }
+        let tokens: Vec<&str> = lower
+            .split(['-', '_', '.', ' '])
+            .filter(|t| !t.is_empty())
+            .collect();
+        if tokens.contains(&"src") {
+            continue;
+        }
+        let mut score: i32 = if lower.ends_with(".zip") || lower.ends_with(".7z") {
+            100
+        } else if lower.ends_with(".exe") {
+            30
+        } else {
+            continue;
+        };
+        if ["full", "complete", "bundle", "portable"]
+            .iter()
+            .any(|t| tokens.contains(t))
+        {
+            score += 80;
+        }
+        if ["update", "patch", "delta", "diff", "hotfix"]
+            .iter()
+            .any(|t| tokens.contains(t))
+        {
+            score -= 120;
+        }
+        if ["win", "windows", "win64", "x64", "x86_64", "msvc"]
+            .iter()
+            .any(|t| tokens.contains(t))
+        {
+            score += 40;
+        }
+        let candidate = (score, asset.size, asset.name.as_str(), asset);
+        match best {
+            None => best = Some(candidate),
+            Some(prev) => {
+                if candidate.0 > prev.0
+                    || (candidate.0 == prev.0 && candidate.1 > prev.1)
+                    || (candidate.0 == prev.0 && candidate.1 == prev.1 && candidate.2 < prev.2)
+                {
+                    best = Some(candidate);
+                }
+            }
+        }
+    }
+    best.map(|(_, _, _, a)| a)
+}
+
+fn release_http_agent() -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(20))
+        .timeout_read(Duration::from_secs(60))
+        .build()
+}
+
+fn fetch_release_json(api_url: &str, github: bool) -> Result<ResolvedRelease, String> {
+    let agent = release_http_agent();
+    let mut req = agent.get(api_url).set("User-Agent", "activity-workbench");
+    if github {
+        req = req
+            .set("Accept", "application/vnd.github+json")
+            .set("X-GitHub-Api-Version", "2022-11-28");
+    } else {
+        req = req.set("Accept", "application/json");
+    }
+    let resp = req.call().map_err(|e| match e {
+        ureq::Error::Status(status, r) => {
+            let body = r.into_string().unwrap_or_default();
+            format!("HTTP {status}: {}", body.chars().take(160).collect::<String>())
+        }
+        ureq::Error::Transport(t) => t.to_string(),
+    })?;
+    let body = resp
+        .into_string()
+        .map_err(|e| format!("failed reading release metadata: {e}"))?;
+    let value: serde_json::Value =
+        serde_json::from_str(&body).map_err(|e| format!("invalid release JSON: {e}"))?;
+    let obj = value
+        .as_object()
+        .ok_or_else(|| "release JSON was not an object".to_string())?;
+    let tag = opt_str_field(obj, "tag_name");
+    let assets_arr = obj
+        .get("assets")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let mut assets = Vec::new();
+    for item in assets_arr {
+        let Some(aobj) = item.as_object() else {
+            continue;
+        };
+        let Some(name) = opt_str_field(aobj, "name") else {
+            continue;
+        };
+        let Some(download_url) = opt_str_field(aobj, "browser_download_url") else {
+            continue;
+        };
+        let size = aobj.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
+        let sha256 = parse_sha256_digest(aobj.get("digest").and_then(|v| v.as_str()));
+        assets.push(ReleaseAsset {
+            name,
+            download_url,
+            size,
+            sha256,
+        });
+    }
+    Ok(ResolvedRelease { tag, assets })
+}
+
+fn is_safe_archive_rel(rel: &str) -> Option<PathBuf> {
+    if rel.is_empty() || rel.contains('\0') {
+        return None;
+    }
+    let normalized = rel.replace('\\', "/");
+    if normalized.starts_with('/') {
+        return None;
+    }
+    let p = Path::new(&normalized);
+    let mut out = PathBuf::new();
+    for comp in p.components() {
+        match comp {
+            Component::Normal(part) => out.push(part),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    if out.as_os_str().is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+fn extract_release_zip(
+    zip_path: &Path,
+    dest_dir: &Path,
+    cancel: &AtomicBool,
+) -> Result<(), BuildFetchError> {
+    let file = std::fs::File::open(zip_path).map_err(|e| BuildFetchError::Io(e.to_string()))?;
+    let mut archive =
+        zip::ZipArchive::new(file).map_err(|e| BuildFetchError::Io(format!("invalid zip: {e}")))?;
+    if archive.len() > MAX_RELEASE_ENTRIES {
+        return Err(BuildFetchError::Io(format!(
+            "release archive exceeds max entry count ({MAX_RELEASE_ENTRIES})"
+        )));
+    }
+    std::fs::create_dir_all(dest_dir).map_err(|e| BuildFetchError::Io(e.to_string()))?;
+    let mut total_bytes: u64 = 0;
+    for i in 0..archive.len() {
+        if cancel.load(Ordering::SeqCst) {
+            return Err(BuildFetchError::Cancelled);
+        }
+        let mut entry = archive
+            .by_index(i)
+            .map_err(|e| BuildFetchError::Io(format!("zip entry error: {e}")))?;
+        let Some(rel) = entry.enclosed_name().map(|p| p.to_path_buf()) else {
+            return Err(BuildFetchError::Io(format!(
+                "unsafe path in release zip: {}",
+                entry.name()
+            )));
+        };
+        let out_path = dest_dir.join(rel);
+        if entry.is_dir() {
+            std::fs::create_dir_all(&out_path).map_err(|e| BuildFetchError::Io(e.to_string()))?;
+            continue;
+        }
+        if let Some(parent) = out_path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| BuildFetchError::Io(e.to_string()))?;
+        }
+        total_bytes = total_bytes.saturating_add(entry.size());
+        if total_bytes > MAX_RELEASE_UNCOMPRESSED_BYTES {
+            return Err(BuildFetchError::Io(
+                "release archive exceeds 4 GiB uncompressed limit".to_string(),
+            ));
+        }
+        let mut out_file =
+            std::fs::File::create(&out_path).map_err(|e| BuildFetchError::Io(e.to_string()))?;
+        std::io::copy(&mut entry, &mut out_file)
+            .map_err(|e| BuildFetchError::Io(format!("extracting {}: {e}", entry.name())))?;
+    }
+    Ok(())
+}
+
+fn extract_release_7z(
+    archive_path: &Path,
+    dest_dir: &Path,
+    cancel: &AtomicBool,
+) -> Result<(), BuildFetchError> {
+    use sevenz_rust2::{ArchiveReader, EntryDecision, Password};
+    let file = std::fs::File::open(archive_path).map_err(|e| BuildFetchError::Io(e.to_string()))?;
+    let mut reader = ArchiveReader::new(file, Password::empty())
+        .map_err(|e| BuildFetchError::Io(format!("7z error: {e}")))?;
+    std::fs::create_dir_all(dest_dir).map_err(|e| BuildFetchError::Io(e.to_string()))?;
+    let mut count: usize = 0;
+    let mut total_bytes: u64 = 0;
+    let mut failure: Option<BuildFetchError> = None;
+    let res = reader.for_each_entries_with_decision(|entry, r| {
+        if cancel.load(Ordering::SeqCst) {
+            failure = Some(BuildFetchError::Cancelled);
+            return Ok(EntryDecision::Stop);
+        }
+        if entry.is_anti_item {
+            return Ok(EntryDecision::Continue);
+        }
+        count += 1;
+        if count > MAX_RELEASE_ENTRIES {
+            failure = Some(BuildFetchError::Io(format!(
+                "release archive exceeds max entry count ({MAX_RELEASE_ENTRIES})"
+            )));
+            return Ok(EntryDecision::Stop);
+        }
+        let Some(rel) = is_safe_archive_rel(&entry.name) else {
+            failure = Some(BuildFetchError::Io(format!(
+                "unsafe path in release 7z: {}",
+                entry.name
+            )));
+            return Ok(EntryDecision::Stop);
+        };
+        let out_path = dest_dir.join(rel);
+        if entry.is_directory {
+            if let Err(e) = std::fs::create_dir_all(&out_path) {
+                failure = Some(BuildFetchError::Io(e.to_string()));
+                return Ok(EntryDecision::Stop);
+            }
+            return Ok(EntryDecision::Continue);
+        }
+        total_bytes = total_bytes.saturating_add(entry.size);
+        if total_bytes > MAX_RELEASE_UNCOMPRESSED_BYTES {
+            failure = Some(BuildFetchError::Io(
+                "release archive exceeds 4 GiB uncompressed limit".to_string(),
+            ));
+            return Ok(EntryDecision::Stop);
+        }
+        if let Some(parent) = out_path.parent() {
+            if let Err(e) = std::fs::create_dir_all(parent) {
+                failure = Some(BuildFetchError::Io(e.to_string()));
+                return Ok(EntryDecision::Stop);
+            }
+        }
+        match std::fs::File::create(&out_path).and_then(|mut out| std::io::copy(r, &mut out)) {
+            Ok(_) => Ok(EntryDecision::Continue),
+            Err(e) => {
+                failure = Some(BuildFetchError::Io(format!("extracting {}: {e}", entry.name)));
+                Ok(EntryDecision::Stop)
+            }
+        }
+    });
+    if let Some(err) = failure {
+        return Err(err);
+    }
+    res.map_err(|e| BuildFetchError::Io(format!("7z error: {e}")))?;
+    Ok(())
+}
+
+enum ReleaseOutcome {
+    Ready(PathBuf),
+    Fallback(String),
+    Fatal(BuildFetchError),
+}
+
+fn format_mb(bytes: u64) -> String {
+    format!("{:.1}", bytes as f64 / (1024.0 * 1024.0))
+}
+
+fn download_and_verify_asset(
+    asset: &ReleaseAsset,
+    temp_path: &Path,
+    cancel: &AtomicBool,
+    on_line: &mut dyn FnMut(String),
+) -> Result<String, BuildFetchError> {
+    if cancel.load(Ordering::SeqCst) {
+        return Err(BuildFetchError::Cancelled);
+    }
+    let agent = release_http_agent();
+    let resp = agent
+        .get(&asset.download_url)
+        .set("User-Agent", "activity-workbench")
+        .call()
+        .map_err(|e| match e {
+            ureq::Error::Status(status, _) => {
+                BuildFetchError::Network(format!("HTTP {status} downloading {}", asset.name))
+            }
+            ureq::Error::Transport(t) => BuildFetchError::Network(t.to_string()),
+        })?;
+    let total_bytes = resp
+        .header("content-length")
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(asset.size);
+    if let Some(parent) = temp_path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| BuildFetchError::Io(e.to_string()))?;
+    }
+    let mut reader = resp.into_reader();
+    let mut file =
+        std::fs::File::create(temp_path).map_err(|e| BuildFetchError::Io(e.to_string()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut done: u64 = 0;
+    let mut last_report_bytes: u64 = 0;
+    let mut last_report_time = Instant::now();
+    on_line(if total_bytes > 0 {
+        format!(
+            "download: {} — 0.0 / {} MB (0%)",
+            asset.name,
+            format_mb(total_bytes)
+        )
+    } else {
+        format!("download: {} — 0.0 MB", asset.name)
+    });
+    loop {
+        if cancel.load(Ordering::SeqCst) {
+            drop(file);
+            let _ = std::fs::remove_file(temp_path);
+            return Err(BuildFetchError::Cancelled);
+        }
+        let n = match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) => {
+                drop(file);
+                let _ = std::fs::remove_file(temp_path);
+                return Err(BuildFetchError::Network(format!(
+                    "download interrupted for {}: {e}",
+                    asset.name
+                )));
+            }
+        };
+        use std::io::Write;
+        if let Err(e) = file.write_all(&buf[..n]) {
+            drop(file);
+            let _ = std::fs::remove_file(temp_path);
+            return Err(BuildFetchError::Io(e.to_string()));
+        }
+        hasher.update(&buf[..n]);
+        done += n as u64;
+        if done.saturating_sub(last_report_bytes) >= DOWNLOAD_PROGRESS_BYTES
+            || last_report_time.elapsed() >= Duration::from_millis(500)
+        {
+            last_report_bytes = done;
+            last_report_time = Instant::now();
+            on_line(if total_bytes > 0 {
+                let pct = ((done as f64 / total_bytes as f64) * 100.0).min(100.0) as u32;
+                format!(
+                    "download: {} — {} / {} MB ({pct}%)",
+                    asset.name,
+                    format_mb(done),
+                    format_mb(total_bytes)
+                )
+            } else {
+                format!("download: {} — {} MB", asset.name, format_mb(done))
+            });
+        }
+    }
+    drop(file);
+    let actual = hex::encode(hasher.finalize());
+    if let Some(expected) = &asset.sha256 {
+        if !actual.eq_ignore_ascii_case(expected) {
+            let _ = std::fs::remove_file(temp_path);
+            return Err(BuildFetchError::Io(format!(
+                "SHA-256 mismatch for {} (expected {expected}, got {actual})",
+                asset.name
+            )));
+        }
+        on_line(format!("verify: {} SHA-256 ok ({actual})", asset.name));
+    } else {
+        on_line(format!("download: {} complete ({} MB, sha256 {actual})", asset.name, format_mb(done)));
+    }
+    Ok(actual)
+}
+
+fn try_prepare_release(
+    src: &ReleaseSource,
+    target: &BuildTarget,
+    dir: &Path,
+    cancel: &AtomicBool,
+    on_line: &mut dyn FnMut(String),
+) -> ReleaseOutcome {
+    let is_direct = matches!(src, ReleaseSource::DirectAsset { .. });
+    let (resolved_tag, asset) = match src {
+        ReleaseSource::DirectAsset { url, filename, tag } => (
+            tag.clone().or_else(|| target.version.clone()),
+            ReleaseAsset {
+                name: filename.clone(),
+                download_url: url.clone(),
+                size: 0,
+                sha256: None,
+            },
+        ),
+        ReleaseSource::GitHubTag { owner, repo, tag } => {
+            let api = format!("https://api.github.com/repos/{owner}/{repo}/releases/tags/{tag}");
+            on_line(format!("release: checking {owner}/{repo} tag {tag}"));
+            match fetch_release_json(&api, true) {
+                Ok(rel) => match pick_best_release_asset(&rel.assets).cloned() {
+                    Some(a) => (rel.tag.or_else(|| Some(tag.clone())), a),
+                    None => {
+                        return ReleaseOutcome::Fallback(
+                            "no usable Windows x64 binary asset found on release".to_string(),
+                        )
+                    }
+                },
+                Err(e) => return ReleaseOutcome::Fallback(e),
+            }
+        }
+        ReleaseSource::GitHubLatest { owner, repo } => {
+            let api = format!("https://api.github.com/repos/{owner}/{repo}/releases/latest");
+            on_line(format!("release: checking latest release for {owner}/{repo}"));
+            match fetch_release_json(&api, true) {
+                Ok(rel) => match pick_best_release_asset(&rel.assets).cloned() {
+                    Some(a) => (rel.tag, a),
+                    None => {
+                        return ReleaseOutcome::Fallback(
+                            "no usable Windows x64 binary asset found on latest release".to_string(),
+                        )
+                    }
+                },
+                Err(e) => return ReleaseOutcome::Fallback(e),
+            }
+        }
+        ReleaseSource::ForgeTag {
+            origin,
+            owner,
+            repo,
+            tag,
+        } => {
+            let api = format!("{origin}/api/v1/repos/{owner}/{repo}/releases/tags/{tag}");
+            on_line(format!("release: checking {owner}/{repo} tag {tag}"));
+            match fetch_release_json(&api, false) {
+                Ok(rel) => match pick_best_release_asset(&rel.assets).cloned() {
+                    Some(a) => (rel.tag.or_else(|| Some(tag.clone())), a),
+                    None => {
+                        return ReleaseOutcome::Fallback(
+                            "no usable Windows x64 binary asset found on release".to_string(),
+                        )
+                    }
+                },
+                Err(e) => return ReleaseOutcome::Fallback(e),
+            }
+        }
+        ReleaseSource::ForgeLatest {
+            origin,
+            owner,
+            repo,
+        } => {
+            let api = format!("{origin}/api/v1/repos/{owner}/{repo}/releases/latest");
+            on_line(format!("release: checking latest release for {owner}/{repo}"));
+            match fetch_release_json(&api, false) {
+                Ok(rel) => match pick_best_release_asset(&rel.assets).cloned() {
+                    Some(a) => (rel.tag, a),
+                    None => {
+                        return ReleaseOutcome::Fallback(
+                            "no usable Windows x64 binary asset found on latest release".to_string(),
+                        )
+                    }
+                },
+                Err(e) => return ReleaseOutcome::Fallback(e),
+            }
+        }
+    };
+
+    if let Err(e) = std::fs::create_dir_all(dir) {
+        return ReleaseOutcome::Fatal(BuildFetchError::Io(e.to_string()));
+    }
+    let temp_name = format!(".download-{}", sanitize_slug(&asset.name));
+    let temp_path = dir.join(temp_name);
+    let _ = std::fs::remove_file(&temp_path);
+
+    if let Err(e) = download_and_verify_asset(&asset, &temp_path, cancel, on_line) {
+        let _ = std::fs::remove_file(&temp_path);
+        // Never silently fall back on cancel or SHA-256 mismatch.
+        if matches!(e, BuildFetchError::Cancelled)
+            || e.to_string().contains("SHA-256 mismatch")
+            || is_direct
+        {
+            return ReleaseOutcome::Fatal(e);
+        }
+        return ReleaseOutcome::Fallback(e.to_string());
+    }
+
+    let lower = asset.name.to_ascii_lowercase();
+    on_line(format!("extract: {}", asset.name));
+    let extract_res = if lower.ends_with(".zip") {
+        extract_release_zip(&temp_path, dir, cancel)
+    } else if lower.ends_with(".7z") {
+        extract_release_7z(&temp_path, dir, cancel)
+    } else if lower.ends_with(".exe") {
+        let dest_exe = dir.join(&asset.name);
+        std::fs::copy(&temp_path, &dest_exe)
+            .map(|_| ())
+            .map_err(|e| BuildFetchError::Io(e.to_string()))
+    } else {
+        Err(BuildFetchError::Io(format!(
+            "unsupported release asset format: {}",
+            asset.name
+        )))
+    };
+    let _ = std::fs::remove_file(&temp_path);
+    if let Err(e) = extract_res {
+        return ReleaseOutcome::Fatal(e);
+    }
+
+    let candidates: Vec<PathBuf> = walk_files(dir, 4)
+        .into_iter()
+        .filter(|p| is_exe_candidate(p))
+        .collect();
+    let mut effective_target = target.clone();
+    if effective_target.version.is_none() {
+        effective_target.version = resolved_tag.clone();
+    }
+    let Some(exe) = pick_best_exe(&candidates, &effective_target) else {
+        return if is_direct {
+            ReleaseOutcome::Fatal(BuildFetchError::ExeNotFound(dir.to_path_buf()))
+        } else {
+            ReleaseOutcome::Fallback(format!(
+                "downloaded {} but found no usable game exe under {}",
+                asset.name,
+                dir.display()
+            ))
+        };
+    };
+    on_line(format!("release: exe ready: {}", exe.display()));
+    write_ready_marker(dir, &effective_target, &exe, "release", on_line);
+    ReleaseOutcome::Ready(exe)
+}
+
 /// Clone (or update) `target`'s repo under
 /// `<base_dir>/builds/<slug>/`, check out its pinned tag/commit,
 /// compile it, and return the absolute exe path.
 ///
-/// Reuse first: when `rebuild` is false and a prior compile left a
-/// matching `build_ready.json` whose exe still exists, that exe is
-/// returned without touching git or a compiler. Output lines from
-/// every subprocess are streamed to `on_line` as they arrive.
+/// When `target.repo_url` points at a GitHub/Gitea/Forgejo release page (or
+/// direct `/releases/download/...` asset), Workbench downloads and verifies a
+/// prebuilt Windows x64 asset first, falling back to git clone + compile only
+/// if the release API is unavailable or has no suitable binary (never on cancel
+/// or SHA-256 mismatch).
 pub fn prepare_build(
     target: &BuildTarget,
     base_dir: &Path,
@@ -1602,8 +2650,24 @@ pub fn prepare_build(
     runner: &mut dyn CommandRunner,
     on_line: &mut dyn FnMut(String),
 ) -> Result<PathBuf, BuildFetchError> {
+    let cancel = AtomicBool::new(false);
+    prepare_build_cancellable(target, base_dir, rebuild, runner, &cancel, None, on_line)
+}
+
+/// Cancellable variant of [`prepare_build`]. Stores any active child PID in
+/// `active_pid` so callers can terminate long-running subprocess trees immediately.
+pub fn prepare_build_cancellable(
+    target: &BuildTarget,
+    base_dir: &Path,
+    rebuild: bool,
+    runner: &mut dyn CommandRunner,
+    cancel: &AtomicBool,
+    active_pid: Option<&Mutex<Option<u32>>>,
+    on_line: &mut dyn FnMut(String),
+) -> Result<PathBuf, BuildFetchError> {
     let repo_url = validate_repo_url(&target.repo_url)?;
-    if is_obvious_download_url(&repo_url) {
+    let release_source = parse_release_source(&repo_url);
+    if release_source.is_none() && is_obvious_download_url(&repo_url) {
         return Err(BuildFetchError::NotGitUrl(format!(
             "repo_url {} looks like a download link, not a git repository; \
              Clone & build needs a git repo URL (GitHub/Gitea/…). \
@@ -1621,6 +2685,21 @@ pub fn prepare_build(
             return Ok(exe);
         }
     }
+    if cancel.load(Ordering::SeqCst) {
+        return Err(BuildFetchError::Cancelled);
+    }
+    if let Some(src) = &release_source {
+        match try_prepare_release(src, target, &dir, cancel, on_line) {
+            ReleaseOutcome::Ready(exe) => return Ok(exe),
+            ReleaseOutcome::Fatal(err) => return Err(err),
+            ReleaseOutcome::Fallback(reason) => {
+                on_line(format!("release: {reason}; falling back to git clone & compile"));
+            }
+        }
+    }
+    if cancel.load(Ordering::SeqCst) {
+        return Err(BuildFetchError::Cancelled);
+    }
     if !runner.which("git") {
         return Err(BuildFetchError::ToolMissing(tool_missing_message("git")));
     }
@@ -1634,12 +2713,13 @@ pub fn prepare_build(
             dir.display()
         ));
         let dir_s = dir.to_string_lossy().into_owned();
-        let args: Vec<String> = ["-C", &dir_s, "fetch", "--all", "--tags", "--prune"]
+        let args: Vec<String> = ["-C", &dir_s, "fetch", "--progress", "--all", "--tags", "--prune"]
             .iter()
             .map(|s| s.to_string())
             .collect();
-        match run_step(runner, "git", &args, None, target, on_line) {
+        match run_step_cancellable(runner, "git", &args, None, target, cancel, active_pid, on_line) {
             Ok(r) if r.success => {}
+            Err(BuildFetchError::Cancelled) => return Err(BuildFetchError::Cancelled),
             Ok(r) => on_line(format!(
                 "warning: git fetch failed (exit {:?}); continuing with the local clone{}",
                 r.exit_code,
@@ -1662,10 +2742,11 @@ pub fn prepare_build(
             "clone".to_string(),
             "--depth".to_string(),
             "1".to_string(),
+            "--progress".to_string(),
             clone_url,
             dir.to_string_lossy().into_owned(),
         ];
-        run_ok(runner, "git", &args, None, target, on_line)?;
+        run_ok_cancellable(runner, "git", &args, None, target, cancel, active_pid, on_line)?;
     }
 
     let checkout_target = target
@@ -1674,7 +2755,10 @@ pub fn prepare_build(
         .filter(|s| !s.trim().is_empty())
         .or_else(|| target.version.clone().filter(|s| !s.trim().is_empty()));
     if let Some(ref_name) = checkout_target {
-        checkout_ref(runner, &dir, &ref_name, target, on_line)?;
+        checkout_ref(runner, &dir, &ref_name, target, cancel, active_pid, on_line)?;
+    }
+    if cancel.load(Ordering::SeqCst) {
+        return Err(BuildFetchError::Cancelled);
     }
 
     let (system, build_root) = detect_build_system_with_root(&dir)?;
@@ -2441,6 +3525,223 @@ mod tests {
         for good in ["tequila", "vodka", "jaxe", "vesper", "leonida", "xel", "oceandrive"] {
             assert!(!is_excluded_exe_stem(good), "{good}");
         }
+    }
+
+    #[test]
+    fn system_runner_streams_stderr_while_stdout_open() {
+        let mut runner = SystemCommandRunner::new();
+        let py = if runner.which("python") {
+            Some("python")
+        } else if runner.which("python3") {
+            Some("python3")
+        } else {
+            None
+        };
+        let Some(py) = py else {
+            return;
+        };
+        let script = "import sys,time; sys.stderr.write('progress 42%\\rprogress 100%\\n'); sys.stderr.flush(); time.sleep(0.35); sys.stdout.write('done\\n'); sys.stdout.flush()";
+        let start = Instant::now();
+        let mut seen: Vec<(String, Duration)> = Vec::new();
+        let res = runner
+            .run(py, &["-c", script], None, &mut |line| {
+                seen.push((line, start.elapsed()));
+            })
+            .unwrap();
+        assert!(res.success);
+        let err_time = seen
+            .iter()
+            .find(|(l, _)| l.contains("progress 42%"))
+            .map(|(_, t)| *t)
+            .expect("missing split stderr progress line");
+        let out_time = seen
+            .iter()
+            .find(|(l, _)| l == "done")
+            .map(|(_, t)| *t)
+            .expect("missing stdout done line");
+        assert!(
+            err_time < out_time && out_time.saturating_sub(err_time) >= Duration::from_millis(150),
+            "stderr should stream before stdout closes: seen={seen:?}"
+        );
+    }
+
+    #[test]
+    fn parse_release_source_and_from_user_url() {
+        assert_eq!(
+            parse_release_source("https://github.com/cixxwastaken/larp-rtx/releases/tag/v0.4.1"),
+            Some(ReleaseSource::GitHubTag {
+                owner: "cixxwastaken".into(),
+                repo: "larp-rtx".into(),
+                tag: "v0.4.1".into(),
+            })
+        );
+        assert_eq!(
+            parse_release_source("https://github.com/cixxwastaken/larp-rtx/releases/latest"),
+            Some(ReleaseSource::GitHubLatest {
+                owner: "cixxwastaken".into(),
+                repo: "larp-rtx".into(),
+            })
+        );
+        assert_eq!(
+            parse_release_source("https://github.com/cixxwastaken/larp-rtx/releases"),
+            Some(ReleaseSource::GitHubLatest {
+                owner: "cixxwastaken".into(),
+                repo: "larp-rtx".into(),
+            })
+        );
+        assert_eq!(
+            parse_release_source("https://github.com/org/port/releases/download/v1.0/port-win.zip"),
+            Some(ReleaseSource::DirectAsset {
+                url: "https://github.com/org/port/releases/download/v1.0/port-win.zip".into(),
+                filename: "port-win.zip".into(),
+                tag: Some("v1.0".into()),
+            })
+        );
+        assert_eq!(
+            parse_release_source("https://git.leonida.now/leonida/mandy/releases"),
+            Some(ReleaseSource::ForgeLatest {
+                origin: "https://git.leonida.now".into(),
+                owner: "leonida".into(),
+                repo: "mandy".into(),
+            })
+        );
+
+        let t = BuildTarget::from_user_url(
+            "https://github.com/cixxwastaken/larp-rtx/releases/tag/v0.4.1",
+        );
+        assert_eq!(t.name, "cixxwastaken/larp-rtx");
+        assert_eq!(t.version.as_deref(), Some("v0.4.1"));
+        assert_eq!(t.commit, None);
+        assert_eq!(build_slug(&t), "cixxwastaken-larp-rtx-v0.4.1");
+
+        let direct = BuildTarget::from_user_url(
+            "https://github.com/org/port/releases/download/v1.2/port-win.zip",
+        );
+        assert_eq!(direct.name, "org/port");
+        assert_eq!(direct.version.as_deref(), Some("v1.2"));
+        assert_eq!(build_slug(&direct), "org-port-v1.2");
+
+        let tree = BuildTarget::from_user_url("https://github.com/org/port/tree/dev");
+        assert_eq!(tree.name, "org/port");
+        assert_eq!(tree.version.as_deref(), Some("dev"));
+        assert_eq!(tree.commit, None);
+
+        let sha = "abcdef1234567890abcdef1234567890abcdef12";
+        let commit_t = BuildTarget::from_user_url(&format!(
+            "https://github.com/org/port/commit/{sha}"
+        ));
+        assert_eq!(commit_t.name, "org/port");
+        assert_eq!(commit_t.commit.as_deref(), Some(sha));
+    }
+
+    #[test]
+    fn pick_best_release_asset_prefers_full_windows_zip_over_update_and_other_os() {
+        let assets = vec![
+            ReleaseAsset {
+                name: "larp-rtx-v0.4.1-linux.tar.gz".into(),
+                download_url: "https://example/linux.tar.gz".into(),
+                size: 90_000_000,
+                sha256: None,
+            },
+            ReleaseAsset {
+                name: "larp-rtx-v0.4.1-macos-arm64.zip".into(),
+                download_url: "https://example/mac.zip".into(),
+                size: 90_000_000,
+                sha256: None,
+            },
+            ReleaseAsset {
+                name: "larp-rtx-v0.4.1-windows-UPDATE.zip".into(),
+                download_url: "https://example/update.zip".into(),
+                size: 21_872_011,
+                sha256: None,
+            },
+            ReleaseAsset {
+                name: "larp-rtx-v0.4.1-windows-FULL.zip".into(),
+                download_url: "https://example/full.zip".into(),
+                size: 112_774_485,
+                sha256: None,
+            },
+            ReleaseAsset {
+                name: "larp-rtx-v0.4.1-windows-FULL.zip.sha256".into(),
+                download_url: "https://example/full.zip.sha256".into(),
+                size: 90,
+                sha256: None,
+            },
+            ReleaseAsset {
+                name: "larp-rtx-source.zip".into(),
+                download_url: "https://example/src.zip".into(),
+                size: 15_000_000,
+                sha256: None,
+            },
+        ];
+        let picked = pick_best_release_asset(&assets).unwrap();
+        assert_eq!(picked.name, "larp-rtx-v0.4.1-windows-FULL.zip");
+    }
+
+    #[test]
+    fn is_cloneable_site_url_allows_git_and_releases_rejects_gofile_fluxer_radicle() {
+        assert!(is_cloneable_site_url("https://github.com/cixxwastaken/larp-rtx"));
+        assert!(is_cloneable_site_url(
+            "https://github.com/cixxwastaken/larp-rtx/releases/tag/v0.4.1"
+        ));
+        assert!(is_cloneable_site_url(
+            "https://git.leonida.now/leonida/mandy/releases"
+        ));
+        assert!(is_cloneable_site_url("https://oceanport.site/SpaYco/OceanDrive"));
+        assert!(is_cloneable_site_url("https://gitgud.io/Jrjy3/ReVIve"));
+        assert!(is_cloneable_site_url(
+            "https://github.com/org/port/releases/download/v1.0/port-win.zip"
+        ));
+        assert!(!is_cloneable_site_url("https://gofile.io/d/xcniqJn7"));
+        assert!(!is_cloneable_site_url(
+            "https://fluxerusercontent.com/attachments/1/2/src.zip"
+        ));
+        assert!(!is_cloneable_site_url(
+            "https://iris.radicle.network/z2tadPKSM3uTodtWFW6Fxwco7aksS"
+        ));
+        assert!(!is_cloneable_site_url("https://example.com/archive.zip"));
+    }
+
+    #[test]
+    fn extract_release_zip_rejects_zip_slip_and_picks_game_exe() {
+        use std::io::Write;
+        let tmp = tempfile::tempdir().unwrap();
+        let good_zip = tmp.path().join("good.zip");
+        {
+            let f = std::fs::File::create(&good_zip).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("pkg/larp-rtx-launcher.exe", opts).unwrap();
+            zw.write_all(b"launcher").unwrap();
+            zw.start_file("pkg/larp-rtx.exe", opts).unwrap();
+            zw.write_all(b"game").unwrap();
+            zw.finish().unwrap();
+        }
+        let dest = tmp.path().join("out");
+        let cancel = AtomicBool::new(false);
+        extract_release_zip(&good_zip, &dest, &cancel).unwrap();
+        let cands: Vec<PathBuf> = walk_files(&dest, 4)
+            .into_iter()
+            .filter(|p| is_exe_candidate(p))
+            .collect();
+        let target = BuildTarget::from_user_url(
+            "https://github.com/cixxwastaken/larp-rtx/releases/tag/v0.4.1",
+        );
+        let picked = pick_best_exe(&cands, &target).unwrap();
+        assert_eq!(picked.file_name().unwrap(), "larp-rtx.exe");
+
+        let bad_zip = tmp.path().join("bad.zip");
+        {
+            let f = std::fs::File::create(&bad_zip).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("../escape.exe", opts).unwrap();
+            zw.write_all(b"evil").unwrap();
+            zw.finish().unwrap();
+        }
+        let bad_dest = tmp.path().join("bad_out");
+        let err = extract_release_zip(&bad_zip, &bad_dest, &cancel).unwrap_err();
+        assert!(err.to_string().contains("unsafe path"), "got {err}");
     }
 
     #[test]

@@ -20,13 +20,15 @@ use std::collections::{BTreeSet, VecDeque};
 use std::io::{BufRead, BufReader, Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Once, OnceLock};
 
 use iced::widget::{checkbox, column, container, pick_list, row, scrollable, space, text, toggler};
 use iced::{time, Color, Element, Font, Length, Subscription, Task, Theme};
 use workbench_core::build_fetch::{
-    build_target_for_spec, fetch_site_builds, prepare_build, ready_exe_for_target,
-    site_build_for_repo_url, site_build_label, BuildTarget, SiteBuild, SystemCommandRunner,
+    build_target_for_spec, fetch_site_builds, is_cloneable_site_url, kill_process_tree,
+    parse_release_source, prepare_build_cancellable, ready_exe_for_target, site_build_for_repo_url,
+    site_build_label, BuildTarget, SiteBuild, SystemCommandRunner,
 };
 use workbench_core::claims::{expand_assignments, RunSpec};
 use workbench_core::client::{ActivityClient, AssignmentsResponse, HealthResponse, PairResponse};
@@ -164,6 +166,7 @@ enum Message {
     CloneAndBuildClicked,
     CustomRepoUrlChanged(String),
     CloneCustomRepoClicked,
+    CancelBuildFetch,
     RefreshDrafts,
     RefreshDirtyRuns,
     RefreshGateRuns,
@@ -1335,22 +1338,24 @@ fn file_drop_filter(
     }
 }
 
-/// Site builds the manual picker may offer: verified, not removed,
-/// and carrying a repo URL to clone. (Claim-driven builds use the
-/// claim's own repo_url and are not limited to this list.)
+/// Site builds the manual picker may offer: every non-removed build with a
+/// fetchable git or release URL (verified first in site rank order, followed
+/// by unverified labeled `[unverified]`). File-host links (`gofile`, `fluxer`)
+/// and Radicle web links are excluded.
 fn buildable_site_builds(site_builds: &[SiteBuild]) -> Vec<SiteBuild> {
-    site_builds
+    let mut kept: Vec<SiteBuild> = site_builds
         .iter()
         .filter(|b| {
-            b.verified
-                && !b.removed
+            !b.removed
                 && b.repo_url
                     .as_deref()
-                    .map(|u| !u.trim().is_empty())
+                    .map(is_cloneable_site_url)
                     .unwrap_or(false)
         })
         .cloned()
-        .collect()
+        .collect();
+    kept.sort_by_key(|b| !b.verified);
+    kept
 }
 
 /// One-line, length-capped status text (build errors carry a whole
@@ -1481,6 +1486,8 @@ struct AppState {
     /// `Settings::app_data_dir()`; tests point it at a temp dir.
     builds_base_dir: PathBuf,
     build_log_buffer: Arc<Mutex<VecDeque<String>>>,
+    build_cancel: Arc<AtomicBool>,
+    build_pid: Arc<Mutex<Option<u32>>>,
     camera: camera::CameraState,
     fairbench_exe: String,
     fairbench_console: String,
@@ -1568,6 +1575,8 @@ impl AppState {
             build_last_line: None,
             builds_base_dir: Settings::app_data_dir(),
             build_log_buffer: Arc::new(Mutex::new(VecDeque::new())),
+            build_cancel: Arc::new(AtomicBool::new(false)),
+            build_pid: Arc::new(Mutex::new(None)),
             camera: camera::CameraState::default(),
             fairbench_exe: String::new(),
             fairbench_console: "S".to_string(),
@@ -2158,18 +2167,32 @@ impl AppState {
         if let Ok(mut buf) = self.build_log_buffer.lock() {
             buf.clear();
         }
+        self.build_cancel = Arc::new(AtomicBool::new(false));
+        if let Ok(mut pid) = self.build_pid.lock() {
+            *pid = None;
+        }
         self.fairbench_exe.clear();
         self.build_last_line = None;
         self.build_status = status.clone();
         self.active_ops.insert("fetch-build".to_string());
         self.log(ToastKind::Info, status);
         let buffer = self.build_log_buffer.clone();
+        let cancel = self.build_cancel.clone();
+        let pid_slot = self.build_pid.clone();
         Task::perform(
             blocking(move || {
                 let mut runner = SystemCommandRunner::new();
                 let mut on_line = |line: String| push_shared_line(&buffer, line);
-                prepare_build(&target, &base_dir, false, &mut runner, &mut on_line)
-                    .map_err(|e| e.to_string())
+                prepare_build_cancellable(
+                    &target,
+                    &base_dir,
+                    false,
+                    &mut runner,
+                    &cancel,
+                    Some(&pid_slot),
+                    &mut on_line,
+                )
+                .map_err(|e| e.to_string())
             }),
             Message::BuildFetchFinished,
         )
@@ -2243,29 +2266,20 @@ impl AppState {
         self.start_build_fetch(target, "cloning…".to_string())
     }
 
-    /// Standalone "Clone URL" for a user-supplied public git repository.
+    /// Standalone "Clone URL" for a user-supplied public git repo or release URL.
     fn clone_custom_repo_task(&mut self) -> Task<Message> {
         let trimmed = self.custom_repo_url.trim().to_string();
         if trimmed.is_empty() {
-            self.log(ToastKind::Warning, "enter a git repository URL first");
+            self.log(ToastKind::Warning, "enter a git repository or release URL first");
             return Task::none();
         }
-        let no_slash = trimmed.trim_end_matches('/');
-        let tail = no_slash.rsplit('/').next().unwrap_or(no_slash);
-        let name = tail.strip_suffix(".git").unwrap_or(tail).trim();
-        let name = if name.is_empty() {
-            trimmed.clone()
+        let target = BuildTarget::from_user_url(&trimmed);
+        let status = if parse_release_source(&trimmed).is_some() {
+            "fetching release…".to_string()
         } else {
-            name.to_string()
+            "cloning custom repo…".to_string()
         };
-        let target = BuildTarget {
-            site_id: None,
-            name,
-            repo_url: trimmed,
-            version: None,
-            commit: None,
-        };
-        self.start_build_fetch(target, "cloning custom repo…".to_string())
+        self.start_build_fetch(target, status)
     }
 
     fn can_unlink(&self) -> bool {
@@ -3102,7 +3116,7 @@ impl AppState {
                         self.log(
                             ToastKind::Info,
                             format!(
-                                "loaded {} site build(s) ({} verified & cloneable)",
+                                "loaded {} site build(s) ({} ready to fetch)",
                                 self.site_builds.len(),
                                 buildable_count
                             ),
@@ -3401,6 +3415,19 @@ impl AppState {
                 Task::none()
             }
             Message::CloneCustomRepoClicked => self.clone_custom_repo_task(),
+            Message::CancelBuildFetch => {
+                if self.active_ops.contains("fetch-build") {
+                    self.build_cancel.store(true, Ordering::SeqCst);
+                    self.build_status = "cancelling build…".to_string();
+                    if let Ok(guard) = self.build_pid.lock() {
+                        if let Some(pid) = *guard {
+                            kill_process_tree(pid);
+                        }
+                    }
+                    self.log(ToastKind::Info, "Cancelling build…");
+                }
+                Task::none()
+            }
             Message::RefreshDrafts => self.refresh_drafts_task(),
             Message::RefreshDirtyRuns => self.refresh_dirty_task(),
             Message::RefreshGateRuns => self.refresh_gate_runs_task(),
@@ -3936,7 +3963,16 @@ impl AppState {
                     .on_press(Message::AbortFairBench),
             );
         } else if build_running {
-            actions = actions.push(text("Preparing the build...").color(appearance::MUTED));
+            actions = actions.push(
+                row![
+                    text("Preparing the build...").color(appearance::MUTED),
+                    button("Cancel")
+                        .style(iced::widget::button::danger)
+                        .on_press(Message::CancelBuildFetch),
+                ]
+                .spacing(10)
+                .align_y(iced::Alignment::Center),
+            );
         } else if let Some(issue) = self.manual_issue() {
             actions = actions.push(text(issue).size(15).color(appearance::AMBER));
         }
@@ -3949,7 +3985,7 @@ impl AppState {
                     self.selected_site_build_label.as_ref(),
                     Message::SiteBuildSelected,
                 )
-                .placeholder("Choose a verified build")
+                .placeholder("Choose a site build")
                 .style(|theme, status| {
                     let mut s = iced::widget::pick_list::default(theme, status);
                     s.placeholder_color = appearance::MUTED;
@@ -3969,7 +4005,7 @@ impl AppState {
             row![
                 text("Git URL"),
                 text_input(
-                    "https://github.com/owner/repo (optional standalone clone)",
+                    "https://github.com/owner/repo or .../releases/tag/v1.0",
                     &self.custom_repo_url,
                 )
                 .on_input(Message::CustomRepoUrlChanged)
@@ -5764,6 +5800,13 @@ mod tests {
         removed.removed = true;
         let builds = vec![
             ui_site_build(
+                "larp-rtx",
+                Some("https://github.com/cixxwastaken/larp-rtx"),
+                false,
+                Some("v0.3.2"),
+                None,
+            ),
+            ui_site_build(
                 "mothercore",
                 Some("https://github.com/motherforge/mothercore"),
                 true,
@@ -5771,18 +5814,35 @@ mod tests {
                 Some("f0e9a92"),
             ),
             ui_site_build(
-                "larp-rtx",
-                Some("https://github.com/cixxwastaken/larp-rtx"),
+                "gimzzy",
+                Some("https://gofile.io/d/xcniqJn7"),
                 false,
-                Some("v0.3.2"),
+                None,
+                None,
+            ),
+            ui_site_build(
+                "cnf",
+                Some("https://fluxerusercontent.com/attachments/1/2/src.zip"),
+                false,
+                None,
+                None,
+            ),
+            ui_site_build(
+                "mythical",
+                Some("https://iris.radicle.network/z2tadPKSM3uTodtWFW6Fxwco7aksS"),
+                false,
+                None,
                 None,
             ),
             removed,
             ui_site_build("whiplash", None, true, None, None),
         ];
         let kept = buildable_site_builds(&builds);
-        assert_eq!(kept.len(), 1);
+        assert_eq!(kept.len(), 2);
         assert_eq!(kept[0].id, "mothercore");
+        assert_eq!(site_build_label(&kept[0]), "#mothercore (v0.3.6)");
+        assert_eq!(kept[1].id, "larp-rtx");
+        assert_eq!(site_build_label(&kept[1]), "#larp-rtx (v0.3.2) [unverified]");
         assert_eq!(
             truncate_status_line("error: first\nsecond line", 120),
             "error: first"

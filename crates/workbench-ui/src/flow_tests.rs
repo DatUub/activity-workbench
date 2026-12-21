@@ -884,3 +884,25 @@ fn standalone_mode_without_discord_bot_enables_downloads_clones_and_shows_local_
     assert_eq!(app.input_path, zip);
     assert!(app.queue.list().is_empty());
 }
+
+#[test]
+fn release_url_fetches_standalone_and_cancel_sets_flag() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = state(dir.path());
+    app.settings.download_tools = true;
+    app.settings.transparency_accepted = true;
+    assert!(!app.settings.connect_activity);
+
+    let _ = app.update(Message::CustomRepoUrlChanged(
+        "https://github.com/cixxwastaken/larp-rtx/releases/tag/v0.4.1".into(),
+    ));
+    let _ = app.update(Message::CloneCustomRepoClicked);
+    assert!(app.active_ops.contains("fetch-build"));
+    assert_eq!(app.build_status, "fetching release…");
+    assert!(!app.build_cancel.load(std::sync::atomic::Ordering::SeqCst));
+
+    let _ = app.update(Message::CancelBuildFetch);
+    assert!(app.build_cancel.load(std::sync::atomic::Ordering::SeqCst));
+    assert_eq!(app.build_status, "cancelling build…");
+    app.active_ops.remove("fetch-build");
+}
