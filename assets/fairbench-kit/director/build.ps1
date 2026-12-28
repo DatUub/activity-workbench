@@ -1,4 +1,5 @@
-﻿# SPDX-License-Identifier: GPL-3.0-or-later
+﻿# SPDX-License-Identifier: GPL-3.0-only
+# Copyright (C) 2026 ERROR890 (origin: ScikuVRC/luna-benchmark-studio); modifications Copyright (C) 2026 DatUub
 param([string]$Out = (Join-Path (Split-Path -Parent $PSScriptRoot) 'tools\fairbench_director.dll'))
 $ErrorActionPreference = 'Stop'
 $vcvars = $null

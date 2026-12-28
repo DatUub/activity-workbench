@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 ERROR890 (origin: ScikuVRC/luna-benchmark-studio); modifications Copyright (C) 2026 DatUub
 // FairBench Director companion DLL.
 // Injected into the target game process; exposes a named-pipe controller on
 // \\.\pipe\fairbench_director. It never hooks D3D12 or DXGI. Camera/scene

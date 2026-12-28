@@ -5,7 +5,8 @@
   Zero external capture utility, zero background load gate, zero admin needed.
   Compatible with Windows PowerShell 5.1 and PowerShell 7 (ASCII only).
 #>
-# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-License-Identifier: GPL-3.0-only
+# Copyright (C) 2026 ERROR890 (origin: ScikuVRC/luna-benchmark-studio); modifications Copyright (C) 2026 DatUub
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$ExePath,

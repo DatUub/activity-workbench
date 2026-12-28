@@ -311,19 +311,33 @@ delete), and `failed_runs/`.
 
 ## License
 
-This program is free software: you can redistribute it and/or modify it
-under the terms of the GNU General Public License as published by the Free
-Software Foundation, either version 3 of the License, or (at your option)
-any later version. See [`LICENSE`](LICENSE) for the full text and
-[`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) for the bundled
-third-party inventory (Rust crates and the MIT-licensed Intel
-`PresentMon.exe` shipped in the kit).
+Original code written by DatUub in this repository is licensed under
+`GPL-3.0-or-later`. Upstream FairBench kit scripts, configs, timelines, and
+the director companion originating from ERROR890 in
+[ScikuVRC/luna-benchmark-studio](https://github.com/ScikuVRC/luna-benchmark-studio)
+are licensed under `GPL-3.0-only` (Copyright (C) 2026 ERROR890). Because the
+repository and the `workbench-core`, `workbench-cli`, and `workbench-ui`
+binaries include or embed that `GPL-3.0-only` material, the combined
+distribution is licensed under **`GPL-3.0-only`** (no warranty). See
+[`COPYRIGHT.md`](COPYRIGHT.md) for the exact per-file scope,
+[`LICENSE`](LICENSE) for the full GPLv3 text, and
+[`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) for the third-party
+inventory (Rust crates, embedded fonts, `PresentMon.exe`, and save fixtures).
 
 ## Credits
 
-- **Luna Bench Studio** — <https://github.com/ScikuVRC/luna-benchmark-studio>:
-  this repository's history started there; telemetry and kit work were
-  ported from it.
+- **LUNA Benchmark Studio** — <https://github.com/ScikuVRC/luna-benchmark-studio>
+  (created by **ScikuVRC**, with contributions by **ERROR890**,
+  **Armando / SadSaltySnake**, **BZRK**, and **DatUub**): this repository's
+  git history descends from it. The FairBench kit scripts, `config/series_*.json`,
+  timelines, and `director/` companion originated from **ERROR890**'s commits
+  there (`GPL-3.0-only`).
+  - **Changes in this fork:** replaced the Python/Tkinter app and artwork with
+    a pure-Rust `iced` client and 7-crate workspace (`activity-core`,
+    `hw-probe`, `parity-auditor`, `scene-runner`, `workbench-core`,
+    `workbench-cli`, `workbench-ui`); added PII scrubbing, draft/claim
+    integration, mod-manifest/pre-flight scanning, FairBench Kit 4 parity
+    presets and audit rules, and the native `virage.dll` Freecam runner.
 - **actiVIty program** — official FairBench kit 4 (`activity-bench-kit-4`,
   <https://activity.wtf>): the official schedule, kit4 dropped/skipped-draw
   cuts, 19 Dec protections, and related protocol were ported from it. The
@@ -349,5 +363,5 @@ third-party inventory (Rust crates and the MIT-licensed Intel
   (`assets/fairbench-kit/tools/PresentMon.exe`) ships its license text at
   `assets/fairbench-kit/tools/PresentMon.LICENSE.txt`, also reproduced in
   `THIRD_PARTY_NOTICES.md`.
-- **Rust crates** — the 505 third-party crates in `Cargo.lock` are
+- **Rust crates** — the 511 third-party crates in `Cargo.lock` are
   credited in [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).

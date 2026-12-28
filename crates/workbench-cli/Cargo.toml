@@ -3,7 +3,9 @@ name = "workbench-cli"
 version = "0.11.0"
 edition = "2021"
 description = "activity-workbench-cli binary: scrub, scan, draft build/list, status, hw-probe, pack-7z, flight, build."
-license = "GPL-3.0-or-later"
+# Combined binary license: depends on workbench-core (embeds ERROR890's GPL-3.0-only config/series_*.json; see COPYRIGHT.md).
+# DatUub's Rust sources in this crate remain GPL-3.0-or-later.
+license = "GPL-3.0-only"
 
 [[bin]]
 name = "activity-workbench-cli"

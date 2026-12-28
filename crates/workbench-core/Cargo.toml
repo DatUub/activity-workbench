@@ -3,7 +3,9 @@ name = "workbench-core"
 version = "0.11.0"
 edition = "2021"
 description = "Pure-Rust core for the actiVIty Workbench fork of LUNA Benchmark Studio: PII scrubber, opt-in HTTP client, drafts and telemetry schema."
-license = "GPL-3.0-or-later"
+# Combined crate license: embeds ERROR890's GPL-3.0-only config/series_*.json (see COPYRIGHT.md).
+# DatUub's Rust sources in this crate remain GPL-3.0-or-later.
+license = "GPL-3.0-only"
 
 [dependencies]
 scene-runner = { path = "../scene-runner" }

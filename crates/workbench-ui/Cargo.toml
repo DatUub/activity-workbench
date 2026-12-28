@@ -3,7 +3,9 @@ name = "workbench-ui"
 version = "0.11.0"
 edition = "2021"
 description = "activity-workbench GUI (pure-Rust iced 0.14 front end over workbench-core)."
-license = "GPL-3.0-or-later"
+# Combined binary license: depends on workbench-core (embeds ERROR890's GPL-3.0-only config/series_*.json; see COPYRIGHT.md).
+# DatUub's Rust sources in this crate remain GPL-3.0-or-later.
+license = "GPL-3.0-only"
 
 [[bin]]
 name = "activity-workbench"

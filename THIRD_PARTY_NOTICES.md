@@ -1,9 +1,9 @@
 # Third-Party Notices
 
-This program is free software: you can redistribute it and/or modify it under
-the terms of the GNU General Public License as published by the Free Software
-Foundation, either version 3 of the License, or (at your option) any later
-version. See `LICENSE` at the repository root for the full text.
+This repository combines `GPL-3.0-or-later` work by DatUub with
+`GPL-3.0-only` upstream kit material by ERROR890 (from
+`ScikuVRC/luna-benchmark-studio`). The combined distribution is licensed under
+`GPL-3.0-only`; see `COPYRIGHT.md` and `LICENSE` for full scope and text.
 
 This file inventories the third-party material this repository redistributes
 or depends on, so that the notices those licenses require travel with the
@@ -41,11 +41,15 @@ texts in the appendix use placeholders where the SPDX template leaves the
 holder/year open.
 
 
-## Rust dependencies (Cargo.lock, 512 packages total)
+## Rust dependencies (Cargo.lock, 518 packages total)
 
-Third-party crates: 505 (the remaining 7 packages in `Cargo.lock` are the
-workspace crates of this repository, licensed under GPL-3.0-or-later — see `LICENSE`).
-Generated from `cargo +1.98.1 metadata --format-version 1 --locked`; license
+Third-party crates: 511 (the remaining 7 packages in `Cargo.lock` are the
+workspace crates of this repository: `activity-core`, `hw-probe`,
+`parity-auditor`, and `scene-runner` under `GPL-3.0-or-later`;
+`workbench-core`, `workbench-cli`, and `workbench-ui` under `GPL-3.0-only` as
+combined crates embedding `config/series_*.json` — see `COPYRIGHT.md`).
+Generated from `cargo +1.98.1 metadata --format-version 1 --locked` and updated
+for the 6 `toml` / `winnow` crates added since via crates.io API metadata; license
 expressions are reproduced verbatim from each crate's `Cargo.toml` metadata.
 Repository URLs are the crate's `repository` metadata (falling back to `homepage`).
 
@@ -237,7 +241,7 @@ Repository URLs are the crate's `repository` metadata (falling back to `homepage
 | rustls-webpki | 0.103.17 | [https://github.com/rustls/webpki](https://github.com/rustls/webpki) |
 | untrusted | 0.9.0 | [https://github.com/briansmith/untrusted](https://github.com/briansmith/untrusted) |
 
-### `MIT` (110 crates)
+### `MIT` (111 crates)
 
 | Crate | Version | Repository |
 | --- | --- | --- |
@@ -337,6 +341,7 @@ Repository URLs are the crate's `repository` metadata (falling back to `homepage
 | wayland-scanner | 0.31.11 | [https://github.com/smithay/wayland-rs](https://github.com/smithay/wayland-rs) |
 | wayland-sys | 0.31.11 | [https://github.com/smithay/wayland-rs](https://github.com/smithay/wayland-rs) |
 | window_clipboard | 0.5.1 | [https://github.com/hecrj/window_clipboard](https://github.com/hecrj/window_clipboard) |
+| winnow | 0.7.15 | [https://github.com/winnow-rs/winnow](https://github.com/winnow-rs/winnow) |
 | winnow | 1.0.5 | [https://github.com/winnow-rs/winnow](https://github.com/winnow-rs/winnow) |
 | x11-dl | 2.21.0 | [https://github.com/AltF02/x11-rs.git](https://github.com/AltF02/x11-rs.git) |
 | xcursor | 0.3.12 | [https://github.com/esposm03/xcursor-rs](https://github.com/esposm03/xcursor-rs) |
@@ -352,7 +357,7 @@ Repository URLs are the crate's `repository` metadata (falling back to `homepage
 | zvariant_derive | 5.15.1 | [https://github.com/z-galaxy/zbus/](https://github.com/z-galaxy/zbus/) |
 | zvariant_utils | 4.2.0 | [https://github.com/z-galaxy/zbus/](https://github.com/z-galaxy/zbus/) |
 
-### `MIT OR Apache-2.0` (235 crates)
+### `MIT OR Apache-2.0` (240 crates)
 
 | Crate | Version | Repository |
 | --- | --- | --- |
@@ -509,6 +514,7 @@ Repository URLs are the crate's `repository` metadata (falling back to `homepage
 | serde_derive | 1.0.230 | [https://github.com/serde-rs/serde](https://github.com/serde-rs/serde) |
 | serde_json | 1.0.157 | [https://github.com/serde-rs/json](https://github.com/serde-rs/json) |
 | serde_repr | 0.1.21 | [https://github.com/dtolnay/serde-repr](https://github.com/dtolnay/serde-repr) |
+| serde_spanned | 0.6.9 | [https://github.com/toml-rs/toml](https://github.com/toml-rs/toml) |
 | serde_spanned | 1.1.3 | [https://github.com/toml-rs/toml](https://github.com/toml-rs/toml) |
 | sha2 | 0.10.9 | [https://github.com/RustCrypto/hashes](https://github.com/RustCrypto/hashes) |
 | sha2 | 0.11.3 | [https://github.com/RustCrypto/hashes](https://github.com/RustCrypto/hashes) |
@@ -530,10 +536,14 @@ Repository URLs are the crate's `repository` metadata (falling back to `homepage
 | thiserror | 2.0.21 | [https://github.com/dtolnay/thiserror](https://github.com/dtolnay/thiserror) |
 | thiserror-impl | 1.0.69 | [https://github.com/dtolnay/thiserror](https://github.com/dtolnay/thiserror) |
 | thiserror-impl | 2.0.21 | [https://github.com/dtolnay/thiserror](https://github.com/dtolnay/thiserror) |
+| toml | 0.8.23 | [https://github.com/toml-rs/toml](https://github.com/toml-rs/toml) |
 | toml | 1.2.3+spec-1.1.0 | [https://github.com/toml-rs/toml](https://github.com/toml-rs/toml) |
+| toml_datetime | 0.6.11 | [https://github.com/toml-rs/toml](https://github.com/toml-rs/toml) |
 | toml_datetime | 1.1.3+spec-1.1.0 | [https://github.com/toml-rs/toml](https://github.com/toml-rs/toml) |
+| toml_edit | 0.22.27 | [https://github.com/toml-rs/toml](https://github.com/toml-rs/toml) |
 | toml_edit | 0.25.22+spec-1.1.0 | [https://github.com/toml-rs/toml](https://github.com/toml-rs/toml) |
 | toml_parser | 1.1.7+spec-1.1.0 | [https://github.com/toml-rs/toml](https://github.com/toml-rs/toml) |
+| toml_write | 0.1.2 | [https://github.com/toml-rs/toml](https://github.com/toml-rs/toml) |
 | toml_writer | 1.2.0+spec-1.1.0 | [https://github.com/toml-rs/toml](https://github.com/toml-rs/toml) |
 | ttf-parser | 0.25.1 | [https://github.com/harfbuzz/ttf-parser](https://github.com/harfbuzz/ttf-parser) |
 | typenum | 1.20.1 | [https://github.com/paholg/typenum](https://github.com/paholg/typenum) |
@@ -765,33 +775,48 @@ ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE
 OR OTHER DEALINGS IN THE SOFTWARE.
 ```
 
-### First-party binaries (built from this repository)
+### Combined and upstream kit binaries
 
 - `assets/fairbench-kit/activity-workbench-cli.exe` — prebuilt
   `activity-workbench-cli` (crate `crates/workbench-cli`), shipped so the
-  kit runner can scrub result ZIPs without a local Rust build. Licensed
-  under GPL-3.0-or-later like the rest of this repository.
+  kit runner can scrub result ZIPs without a local Rust build. Combined binary
+  licensed under **`GPL-3.0-only`** (embeds `config/series_*.json`; see
+  `COPYRIGHT.md`).
 - `assets/fairbench-kit/tools/fairbench_director.dll` — built from
-  `assets/fairbench-kit/director/src/lib.rs` with `rustc --crate-type
-  cdylib` via `director/build.ps1`. Licensed under GPL-3.0-or-later.
+  `assets/fairbench-kit/director/src/lib.rs` (originating from ERROR890 in
+  `ScikuVRC/luna-benchmark-studio`). Licensed under **`GPL-3.0-only`**.
 
-### First-party kit content
+### Upstream kit content from `ScikuVRC/luna-benchmark-studio` (`ERROR890`, `GPL-3.0-only`)
 
-The PowerShell scripts (`run_fairbench.ps1`, `audit_gates.ps1`,
-`collect_telemetry.ps1`, `scripts/*.ps1`, `fair/*.ps1`, `director/build.ps1`,
-`tests/*.ps1`), the config/profile JSON (`config/series_s.json`,
-`config/series_x.json`, `fair/cuts.json`, `fair/memory.json`), the spline
-timelines (`timelines/*.json`), the director IPC schema
-(`director/schema/ipc_schema.json`), and the schemas/fixtures and docs in
-this repository are first-party workbench material, licensed under
-GPL-3.0-or-later.
+Originating from commits by **ERROR890** (`rick`) in
+<https://github.com/ScikuVRC/luna-benchmark-studio> and covered by
+`GPL-3.0-only` per that repository's `COPYRIGHT.md` (`7a8b35a`); modifications
+in this repository are Copyright (C) 2026 DatUub (see `COPYRIGHT.md` and git
+history):
+
+- `audit_gates.ps1`, `collect_telemetry.ps1`, `run_fairbench.ps1` (modified)
+- `config/series_s.json`, `config/series_x.json` (modified; embedded into `workbench-core`)
+- `director/build.ps1`, `director/src/lib.rs`, `director/schema/ipc_schema.json` (modified), `director/README.md`
+- `timelines/pass0_prologue_spline.json`, `timelines/pass1_save1_spline.json`, `timelines/pass2_save2_spline.json`, `timelines/pass3_city_spline.json`
+- `README.md`, `.gitignore` (modified)
+
+### First-party kit content (`DatUub`, `GPL-3.0-or-later`)
+
+Added in this repository by DatUub under **`GPL-3.0-or-later`** (distributed
+under `GPL-3.0-only` when bundled together with the ERROR890 files above):
+
+- `scripts/code_overlay.ps1`, `scripts/memguard.ps1`, `scripts/pack_official.ps1`, `scripts/pc_info.ps1`, `scripts/sheet.ps1`
+- `fair/cuts.json`, `fair/fair.ps1`, `fair/memory.json`, `fair/shot_stats.ps1`
+- `tests/test_families.ps1`, `tests/test_g3.ps1`
+- Plus the schemas/fixtures and docs outside `assets/fairbench-kit/`.
+
+### Game-save fixtures (`saves/`)
 
 The `saves/` tree (`pass0_prologue`, `pass1_save1`, `pass2_save2`,
-`pass3_city`) contains game-save snapshots captured as deterministic
-benchmark fixtures for the kit passes, plus their `settings.xml` files. They
-are data fixtures for this kit, not third-party code; they are covered by
-this repository's license as test data. (They are game save files, so game
-terms apply to them as game data regardless of this repository's license.)
+`pass3_city`) contains game-save snapshots and `settings.xml` files carried
+over from `ScikuVRC/luna-benchmark-studio` (committed there by `rick`). They
+are not first-party code and remain subject to the game's own terms as game
+data, regardless of this repository's software license.
 
 ### Upstream alignment (actiVIty / activity-bench-kit-4)
 

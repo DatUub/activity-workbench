@@ -16,7 +16,8 @@
     MsBetweenDisplayChange / MsBetweenPresents ratio, Application vs Displayed frame counts,
     and hardware peaks/averages.
 #>
-# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-License-Identifier: GPL-3.0-only
+# Copyright (C) 2026 ERROR890 (origin: ScikuVRC/luna-benchmark-studio); modifications Copyright (C) 2026 DatUub
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][ValidateSet('Sample', 'Metrics')][string]$Mode,

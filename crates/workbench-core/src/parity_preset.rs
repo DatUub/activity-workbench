@@ -14,9 +14,9 @@ use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 const SERIES_S_JSON: &str =
-    include_str!("../../../assets/fairbench-kit/config/series_s.json");
+    include_str!("../../../assets/fairbench-kit/config/series_s.json"); // GPL-3.0-only (ERROR890), see COPYRIGHT.md
 const SERIES_X_JSON: &str =
-    include_str!("../../../assets/fairbench-kit/config/series_x.json");
+    include_str!("../../../assets/fairbench-kit/config/series_x.json"); // GPL-3.0-only (ERROR890), see COPYRIGHT.md
 
 pub const PARITY_PRESET_ID: &str = "fairbench-kit4-1to1";
 pub const TITLE_ID_DIR: &str = "7952987A";

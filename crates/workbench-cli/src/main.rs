@@ -34,7 +34,7 @@ use workbench_core::settings::Settings;
     name = "activity-workbench-cli",
     version,
     about = "actiVIty Workbench CLI: PII scrubber, draft builder and opt-in client",
-    after_help = "Copyright (C) 2026 actiVIty Workbench contributors. Licensed under GPL-3.0-or-later; distributed WITHOUT ANY WARRANTY. See LICENSE and THIRD_PARTY_NOTICES.md."
+    after_help = "Copyright (C) 2026 DatUub; upstream kit/config material Copyright (C) 2026 ERROR890 (GPL-3.0-only). Combined binary licensed under GPL-3.0-only; distributed WITHOUT ANY WARRANTY. See LICENSE, COPYRIGHT.md, and THIRD_PARTY_NOTICES.md."
 )]
 struct Cli {
     #[command(subcommand)]
