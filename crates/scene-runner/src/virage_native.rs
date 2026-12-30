@@ -13,6 +13,11 @@
 //!
 //! Outputs exact VIrage schema-2 `run.json` and `frames.csv` documents so all
 //! downstream parsers, audits, bundles, and `activity-bot` ingestion stay 1:1.
+//!
+//! Portions of the track-CSV parsing, flight-recording, and DLL-injection
+//! runner logic are ported from `VIrage-bench/VIrage` v0.7.3
+//! (<https://github.com/VIrage-bench/VIrage>, `GPL-3.0-or-later`).
+//! Modifications and Rust implementation Copyright (C) 2026 DatUub.
 
 use crate::adapter::{detect_family, PortFamily};
 use crate::virage072::VIRAGE_0_7_3_TRACK_SHA256;

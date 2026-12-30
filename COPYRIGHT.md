@@ -25,12 +25,11 @@ Copyright (C) 2026 DatUub
   - `crates/activity-core/`
   - `crates/hw-probe/`
   - `crates/parity-auditor/`
-  - `crates/scene-runner/`
+  - `crates/scene-runner/` (`src/virage_native.rs` incorporates track-CSV, flight-recording, and DLL-injection runner logic ported from `VIrage-bench/VIrage` v0.7.3 under `GPL-3.0-or-later`)
   - Rust source files in `crates/workbench-core/`, `crates/workbench-cli/`, and `crates/workbench-ui/`
 - `docs/`, `schemas/`
-- Kit scripts, fair-test data, and tests added by DatUub under `assets/fairbench-kit/`:
-  - `fair/cuts.json`, `fair/fair.ps1`, `fair/memory.json`, `fair/shot_stats.ps1`
-  - `scripts/code_overlay.ps1`, `scripts/memguard.ps1`, `scripts/pack_official.ps1`, `scripts/pc_info.ps1`, `scripts/sheet.ps1`
+- Kit scripts and tests added by DatUub under `assets/fairbench-kit/`:
+  - `scripts/pack_official.ps1`, `scripts/pc_info.ps1`
   - `tests/test_families.ps1`, `tests/test_g3.ps1`
 
 ### 2. Upstream FairBench kit material by ERROR890 (`GPL-3.0-only`)
@@ -84,4 +83,5 @@ copyright and terms.
 - **Embedded fonts** (`assets/fonts/{urbanist,questrial,numans}/`) — SIL Open Font License 1.1 (`OFL.txt` kept with each font).
 - **Game-save fixtures** (`assets/fairbench-kit/saves/`) — carried over from `ScikuVRC/luna-benchmark-studio`; game data terms apply regardless of this repository's software license.
 - **Rust crate dependencies** — inventoried in [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
-- **External opt-in tools** (not bundled or redistributed): **VIrage** (`GPL-3.0-or-later`; NativeDB addresses `CC BY 4.0`), **Microsoft D3D12 Agility SDK 1.620.2**, and **SDL3 3.4.22** (Zlib License).
+- **VIrage** (`https://github.com/VIrage-bench/VIrage`, `GPL-3.0-or-later`) — `crates/scene-runner/src/virage_native.rs` ports track-CSV, flight-recording, and DLL-injection runner logic from VIrage v0.7.3 (`GPL-3.0-or-later`). The `virage.dll` / `virage.exe` binaries and NativeDB address data (`CC BY 4.0`) remain external opt-in downloads and are not bundled or redistributed.
+- **Other external opt-in tools** (not bundled or redistributed): **Microsoft D3D12 Agility SDK 1.620.2** and **SDL3 3.4.22** (Zlib License).

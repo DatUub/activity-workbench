@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Standalone Windows PowerShell 5.1 / PowerShell 7 test covering the v0.11.0
+# Standalone Windows PowerShell 5.1 / PowerShell 7 test covering the v0.11.1
 # Freecam-only run_fairbench.ps1 wrapper, zero Idle CPU flags, multi-family
 # CLI dry-runs (including xel.exe), GUI launcher rejection, wipeEnvPrefixes,
 # and generic LEAVE_OUT / FRAME_GENERATION gate checks.

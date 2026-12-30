@@ -1,22 +1,23 @@
-# Luna Benchmark Studio telemetry and privacy contract
+# actiVIty Workbench telemetry and privacy contract
 
-This document is the open schema Luna shows before linking to actiVIty. It
-describes exactly what a scrubbed draft can contain, what never leaves the
-tester machine, how on-device scrubbing rewrites private substrings, and what
-happens when the server double-check finds something missed. The scrub rules
-live in `scrub.py` (bundled with Studio and shipped standalone in the manual
-fallback kit); testers can read both files and verify the behavior directly.
-Nothing in this contract relies on a promise.
+This document is the open schema actiVIty Workbench shows before linking to
+actiVIty. It describes exactly what a scrubbed draft can contain, what never
+leaves the tester machine, how on-device scrubbing rewrites private substrings,
+and what happens when the server double-check finds something missed. The scrub
+rules live in `crates/activity-core/src/scrub.rs` (compiled into Workbench and
+the standalone `activity-workbench-cli` binary); testers can read the source
+and verify the behavior directly. Nothing in this contract relies on a promise.
 
 Companion sources, all fully open source:
 
-- `scrub.py` — on-device PII scrubber and server double-check scanner.
-- `activity_client.py` — stdlib-only client for the Luna pairing, assignment,
-  unlink, and draft-upload endpoints.
+- `crates/activity-core/src/scrub.rs` — on-device PII scrubber and post-scrub
+  verification scanner.
+- `crates/workbench-core/src/activity_client.rs` — Rust HTTP client for the
+  pairing, assignment, unlink, and draft-upload endpoints.
 
 ## Opt-in switches (all default OFF)
 
-Luna connection behavior is opt-in, never opt-out. Every switch in
+Connection behavior is opt-in, never opt-out. Every switch in
 `activity_settings` defaults to `False`:
 
 | Switch | Default | Effect when ON |
@@ -25,7 +26,7 @@ Luna connection behavior is opt-in, never opt-out. Every switch in
 | `download_tools` | OFF | With Connect and transparency accepted, fetch verified VIrage and Mothercore runtime packages on demand from GitHub and NuGet. |
 | `send_screenshots` | OFF | Screenshots may be included in scrubbed drafts. OFF strips them on-device before a draft is saved. |
 | `auto_send_runs` | OFF | Finished runs send automatically at bench end, with automatic retry of failed sends. OFF means manual retry only, one attempt per Send click. |
-| `check_github_updates` | OFF | Luna may check GitHub releases for Studio updates. OFF means launching Studio makes no GitHub release requests. |
+| `check_github_updates` | OFF | Workbench may check GitHub releases for updates. OFF means launching Workbench makes no GitHub release requests. |
 
 Linking additionally requires accepting the transparency screen, which lists
 this contract. Unlinking clears the local token; Discord claims and manual
@@ -74,11 +75,11 @@ request:
 - PC/host names
 - Home folder paths (anything under a user profile folder)
 - Serial numbers, MAC addresses, and IP addresses
-- Unscrubbed logs (anything that has not passed through `scrub.py`)
+- Unscrubbed logs (anything that has not passed through `scrub.rs`)
 - Memory dumps (`.dmp`, `.mdmp`) and trace captures (`.etl`, `.evtx`)
 
 Dumps and traces are stripped at pack time in the FairBench kit and again when
-Studio builds a draft, regardless of opt-in switches.
+Workbench builds a draft, regardless of opt-in switches.
 
 ## On-device scrubbing (Kelvaroq style)
 
@@ -91,7 +92,7 @@ line intact:
 | `[user]` | Windows usernames and host/user environment values |
 | `[redacted]` | Emails, tokens, secrets, serial-like values, MAC and IP addresses |
 
-Rules implemented by `scrub.py`:
+Rules implemented by `crates/activity-core/src/scrub.rs`:
 
 - Windows paths under `Users` or `Documents and Settings`, POSIX paths under
   `/home` or `/Users`, quoted variants, and URL-encoded variants become
@@ -105,12 +106,12 @@ Rules implemented by `scrub.py`:
   `serial`, `serialnumber`, `mac`, `macaddress`, `ip`, `ipaddress`,
   `userdomain`, `home`, and `userprofile` are dropped from `pc_info` JSON
   entirely instead of being sent in any form.
-- `scrub.py` works on whole ZIP archives (including nested archives), text
+- The scrubber works on whole ZIP archives (including nested archives), text
   and log files, and JSON payloads, and reports per-file replacement counts
   by category (`folder_paths`, `user_fields`, `emails`, `tokens`,
   `network_ids`).
 
-Finished runs save first as local scrubbed drafts under Studio's data folder
+Finished runs save first as local scrubbed drafts under Workbench's data folder
 (`drafts/<draft_id>/`). Each draft manifest records per-file replacement
 counts plus a total, the scrubbed text of every file, and a pre-send
 `scan_payload_for_pii` result. Testers preview the full scrubbed text of every
@@ -118,8 +119,7 @@ file before anything sends.
 
 ## Quarantine behavior
 
-The actiVIty server re-scans every upload with the same `scrub.py` before
-accepting it:
+The actiVIty server re-scans every upload before accepting it:
 
 - Any hit quarantines the upload: nothing publishes, the Lead sees hit counts
   only in the staff audit channel, and the tester is notified to fix the
@@ -138,10 +138,10 @@ accepting it:
 
 ## Manual fallback
 
-Testers not using Luna linking can still claim in Discord, run the old kit
-with the claim code, scrub on-device with the standalone `scrub.py` shipped in
-the kit (`python3 scrub.py run.zip -o run-scrubbed.zip`), and upload the ZIP
-by hand. The same validation and Lead publish click apply.
+Testers not using Workbench linking can still claim in Discord, run the kit
+with the claim code, scrub on-device with the bundled `activity-workbench-cli`
+binary (`activity-workbench-cli scrub run.zip -o run-scrubbed.zip`), and upload
+the ZIP by hand. The same validation and Lead publish click apply.
 
 ## Optional camera summaries
 

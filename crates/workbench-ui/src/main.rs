@@ -4703,20 +4703,25 @@ impl AppState {
             column![
                 text("License & legal notices").size(16),
                 text(
-                    "Copyright (C) 2026 actiVIty Workbench contributors. \
-                     actiVIty Workbench is free software licensed under the GNU General Public \
-                     License v3.0 or later (GPL-3.0-or-later). It is distributed WITHOUT ANY \
-                     WARRANTY. You may redistribute and modify it under the GPL-3.0-or-later \
-                     terms. Embedded fonts (Urbanist, Questrial, Numans) remain under SIL OFL \
-                     1.1; bundled Intel PresentMon is MIT. Opt-in external downloads (VIrage \
-                     GPL-3.0-or-later / NativeDB CC BY 4.0, SDL3 Zlib, Microsoft DirectX 12 \
-                     Agility SDK under Microsoft license terms) are fetched directly by the \
-                     user and are not bundled."
+                    "Combined distribution: GNU General Public License v3.0 only (GPL-3.0-only), \
+                     distributed WITHOUT ANY WARRANTY. Original work by DatUub (Copyright (C) \
+                     2026 DatUub, GPL-3.0-or-later; crates/scene-runner/src/virage_native.rs \
+                     includes logic ported from VIrage-bench/VIrage v0.7.3 under \
+                     GPL-3.0-or-later). Embedded FairBench console parity configs \
+                     (config/series_*.json) and upstream FairBench kit material originate from \
+                     ERROR890 (Copyright (C) 2026 ERROR890, GPL-3.0-only). Embedded fonts \
+                     (Urbanist, Questrial, Numans) remain under SIL OFL 1.1; bundled Intel \
+                     PresentMon is MIT. Opt-in external downloads (VIrage GPL-3.0-or-later / \
+                     NativeDB CC BY 4.0, SDL3 Zlib, Microsoft DirectX 12 Agility SDK under \
+                     Microsoft license terms) are fetched directly by the user and are not \
+                     bundled."
                 )
                 .size(12),
                 row![
                     button(text("View LICENSE"))
                         .on_press(Message::OpenExternalLink("LICENSE".to_string())),
+                    button(text("View COPYRIGHT.md"))
+                        .on_press(Message::OpenExternalLink("COPYRIGHT.md".to_string())),
                     button(text("View third-party notices"))
                         .on_press(Message::OpenExternalLink("THIRD_PARTY_NOTICES.md".to_string())),
                 ]

@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-  FairBench-Kit v0.11.0 (Freecam-only): universal 2-pass VIrage v0.7.3 runner
+  FairBench-Kit v0.11.1 (Freecam-only): universal 2-pass VIrage v0.7.3 runner
   backed by the native Rust activity-workbench-cli.exe virage.dll runner.
   Zero external capture utility, zero background load gate, zero admin needed.
   Compatible with Windows PowerShell 5.1 and PowerShell 7 (ASCII only).

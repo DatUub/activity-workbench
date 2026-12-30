@@ -9,7 +9,7 @@ gate receipts use schema v1 (`schemas/gate_receipt.schema.json`, fixtures in
 
 ## Windows build
 
-The v0.11.0 portable bundle includes `activity-workbench.exe` and the
+The v0.11.1 portable bundle includes `activity-workbench.exe` and the
 `fairbench-kit/` folder with `activity-workbench-cli.exe` and the Freecam-only
 runner scripts. Keep them together in a writable folder. Published builds are listed on
 [GitHub Releases](https://github.com/DatUub/activity-workbench/releases).
@@ -347,8 +347,10 @@ inventory (Rust crates, embedded fonts, `PresentMon.exe`, and save fixtures).
   are private repositories, source available on request.
 - **VIrage** — <https://github.com/VIrage-bench/VIrage>: GPL-3.0-or-later
   (NativeDB native addresses under CC BY 4.0) external scene/camera runner,
-  pinned at v0.7.3 and invoked across a process boundary; no VIrage code or
-  binary is redistributed in this repo. Its public `PortSettings` format
+  pinned at v0.7.3 and invoked across a process boundary; no VIrage binary is
+  redistributed in this repo. `crates/scene-runner/src/virage_native.rs` ports
+  track-CSV, flight-recording, and DLL-injection runner logic from VIrage
+  v0.7.3 under `GPL-3.0-or-later`. Its public `PortSettings` format
   documentation is the reference for `activity-core`'s clean-room
   `port_manifest` parser.
 - **Opt-in external runtimes** — **Microsoft Direct3D 12 Agility SDK

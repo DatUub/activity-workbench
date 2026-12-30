@@ -1,4 +1,4 @@
-# FairBench-Kit (v0.11.0 - Freecam-Only)
+# FairBench-Kit (v0.11.1 - Freecam-Only)
 
 Universal 2-pass VIrage `v0.7.3` Freecam benchmark kit powered by the bundled
 native Rust `activity-workbench-cli.exe` (`virage.dll` runner).
@@ -12,7 +12,7 @@ native Rust `activity-workbench-cli.exe` (`virage.dll` runner).
   `sample-load.ps1` counters.
 - **No admin / PresentMon required:** Frames are captured inside VIrage DXGI.
 - **FairBench Kit 4 parity configs preserved:** `config\series_s.json`,
-  `config\series_x.json`, `fair\cuts.json`, `audit_gates.ps1`, and
+  `config\series_x.json`, `audit_gates.ps1`, and
   `tests\test_g3.ps1` remain the single source of truth embedded into
   `workbench-core`.
 

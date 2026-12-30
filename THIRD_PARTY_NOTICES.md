@@ -714,7 +714,7 @@ Repository URLs are the crate's `repository` metadata (falling back to `homepage
 | --- | --- | --- |
 | libbz2-rs-sys | 0.2.8 | [https://github.com/trifectatechfoundation/libbzip2-rs](https://github.com/trifectatechfoundation/libbzip2-rs) |
 
-Group total check: 505 of 505 third-party crates listed above.
+Group total check: 511 of 511 third-party crates listed above.
 
 
 
@@ -805,8 +805,7 @@ history):
 Added in this repository by DatUub under **`GPL-3.0-or-later`** (distributed
 under `GPL-3.0-only` when bundled together with the ERROR890 files above):
 
-- `scripts/code_overlay.ps1`, `scripts/memguard.ps1`, `scripts/pack_official.ps1`, `scripts/pc_info.ps1`, `scripts/sheet.ps1`
-- `fair/cuts.json`, `fair/fair.ps1`, `fair/memory.json`, `fair/shot_stats.ps1`
+- `scripts/pack_official.ps1`, `scripts/pc_info.ps1`
 - `tests/test_families.ps1`, `tests/test_g3.ps1`
 - Plus the schemas/fixtures and docs outside `assets/fairbench-kit/`.
 
@@ -824,30 +823,31 @@ The FairBench kit is aligned with the official `activity-bench-kit-4` /
 actiVIty project (<https://activity.wtf>): the default `-Protocol official`
 schedule is the upstream actiVIty fair-test schedule, and the "19 Dec 2026
 Protections" (fair-test switches, log shortcut cuts, memory watchdog
-behavior, shader-compile retry
-budget, crash-switch search, official result-zip shape) were ported from
-kit 4 dated 19 Dec 2026 and reimplemented in this kit's style and file
-layout — see `assets/fairbench-kit/README.md`. Protocol constants, switch
-names, and evidence rules originating from that upstream schedule are
-attributed there and in `run_fairbench.ps1` comments. Console parity
-profiles and the 21 `larp-game` `settings.ini` aliases also align with the
-GPL-3.0-or-later `mothercore-bench-pass-kit-2` fair-test profiles.
+behavior, shader-compile retry budget, crash-switch search, official
+result-zip shape) are implemented in Rust (`crates/parity-auditor`,
+`crates/workbench-core`) and `audit_gates.ps1` — see
+`assets/fairbench-kit/README.md`. Console parity profiles and the 21
+`larp-game` `settings.ini` aliases also align with the GPL-3.0-or-later
+`mothercore-bench-pass-kit-2` fair-test profiles. Legacy unused upstream kit
+scripts (`sheet.ps1`, `code_overlay.ps1`, `memguard.ps1`, `fair/shot_stats.ps1`,
+`fair/cuts.json`, `fair/memory.json`, `fair/fair.ps1`) were removed in v0.11.1.
 
-### External tools invoked but not redistributed
+### External tools and ported runner logic
 
 - **VIrage** (<https://github.com/VIrage-bench/VIrage>;
   `virage.dll` / `virage.exe`): the external scene/camera runner that
   `crates/scene-runner` drives across a process boundary. Upstream code is
   licensed under **`GPL-3.0-or-later`** (from v0.7.1+, PR #58, including
   pinned `v0.7.3`) and its NativeDB native-address data is licensed under
-  **`CC BY 4.0`** (FSF-verified GPL-3.0 compatible). It is **not** in this
-  repository and no VIrage code or binary is redistributed in this repo or
-  release ZIPs; pinned v0.7.2 / v0.7.3 hashes live in
-  `crates/scene-runner/src/virage072.rs` and
-  `crates/workbench-core/src/flight.rs`, and Workbench downloads it directly
-  from GitHub only on explicit user opt-in. Its public `PortSettings` format
-  documentation is credited as the reference for `activity-core`'s clean-room
-  `port_manifest` parser.
+  **`CC BY 4.0`** (FSF-verified GPL-3.0 compatible). `crates/scene-runner/src/virage_native.rs`
+  ports track-CSV, flight-recording, and DLL-injection runner logic from
+  VIrage v0.7.3 under **`GPL-3.0-or-later`**. No VIrage binary or NativeDB
+  address file is bundled or redistributed in this repo or release ZIPs;
+  pinned v0.7.2 / v0.7.3 hashes live in `crates/scene-runner/src/virage072.rs`
+  and `crates/workbench-core/src/flight.rs`, and Workbench downloads it
+  directly from GitHub only on explicit user opt-in. Its public `PortSettings`
+  format documentation is credited as the reference for `activity-core`'s
+  clean-room `port_manifest` parser.
 - **Microsoft Direct3D 12 Agility SDK 1.620.2** (`api.nuget.org`; Microsoft
   Software License Terms) and **SDL3 3.4.22**
   (<https://github.com/libsdl-org/SDL>; Zlib License): optional external

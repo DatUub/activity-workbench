@@ -218,7 +218,7 @@ foreach ($pat in $g1SkipWarnPatterns) {
     $hits = [regex]::Matches($combinedLog, "(?im)^.*$pat.*$")
     foreach ($h in $hits) { $g1SkipWarnings += $h.Value.Trim() }
 }
-# 19 Dec log cuts (fair\cuts.json): counted here as recorded evidence.
+# 19 Dec log cuts (kit 4): counted here as recorded evidence.
 # They land in fair.json as shortcut_or_override findings and do not by
 # themselves change G1 PASS/FAIL; the counter and skip-warning rules above
 # stand. Dropped/skipped draw evidence blocks clean publishable instead
