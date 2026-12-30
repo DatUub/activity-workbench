@@ -52,8 +52,8 @@ fn cli_scrub_zip_strips_dmp() {
         let mut cursor = Cursor::new(Vec::new());
         {
             let mut w = zip::ZipWriter::new(&mut cursor);
-            let opts: zip::write::FileOptions<'_, ()> =
-                zip::write::FileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
             w.start_file("run.log", opts).unwrap();
             w.write_all(br"C:\Users\Ari\run.log fps=60").unwrap();
             w.start_file("crash.dmp", opts).unwrap();
@@ -70,8 +70,9 @@ fn cli_scrub_zip_strips_dmp() {
     let mut log_text = String::new();
     for i in 0..arch.len() {
         let mut e = arch.by_index(i).unwrap();
-        names.push(e.name().to_string());
-        if e.name() == "run.log" {
+        let name = e.name().unwrap().into_owned();
+        names.push(name.clone());
+        if name == "run.log" {
             e.read_to_string(&mut log_text).unwrap();
         }
     }
@@ -242,8 +243,8 @@ fn cli_draft_send_zip_uploads_multipart_to_mock() {
         let mut cursor = Cursor::new(Vec::new());
         {
             let mut w = zip::ZipWriter::new(&mut cursor);
-            let opts: zip::write::FileOptions<'_, ()> =
-                zip::write::FileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
             w.start_file("manifest.json", opts).unwrap();
             w.write_all(br#"{"gpuName":"RTX 4070","gpuDriver":"32.0.15.6094","osBuild":"Windows 11 build 22631"}"#).unwrap();
             w.finish().unwrap();

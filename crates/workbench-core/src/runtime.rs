@@ -178,7 +178,10 @@ fn extract_archive_license_files(
     relative: &str,
     stage: &Path,
 ) {
-    let names: Vec<String> = pkg.file_names().map(|n| n.to_string()).collect();
+    let names: Vec<String> = pkg
+        .file_names()
+        .filter_map(|n| n.ok().map(|s| s.into_owned()))
+        .collect();
     if relative.starts_with("D3D12/") {
         let dest_dir = stage.join("D3D12");
         for name in names {

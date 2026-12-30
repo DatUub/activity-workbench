@@ -883,7 +883,7 @@ pub fn entries_to_zip_bytes(entries: &[ScrubbedEntry]) -> Result<Vec<u8>, ScrubE
     let mut cursor = Cursor::new(Vec::new());
     {
         let mut writer = zip::ZipWriter::new(&mut cursor);
-        let options: zip::write::FileOptions<'_, ()> = zip::write::FileOptions::default()
+        let options = zip::write::SimpleFileOptions::default()
             .compression_method(zip::CompressionMethod::Deflated)
             .unix_permissions(0o644);
         for e in entries {
@@ -918,8 +918,12 @@ pub(crate) fn scrub_zip_entries_inner(
         if entry.is_dir() {
             continue;
         }
+        let entry_name = entry
+            .name()
+            .map_err(|e| ScrubError::Message(format!("invalid zip entry name: {e}")))?
+            .into_owned();
         if entry.size() as usize > MAX_ZIP_MEMBER_BYTES {
-            return Err(ScrubError::Message(format!("Archive member {:?} exceeds size limit.", entry.name())));
+            return Err(ScrubError::Message(format!("Archive member {:?} exceeds size limit.", entry_name)));
         }
         let mut data: Vec<u8> = Vec::with_capacity(entry.size() as usize);
         entry.read_to_end(&mut data)?;
@@ -930,7 +934,7 @@ pub(crate) fn scrub_zip_entries_inner(
         if *budget > MAX_ZIP_TOTAL_UNCOMPRESSED {
             return Err(ScrubError::Message("Archive total uncompressed size limit exceeded.".to_string()));
         }
-        let safe_name = sanitize_zip_member_name(entry.name());
+        let safe_name = sanitize_zip_member_name(&entry_name);
         let ext = extension_of(&safe_name);
 
         if is_stripped_entry(&safe_name, opts) {
@@ -1095,9 +1099,13 @@ pub fn scan_zip_bytes(
             if entry.size() as usize > MAX_ZIP_MEMBER_BYTES {
                 return Err(ScrubError::Message(format!(
                     "Archive member {:?} exceeds size limit.",
-                    entry.name()
+                    entry.name().unwrap_or_default()
                 )));
             }
+            let entry_name = entry
+                .name()
+                .map_err(|e| ScrubError::Message(format!("invalid zip entry name: {e}")))?
+                .into_owned();
             let mut data: Vec<u8> = Vec::with_capacity(entry.size() as usize);
             entry.read_to_end(&mut data)?;
             if data.len() > MAX_ZIP_MEMBER_BYTES {
@@ -1109,7 +1117,7 @@ pub fn scan_zip_bytes(
                     "Archive total uncompressed size limit exceeded.".to_string(),
                 ));
             }
-            let safe_name = sanitize_zip_member_name(entry.name());
+            let safe_name = sanitize_zip_member_name(&entry_name);
             if is_stripped_entry(&safe_name, opts) {
                 continue;
             }

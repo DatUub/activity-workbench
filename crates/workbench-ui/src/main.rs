@@ -965,7 +965,7 @@ fn open_source_file(rel: &str) -> Result<String, String> {
         }
     };
     #[cfg(windows)]
-    let spawned = Command::new("cmd")
+    let spawned = Command::new(workbench_core::windows_system32_binary("cmd.exe"))
         .arg("/C")
         .arg("start")
         .arg("")
@@ -995,7 +995,9 @@ fn open_log_folder(dir: &Path) -> Result<String, String> {
     std::fs::create_dir_all(dir)
         .map_err(|e| format!("create log folder {}: {e}", dir.display()))?;
     #[cfg(windows)]
-    let spawned = Command::new("explorer.exe").arg(dir).spawn();
+    let spawned = Command::new(workbench_core::windows_root_binary("explorer.exe"))
+        .arg(dir)
+        .spawn();
     #[cfg(target_os = "macos")]
     let spawned = Command::new("open").arg(dir).spawn();
     #[cfg(all(not(windows), not(target_os = "macos")))]
@@ -1139,8 +1141,18 @@ fn open_release_url(url: &str) -> Result<String, String> {
     if url.is_empty() {
         return Err("no release page URL to open".to_string());
     }
+    if !url.to_ascii_lowercase().starts_with("https://") {
+        return Err(format!("refusing to open non-https release URL: {url}"));
+    }
+    if url.chars().any(|c| {
+        c.is_whitespace()
+            || c.is_control()
+            || matches!(c, '&' | '|' | '^' | '<' | '>' | '"' | '%' | '!' | '`')
+    }) {
+        return Err(format!("refusing to open unsafe release URL: {url}"));
+    }
     #[cfg(windows)]
-    let spawned = Command::new("cmd")
+    let spawned = Command::new(workbench_core::windows_system32_binary("cmd.exe"))
         .arg("/C")
         .arg("start")
         .arg("")
@@ -2089,7 +2101,7 @@ impl AppState {
                 #[cfg(windows)]
                 {
                     use std::os::windows::process::CommandExt;
-                    let st = Command::new("taskkill")
+                    let st = Command::new(workbench_core::windows_system32_binary("taskkill.exe"))
                         .creation_flags(0x08000000)
                         .arg("/PID")
                         .arg(pid.to_string())
@@ -5162,6 +5174,12 @@ mod tests {
     fn open_release_url_empty_is_error_not_panic() {
         assert!(open_release_url("").is_err());
         assert!(open_release_url("   ").is_err());
+        assert!(open_release_url("http://example.com").is_err());
+        assert!(open_release_url("javascript:alert(1)").is_err());
+        assert!(open_release_url("https://example.com/a&calc").is_err());
+        assert!(open_release_url("https://example.com/a|b").is_err());
+        assert!(open_release_url("https://example.com/a%COMSPEC%").is_err());
+        assert!(open_release_url("https://example.com/a\nb").is_err());
     }
 
     #[test]

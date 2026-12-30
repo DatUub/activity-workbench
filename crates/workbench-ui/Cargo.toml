@@ -24,4 +24,4 @@ sevenz-rust2 = { version = "0.27", features = ["compress"] }
 [dev-dependencies]
 iced_runtime = "0.14"
 tempfile = "3"
-zip = { version = "2", default-features = false, features = ["deflate"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }

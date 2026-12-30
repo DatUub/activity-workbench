@@ -39,8 +39,8 @@ fn try_make_zip(entries: &[(&str, &[u8])]) -> Option<Vec<u8>> {
     let mut cursor = Cursor::new(Vec::new());
     {
         let mut w = zip::ZipWriter::new(&mut cursor);
-        let opts: zip::write::FileOptions<'_, ()> =
-            zip::write::FileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
         for (name, data) in entries {
             w.start_file(*name, opts).ok()?;
             w.write_all(data).ok()?;
@@ -57,7 +57,7 @@ fn read_zip(data: &[u8]) -> Vec<(String, Vec<u8>)> {
         let mut e = arch.by_index(i).unwrap();
         let mut buf = Vec::new();
         e.read_to_end(&mut buf).unwrap();
-        out.push((e.name().to_string(), buf));
+        out.push((e.name().unwrap().into_owned(), buf));
     }
     out
 }

@@ -755,18 +755,16 @@ pub fn build_dir_for(base_dir: &Path, target: &BuildTarget) -> PathBuf {
     base_dir.join("builds").join(build_slug(target))
 }
 
-/// Validate a repo URL for cloning: http(s) only, no whitespace or
+/// Validate a repo URL for cloning: https only, no whitespace or
 /// control characters, non-empty host. Returns the trimmed URL.
 pub fn validate_repo_url(url: &str) -> Result<String, BuildFetchError> {
     let url = url.trim().to_string();
     let lower = url.to_ascii_lowercase();
     let rest: &str = if lower.starts_with("https://") {
         &url["https://".len()..]
-    } else if lower.starts_with("http://") {
-        &url["http://".len()..]
     } else {
         return Err(BuildFetchError::InvalidRepoUrl(format!(
-            "only http(s) repo URLs can be cloned, got: {}",
+            "only https repo URLs can be cloned, got: {}",
             redact_url(&url)
         )));
     };
@@ -1082,7 +1080,7 @@ pub fn kill_process_tree(pid: u32) {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        let _ = Command::new("taskkill")
+        let _ = Command::new(crate::windows_system32_binary("taskkill.exe"))
             .creation_flags(0x0800_0000)
             .args(["/PID", &pid.to_string(), "/T", "/F"])
             .stdout(Stdio::null())
@@ -1488,8 +1486,15 @@ fn checkout_ref(
     on_line: &mut dyn FnMut(String),
 ) -> Result<(), BuildFetchError> {
     let dir_s = dir.to_string_lossy().into_owned();
-    if ref_name.is_empty() || ref_name.starts_with('-') || ref_name.chars().any(char::is_control) {
-        return Err(BuildFetchError::CommandFailed { command: "git checkout".into(), tail: "Invalid revision".into() });
+    if ref_name.is_empty()
+        || ref_name.starts_with('-')
+        || ref_name.contains("..")
+        || ref_name.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(BuildFetchError::CommandFailed {
+            command: "git checkout".into(),
+            tail: "Invalid revision".into(),
+        });
     }
     for stage in 0..3 {
         if cancel.load(Ordering::SeqCst) {
@@ -1498,10 +1503,22 @@ fn checkout_ref(
         match stage {
             1 => {
                 on_line("fetch: git fetch --progress --all --tags --prune".to_string());
-                let args: Vec<String> = ["-C", &dir_s, "fetch", "--progress", "--all", "--tags", "--prune"]
-                    .iter()
-                    .map(|s| s.to_string())
-                    .collect();
+                let args: Vec<String> = [
+                    "-c",
+                    "protocol.allow=never",
+                    "-c",
+                    "protocol.https.allow=always",
+                    "-C",
+                    &dir_s,
+                    "fetch",
+                    "--progress",
+                    "--all",
+                    "--tags",
+                    "--prune",
+                ]
+                .iter()
+                .map(|s| s.to_string())
+                .collect();
                 let res = run_step_cancellable(runner, "git", &args, None, target, cancel, active_pid, on_line);
                 if matches!(res, Err(BuildFetchError::Cancelled)) {
                     return Err(BuildFetchError::Cancelled);
@@ -1510,6 +1527,10 @@ fn checkout_ref(
             2 => {
                 on_line("fetch: git fetch --progress --unshallow --all --tags --prune".to_string());
                 let args: Vec<String> = [
+                    "-c",
+                    "protocol.allow=never",
+                    "-c",
+                    "protocol.https.allow=always",
                     "-C",
                     &dir_s,
                     "fetch",
@@ -2391,7 +2412,7 @@ fn extract_release_zip(
         let Some(rel) = entry.enclosed_name().map(|p| p.to_path_buf()) else {
             return Err(BuildFetchError::Io(format!(
                 "unsafe path in release zip: {}",
-                entry.name()
+                entry.name().unwrap_or_default()
             )));
         };
         let out_path = dest_dir.join(rel);
@@ -2410,8 +2431,9 @@ fn extract_release_zip(
         }
         let mut out_file =
             std::fs::File::create(&out_path).map_err(|e| BuildFetchError::Io(e.to_string()))?;
+        let entry_name = entry.name().unwrap_or_default().into_owned();
         std::io::copy(&mut entry, &mut out_file)
-            .map_err(|e| BuildFetchError::Io(format!("extracting {}: {e}", entry.name())))?;
+            .map_err(|e| BuildFetchError::Io(format!("extracting {entry_name}: {e}")))?;
     }
     Ok(())
 }
@@ -2871,10 +2893,22 @@ pub fn prepare_build_cancellable(
             dir.display()
         ));
         let dir_s = dir.to_string_lossy().into_owned();
-        let args: Vec<String> = ["-C", &dir_s, "fetch", "--progress", "--all", "--tags", "--prune"]
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
+        let args: Vec<String> = [
+            "-c",
+            "protocol.allow=never",
+            "-c",
+            "protocol.https.allow=always",
+            "-C",
+            &dir_s,
+            "fetch",
+            "--progress",
+            "--all",
+            "--tags",
+            "--prune",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
         match run_step_cancellable(runner, "git", &args, None, target, cancel, active_pid, on_line) {
             Ok(r) if r.success => {}
             Err(BuildFetchError::Cancelled) => return Err(BuildFetchError::Cancelled),
@@ -2897,10 +2931,15 @@ pub fn prepare_build_cancellable(
         // Shallow first; the checkout step deepens the clone when
         // the pinned commit/tag is not reachable yet.
         let args: Vec<String> = vec![
+            "-c".to_string(),
+            "protocol.allow=never".to_string(),
+            "-c".to_string(),
+            "protocol.https.allow=always".to_string(),
             "clone".to_string(),
             "--depth".to_string(),
             "1".to_string(),
             "--progress".to_string(),
+            "--".to_string(),
             clone_url,
             dir.to_string_lossy().into_owned(),
         ];
@@ -4079,11 +4118,57 @@ mod tests {
             "calls={:?}",
             runner.calls
         );
-        assert_eq!(
-            runner.calls.iter().filter(|c| c.starts_with("cargo ")).count(),
-            1,
+        assert!(
+            runner.calls.iter().filter(|c| c.starts_with("cargo ")).count() == 1,
             "must not retry --workspace after cancel: {:?}",
             runner.calls
         );
+    }
+
+    #[test]
+    fn validate_repo_url_rejects_non_https_and_flags() {
+        assert!(validate_repo_url("https://github.com/org/repo.git").is_ok());
+        assert!(validate_repo_url("http://github.com/org/repo.git").is_err());
+        assert!(validate_repo_url("file:///tmp/repo").is_err());
+        assert!(validate_repo_url("ext::sh -c id").is_err());
+        assert!(validate_repo_url("--upload-pack=calc").is_err());
+    }
+
+    #[test]
+    fn prepare_build_passes_protocol_lock_and_end_of_options() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = dummy_target();
+        let mut runner = FakeRunner::new(&["git", "cargo"], cargo_repo_handler(|_, _, _| None));
+        prepare_build(&target, tmp.path(), false, &mut runner, &mut |_| {}).unwrap();
+        let clone_args = runner
+            .calls
+            .iter()
+            .find(|(p, a, _)| p == "git" && a.iter().any(|x| x == "clone"))
+            .unwrap()
+            .1
+            .clone();
+        assert!(clone_args.iter().any(|a| a == "protocol.allow=never"), "{clone_args:?}");
+        assert!(
+            clone_args.iter().any(|a| a == "protocol.https.allow=always"),
+            "{clone_args:?}"
+        );
+        let sep_idx = clone_args.iter().position(|a| a == "--").unwrap();
+        assert!(
+            clone_args[sep_idx + 1].starts_with("https://"),
+            "URL must immediately follow --: {clone_args:?}"
+        );
+    }
+
+    #[test]
+    fn checkout_ref_rejects_unsafe_revs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = dummy_target();
+        let cancel = AtomicBool::new(false);
+        let mut runner = FakeRunner::new(&["git"], Box::new(|_, _, _| (true, vec![])));
+        for bad in ["-b", "--detach", "main..evil", "a b", "main\nevil"] {
+            let res = checkout_ref(&mut runner, tmp.path(), bad, &target, &cancel, None, &mut |_| {});
+            assert!(matches!(res, Err(BuildFetchError::CommandFailed { .. })), "bad={bad:?} res={res:?}");
+        }
+        assert!(runner.calls.is_empty(), "must not invoke git on invalid ref");
     }
 }

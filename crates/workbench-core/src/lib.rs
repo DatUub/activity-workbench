@@ -19,6 +19,7 @@ pub mod runtime;
 pub mod runs;
 pub mod settings;
 pub mod updates;
+pub mod win_paths;
 
 pub use build_fetch::{
     build_dir_for, build_slug, build_target_for_spec, detect_build_system, fetch_site_builds,
@@ -46,3 +47,4 @@ pub use updates::{
     validate_official_release_asset_url, ReleaseInfo, StagedUpdate,
     GITHUB_LATEST_RELEASE_URL, GITHUB_RELEASE_DOWNLOAD_PREFIX, GITHUB_RELEASE_TAG_URL_BASE,
 };
+pub use win_paths::{windows_root_binary, windows_system32_binary};

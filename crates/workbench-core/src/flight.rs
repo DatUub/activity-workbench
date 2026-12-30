@@ -286,7 +286,7 @@ fn is_process_running_by_image(exe: &Path) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        let output = std::process::Command::new("tasklist")
+        let output = std::process::Command::new(crate::windows_system32_binary("tasklist.exe"))
             .creation_flags(0x0800_0000)
             .args([
                 "/FI",
@@ -2091,7 +2091,7 @@ mod tests {
             let mut arc = zip::ZipArchive::new(fs::File::open(&zip_path).unwrap()).unwrap();
             let mut names = std::collections::BTreeSet::new();
             for i in 0..arc.len() {
-                names.insert(arc.by_index(i).unwrap().name().to_string());
+                names.insert(arc.by_index(i).unwrap().name().unwrap().into_owned());
             }
             for req in [
                 "manifest.json",

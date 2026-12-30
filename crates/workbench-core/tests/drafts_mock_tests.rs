@@ -93,8 +93,8 @@ fn build_draft_from_zip_input() {
         let mut cursor = Cursor::new(Vec::new());
         {
             let mut w = zip::ZipWriter::new(&mut cursor);
-            let opts: zip::write::FileOptions<'_, ()> =
-                zip::write::FileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
             w.start_file("logs/run.log", opts).unwrap();
             w.write_all(br"C:\Users\Ari\x.log fps=60 username=ari").unwrap();
             w.start_file("pc-info.json", opts).unwrap();
@@ -157,8 +157,8 @@ fn build_fairbench_manifest_zip_populates_pc_info() {
         let mut cursor = Cursor::new(Vec::new());
         {
             let mut w = zip::ZipWriter::new(&mut cursor);
-            let opts: zip::write::FileOptions<'_, ()> =
-                zip::write::FileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
             w.start_file("manifest.json", opts).unwrap();
             w.write_all(FAIRBENCH_MANIFEST.as_bytes()).unwrap();
             w.start_file("fair.json", opts).unwrap();

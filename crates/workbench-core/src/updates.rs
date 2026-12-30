@@ -494,7 +494,10 @@ fn extract_update_zip_safe(zip_path: &Path, dest_dir: &Path) -> Result<(), Strin
             .by_index(i)
             .map_err(|e| format!("zip entry error: {e}"))?;
         let Some(rel) = entry.enclosed_name().map(|p| p.to_path_buf()) else {
-            return Err(format!("unsafe path in update archive: {}", entry.name()));
+            return Err(format!(
+                "unsafe path in update archive: {}",
+                entry.name().unwrap_or_default()
+            ));
         };
         let out_path = dest_dir.join(rel);
         if entry.is_dir() {
@@ -509,8 +512,9 @@ fn extract_update_zip_safe(zip_path: &Path, dest_dir: &Path) -> Result<(), Strin
             return Err("update archive exceeds 256 MiB uncompressed limit".to_string());
         }
         let mut out_file = fs::File::create(&out_path).map_err(|e| e.to_string())?;
+        let entry_name = entry.name().unwrap_or_default().into_owned();
         std::io::copy(&mut entry, &mut out_file)
-            .map_err(|e| format!("extracting {}: {e}", entry.name()))?;
+            .map_err(|e| format!("extracting {entry_name}: {e}"))?;
     }
     Ok(())
 }
@@ -706,7 +710,9 @@ pub fn launch_staged_update(staged: &StagedUpdate) -> Result<(), String> {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let pid = std::process::id().to_string();
-        Command::new("powershell.exe")
+        Command::new(crate::windows_system32_binary(
+            r"WindowsPowerShell\v1.0\powershell.exe",
+        ))
             .creation_flags(CREATE_NO_WINDOW)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -963,7 +969,9 @@ mod tests {
         let script = staging.join("apply_update.ps1");
         fs::write(&script, render_apply_update_script()).unwrap();
 
-        let status = Command::new("powershell.exe")
+        let status = Command::new(crate::windows_system32_binary(
+            r"WindowsPowerShell\v1.0\powershell.exe",
+        ))
             .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
             .arg(&script)
             .arg("-ParentPid")

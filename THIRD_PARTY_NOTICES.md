@@ -41,9 +41,9 @@ texts in the appendix use placeholders where the SPDX template leaves the
 holder/year open.
 
 
-## Rust dependencies (Cargo.lock, 518 packages total)
+## Rust dependencies (Cargo.lock, 520 packages total)
 
-Third-party crates: 511 (the remaining 7 packages in `Cargo.lock` are the
+Third-party crates: 513 (the remaining 7 packages in `Cargo.lock` are the
 workspace crates of this repository: `activity-core`, `hw-probe`,
 `parity-auditor`, and `scene-runner` under `GPL-3.0-or-later`;
 `workbench-core`, `workbench-cli`, and `workbench-ui` under `GPL-3.0-only` as
@@ -111,7 +111,7 @@ Repository URLs are the crate's `repository` metadata (falling back to `homepage
 | --- | --- | --- |
 | rustls | 0.23.49 | [https://github.com/rustls/rustls](https://github.com/rustls/rustls) |
 
-### `Apache-2.0 OR MIT` (44 crates)
+### `Apache-2.0 OR MIT` (45 crates)
 
 | Crate | Version | Repository |
 | --- | --- | --- |
@@ -159,6 +159,7 @@ Repository URLs are the crate's `repository` metadata (falling back to `homepage
 | yazi | 0.2.2 | [https://github.com/dfrg/yazi](https://github.com/dfrg/yazi) |
 | zeno | 0.3.3 | [https://github.com/dfrg/zeno](https://github.com/dfrg/zeno) |
 | zeroize | 1.9.2 | [https://github.com/RustCrypto/utils](https://github.com/RustCrypto/utils) |
+| zeroize_derive | 1.5.0 | [https://github.com/RustCrypto/utils](https://github.com/RustCrypto/utils) |
 
 ### `Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT` (7 crates)
 
@@ -226,6 +227,12 @@ Repository URLs are the crate's `repository` metadata (falling back to `homepage
 | --- | --- | --- |
 | ppmd-rust | 1.6.0 | [https://github.com/hasenbanck/ppmd-rust](https://github.com/hasenbanck/ppmd-rust) |
 
+### `CC0-1.0 OR MIT-0 OR Apache-2.0` (1 crates)
+
+| Crate | Version | Repository |
+| --- | --- | --- |
+| constant_time_eq | 0.6.2 | [https://codeberg.org/cesarb/constant_time_eq](https://codeberg.org/cesarb/constant_time_eq) |
+
 ### `CDLA-Permissive-2.0` (2 crates)
 
 | Crate | Version | Repository |
@@ -241,7 +248,7 @@ Repository URLs are the crate's `repository` metadata (falling back to `homepage
 | rustls-webpki | 0.103.17 | [https://github.com/rustls/webpki](https://github.com/rustls/webpki) |
 | untrusted | 0.9.0 | [https://github.com/briansmith/untrusted](https://github.com/briansmith/untrusted) |
 
-### `MIT` (111 crates)
+### `MIT` (112 crates)
 
 | Crate | Version | Repository |
 | --- | --- | --- |
@@ -285,6 +292,7 @@ Repository URLs are the crate's `repository` metadata (falling back to `homepage
 | lru | 0.16.4 | [https://github.com/jeromefroe/lru-rs.git](https://github.com/jeromefroe/lru-rs.git) |
 | malloc_buf | 0.0.6 | [https://github.com/SSheldon/malloc_buf](https://github.com/SSheldon/malloc_buf) |
 | memoffset | 0.9.1 | [https://github.com/Gilnaa/memoffset](https://github.com/Gilnaa/memoffset) |
+| nix | 0.32.0 | [https://github.com/nix-rust/nix](https://github.com/nix-rust/nix) |
 | objc | 0.2.7 | [http://github.com/SSheldon/rust-objc](http://github.com/SSheldon/rust-objc) |
 | objc-sys | 0.3.5 | [https://github.com/madsmtm/objc2](https://github.com/madsmtm/objc2) |
 | objc2 | 0.5.3 | [https://github.com/madsmtm/objc2](https://github.com/madsmtm/objc2) |
@@ -351,13 +359,13 @@ Repository URLs are the crate's `repository` metadata (falling back to `homepage
 | zbus_macros | 5.19.0 | [https://github.com/z-galaxy/zbus/](https://github.com/z-galaxy/zbus/) |
 | zbus_names | 4.3.5 | [https://github.com/z-galaxy/zbus/](https://github.com/z-galaxy/zbus/) |
 | zcheapstr | 1.4.0 | [https://github.com/z-galaxy/zcheapstr/](https://github.com/z-galaxy/zcheapstr/) |
-| zip | 2.6.1 | [https://github.com/zip-rs/zip2.git](https://github.com/zip-rs/zip2.git) |
+| zip | 9.10.1 | [https://github.com/zip-rs/zip2](https://github.com/zip-rs/zip2) |
 | zmij | 1.0.23 | [https://github.com/dtolnay/zmij](https://github.com/dtolnay/zmij) |
 | zvariant | 5.15.1 | [https://github.com/z-galaxy/zbus/](https://github.com/z-galaxy/zbus/) |
 | zvariant_derive | 5.15.1 | [https://github.com/z-galaxy/zbus/](https://github.com/z-galaxy/zbus/) |
 | zvariant_utils | 4.2.0 | [https://github.com/z-galaxy/zbus/](https://github.com/z-galaxy/zbus/) |
 
-### `MIT OR Apache-2.0` (240 crates)
+### `MIT OR Apache-2.0` (239 crates)
 
 | Crate | Version | Repository |
 | --- | --- | --- |
@@ -370,7 +378,6 @@ Repository URLs are the crate's `repository` metadata (falling back to `homepage
 | anstyle-parse | 1.0.1 | [https://github.com/rust-cli/anstyle.git](https://github.com/rust-cli/anstyle.git) |
 | anstyle-query | 1.1.6 | [https://github.com/rust-cli/anstyle.git](https://github.com/rust-cli/anstyle.git) |
 | anstyle-wincon | 3.0.12 | [https://github.com/rust-cli/anstyle.git](https://github.com/rust-cli/anstyle.git) |
-| arbitrary | 1.5.0 | [https://github.com/rust-fuzz/arbitrary/](https://github.com/rust-fuzz/arbitrary/) |
 | arrayvec | 0.7.9 | [https://github.com/bluss/arrayvec](https://github.com/bluss/arrayvec) |
 | as-raw-xcb-connection | 1.0.1 | [https://github.com/psychon/as-raw-xcb-connection](https://github.com/psychon/as-raw-xcb-connection) |
 | ash | 0.38.0+1.3.281 | [https://github.com/ash-rs/ash](https://github.com/ash-rs/ash) |
@@ -408,7 +415,6 @@ Repository URLs are the crate's `repository` metadata (falling back to `homepage
 | crossbeam-utils | 0.8.23 | [https://github.com/crossbeam-rs/crossbeam](https://github.com/crossbeam-rs/crossbeam) |
 | crypto-common | 0.1.7 | [https://github.com/RustCrypto/traits](https://github.com/RustCrypto/traits) |
 | crypto-common | 0.2.2 | [https://github.com/RustCrypto/traits](https://github.com/RustCrypto/traits) |
-| derive_arbitrary | 1.5.0 | [https://github.com/rust-fuzz/arbitrary](https://github.com/rust-fuzz/arbitrary) |
 | digest | 0.10.7 | [https://github.com/RustCrypto/traits](https://github.com/RustCrypto/traits) |
 | digest | 0.11.3 | [https://github.com/RustCrypto/traits](https://github.com/RustCrypto/traits) |
 | displaydoc | 0.2.7 | [https://github.com/yaahc/displaydoc](https://github.com/yaahc/displaydoc) |
@@ -546,6 +552,7 @@ Repository URLs are the crate's `repository` metadata (falling back to `homepage
 | toml_write | 0.1.2 | [https://github.com/toml-rs/toml](https://github.com/toml-rs/toml) |
 | toml_writer | 1.2.0+spec-1.1.0 | [https://github.com/toml-rs/toml](https://github.com/toml-rs/toml) |
 | ttf-parser | 0.25.1 | [https://github.com/harfbuzz/ttf-parser](https://github.com/harfbuzz/ttf-parser) |
+| typed-path | 0.13.0 | [https://github.com/chipsenkbeil/typed-path](https://github.com/chipsenkbeil/typed-path) |
 | typenum | 1.20.1 | [https://github.com/paholg/typenum](https://github.com/paholg/typenum) |
 | unicode-bidi | 0.3.18 | [https://github.com/servo/unicode-bidi](https://github.com/servo/unicode-bidi) |
 | unicode-script | 0.5.9 | [https://github.com/unicode-rs/unicode-script](https://github.com/unicode-rs/unicode-script) |
@@ -714,7 +721,7 @@ Repository URLs are the crate's `repository` metadata (falling back to `homepage
 | --- | --- | --- |
 | libbz2-rs-sys | 0.2.8 | [https://github.com/trifectatechfoundation/libbzip2-rs](https://github.com/trifectatechfoundation/libbzip2-rs) |
 
-Group total check: 511 of 511 third-party crates listed above.
+Group total check: 513 of 513 third-party crates listed above.
 
 
 

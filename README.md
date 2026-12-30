@@ -365,5 +365,5 @@ inventory (Rust crates, embedded fonts, `PresentMon.exe`, and save fixtures).
   (`assets/fairbench-kit/tools/PresentMon.exe`) ships its license text at
   `assets/fairbench-kit/tools/PresentMon.LICENSE.txt`, also reproduced in
   `THIRD_PARTY_NOTICES.md`.
-- **Rust crates** — the 511 third-party crates in `Cargo.lock` are
+- **Rust crates** — the 513 third-party crates in `Cargo.lock` are
   credited in [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).

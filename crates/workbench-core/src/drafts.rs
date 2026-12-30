@@ -447,8 +447,12 @@ fn collect_zip(
         if entry.is_dir() {
             continue;
         }
+        let entry_name = entry
+            .name()
+            .map_err(|e| DraftError::Message(format!("invalid zip entry name: {e}")))?
+            .into_owned();
         if entry.size() as usize > MAX_ZIP_MEMBER_BYTES {
-            return Err(DraftError::Message(format!("Archive member {:?} exceeds size limit.", entry.name())));
+            return Err(DraftError::Message(format!("Archive member {:?} exceeds size limit.", entry_name)));
         }
         let mut data: Vec<u8> = Vec::new();
         entry.read_to_end(&mut data)?;
@@ -456,7 +460,7 @@ fn collect_zip(
         if *budget > MAX_ZIP_TOTAL_UNCOMPRESSED {
             return Err(DraftError::Message("Archive total uncompressed size limit exceeded.".to_string()));
         }
-        let safe_name = sanitize_zip_member_name(entry.name());
+        let safe_name = sanitize_zip_member_name(&entry_name);
         if is_stripped_entry(&safe_name, opts) {
             continue;
         }
